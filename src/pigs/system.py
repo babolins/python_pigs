@@ -88,6 +88,20 @@ class System:
             return np.zeros(self.n_particles, dtype=np.int64)
         return np.array(self.species, dtype=np.int64)
 
+    def lam_array(self) -> np.ndarray:
+        """Per-particle ``lam`` as a new float64 array of length N (zeros without
+        translation)."""
+        if self.translation is None:
+            return np.zeros(self.n_particles)
+        return self.translation.lam_array(self.n_particles)
+
+    def B_array(self) -> np.ndarray:
+        """Per-particle rotational constant ``B`` as a new float64 array of length N
+        (zeros without rotation)."""
+        if self.rotation is None:
+            return np.zeros(self.n_particles)
+        return self.rotation.B_array(self.n_particles)
+
 
 def _species(species: object) -> np.ndarray:
     """Validated read-only ``int64`` copy of a species array (shape checked later)."""

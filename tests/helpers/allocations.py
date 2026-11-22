@@ -6,7 +6,8 @@ imported, so this runs as a separate process (see tests/unit/test_allocations.py
     NUMBA_NRT_STATS=1 python -m helpers.allocations
 
 It prints a JSON object ``{"<case>.<kernel>": allocations per call}``, with the DOF cases
-and one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``). Each kernel is
+one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``), and the
+``log_ratio`` kernel of the built-in and a one- plus two-body trial. Each kernel is
 called in a compiled loop of two different lengths; the difference in allocation counts,
 divided by the difference in length, cancels any one-off allocations in the loop itself.
 """
@@ -22,6 +23,7 @@ from numba import njit
 from numba.core.runtime.nrt import rtsys
 
 from helpers.harness import EnergySetup, energy_setup
+from helpers.sphere import random_unit
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
 from pigs.path import TimeGrid
@@ -34,6 +36,14 @@ from pigs.potentials.library import (
     QuarticTrap,
 )
 from pigs.system import System
+from pigs.trial import (
+    ConstantTrial,
+    ExponentialTrial,
+    FieldAlignedRotorTrial,
+    GaussianTrial,
+    TrialWavefunction,
+)
+from pigs.trial.kernels import make_trial_kernels
 
 SHORT, LONG = 10, 1010
 
@@ -224,6 +234,71 @@ def energy_cases() -> dict:
     return result
 
 
+@njit(nogil=True)
+def _one_body_derivs(x, u, p, species_p, params, grad_x, grad_u):  # compiled kernel
+    for a in range(x.shape[0]):
+        grad_x[a] += params[0] * x[a]
+    for a in range(u.shape[0]):
+        grad_u[a] += -params[1] * ((1.0 if a == 2 else 0.0) - u[2] * u[a])
+    return params[0] * x.shape[0], 2.0 * params[1] * u[2]
+
+
+@njit(nogil=True)
+def _pair_derivs(dr, ui, uj, i, j, species_i, species_j, params, grad_dr, grad_ui, grad_uj):
+    r_sq = 0.0
+    for a in range(dr.shape[0]):
+        r_sq += dr[a] * dr[a]
+    e = math.exp(-r_sq)
+    dot = ui[0] * uj[0] + ui[1] * uj[1] + ui[2] * uj[2]
+    for a in range(dr.shape[0]):
+        grad_dr[a] += -2.0 * params[2] * e * dr[a]
+    for a in range(3):
+        grad_ui[a] += params[3] * (uj[a] - dot * ui[a])
+        grad_uj[a] += params[3] * (ui[a] - dot * uj[a])
+    lap_u = -2.0 * params[3] * dot
+    return params[2] * e * (4.0 * r_sq - 2.0 * dr.shape[0]), lap_u, lap_u
+
+
+def trial_loop(trial: TrialWavefunction) -> Callable:
+    """Compiled loop over the ``log_ratio`` kernel of ``trial`` (open boundary, d = 3):
+    ``loop(x, u, species, params, xp, up, work, n)``."""
+    log_ratio = make_trial_kernels(trial, OpenBoundary().build_kernels(3)).log_ratio
+
+    @njit(nogil=True)
+    def ratio(x, u, species, params, xp, up, work, count):
+        total = 0.0
+        for _ in range(count):
+            total += log_ratio(x, u, 1, xp, up, species, params, work)
+        return total
+
+    return ratio
+
+
+def trial_cases() -> dict:
+    """Allocations per call of the ``log_ratio`` kernels, on a 4-particle translation +
+    rotation end slice (``kinetic_local`` runs once per measurement and may allocate)."""
+    rng = np.random.default_rng(2)
+    n = 4
+    x, u = rng.standard_normal((n, 3)), random_unit(rng, n)
+    species, work = np.zeros(n, dtype=np.int64), np.empty(3)
+    xp, up = np.array([0.1, 0.2, -0.3]), np.array([0.0, 0.6, 0.8])
+    trials = {
+        "ConstantTrial": ConstantTrial(),
+        "JastrowTrial": TrialWavefunction(
+            _one_body, _one_body_derivs, _pair, _pair_derivs, np.array([1.0, 0.5, 0.7, 0.3])
+        ),
+        "GaussianTrial": GaussianTrial(0.3),
+        "ExponentialTrial": ExponentialTrial(0.4),
+        "FieldAlignedRotorTrial": FieldAlignedRotorTrial(0.7, axis=[1.0, 2.0, 2.0]),
+    }
+    return {
+        f"trial.{label}.log_ratio": count_per_call(
+            trial_loop(trial), x, u, species, trial.params, xp, up, work
+        )
+        for label, trial in trials.items()
+    }
+
+
 def main() -> None:
     rng = np.random.default_rng(0)
     result = {}
@@ -240,6 +315,7 @@ def main() -> None:
                 counts.append(rtsys.get_allocation_stats().alloc - before)
             result[f"{case}.{name}"] = (counts[1] - counts[0]) / (LONG - SHORT)
     result.update(energy_cases())
+    result.update(trial_cases())
     print(json.dumps(result))
 
 

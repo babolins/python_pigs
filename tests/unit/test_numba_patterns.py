@@ -130,3 +130,17 @@ def test_library_does_not_use_the_numba_disk_cache():
         if re.search(r"\bcache\s*=\s*True", line)
     ]
     assert not offenders, f"cache=True found at {offenders}"
+
+
+def test_library_does_not_use_np_dot():
+    """In compiled code ``np.dot`` goes through SciPy's BLAS, and SciPy is only a
+    development dependency, so a kernel using it would fail to compile for users without
+    SciPy. The library writes small loops instead (they also avoid BLAS call overhead on
+    vectors of length 3)."""
+    offenders = [
+        f"{path.relative_to(SRC)}:{n}"
+        for path in sorted(SRC.rglob("*.py"))
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if re.search(r"\bnp\.dot\b", line)
+    ]
+    assert not offenders, f"np.dot found at {offenders}"

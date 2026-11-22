@@ -533,19 +533,35 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 
 ## Phase 4: Trial wavefunctions
 
-### Step 4.1: Trial containers (`pigs/trial/base.py`)
+### Step 4.1: Trial containers and kernels (`pigs/trial/base.py`, `kernels.py`)
 
 - **Refs:** ARCH §6.3.
 - **Legacy finding fixed:** LR A5.
 - **Fortran replaced:** the `ln_trial_wf` contract in `problem_template.f90:96-106` and
   the per-problem `elocal` kinetic terms, for example `single_dipole.f90:68-97`.
-- **Tests first** (`tests/unit/test_trial.py`):
-  - `ConstantTrial` gives a log ratio of 0 and a kinetic term of 0.
-  - `ProductTrial.log_ratio` equals f(new) − f(old) for the moved particle only; the
-    other particles have no effect.
-  - `ProductTrial.kinetic_local` sums the one-body terms, using each particle's λ_i and
-    B_i.
-  - **Edge cases:** N = 1; an absent DOF; per-particle λ and B.
+- **Design (revised in Phase 4).** $\ln\Psi_T=\sum_i f(x_i,u_i)+\sum_{i<j}w(\mathbf{dr}_{ij},u_i,u_j)$.
+  Each term gives a value function, with the potential signatures, and a function for its
+  analytic derivatives. A pair term may couple `dr` and both orientations, so DOFs are not
+  assumed separable. The library assembles
+  $\sum_i[-\lambda_i(\nabla_i^2F+|\nabla_iF|^2)-B_i(\nabla_{S,i}^2F+|\nabla_{S,i}F|^2)]$.
+  Terms compose with `*`, with `params` as a flat tuple, as `Potential.__add__` does.
+  `make_trial_kernels(trial, boundary)` builds `log_ratio` and `kinetic_local`.
+  `CustomTrial(log_ratio, kinetic_local)` is the escape hatch.
+- **Tests** (`tests/unit/test_trial.py`, `tests/unit/test_trial_kernels.py`):
+  - containers:
+    - a value function without its derivatives raises;
+    - combined kernels sum values and Laplacians, and accumulate gradients;
+    - a pair cutoff gives exactly zero beyond it, without calling the user function;
+    - products of three, and `ConstantTrial` as the identity;
+    - `params` can be reassigned without recompiling;
+    - `validate` checks the periodic cutoff rule and runs the term validators;
+  - kernels:
+    - `log_ratio` and `kinetic_local` equal brute-force references for one-body,
+      pair, and both, under open and periodic boundaries, with species params, for
+      N = 1, 2, 4 and absent DOFs;
+    - a closed-form two-particle case with a cross term;
+    - particles with λ = 0 or B = 0 are skipped;
+    - `log_ratio` does not allocate.
 
 ### Step 4.2: Built-in trials and `check_trial`
 
@@ -554,21 +570,50 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
   - `single_dipole.f90:86-96` and `:175-184` ($e^{a\cos\theta}$);
   - `iso_harmonic_oscillator.f90:95-106` and `:195-204` ($e^{-ar}$);
   - `quartic_oscillator.f90:71-81` and `:163-172` (Gaussian).
-- **Tests first:**
-  - Each built-in passes `check_trial`, which compares `kinetic_local` with a
-    finite-difference Laplacian built from `log_ratio`. For rotors the Laplacian is taken
-    on the sphere.
-  - The built-in kinetic terms equal the legacy formulas on random configurations.
-  - `check_trial` raises for a `kinetic_local` with a wrong factor (positive control).
-  - `check_trial` also raises for the legacy flat-space rotor formula $-B(a^2+b^2)$
-    (LR B15). This is the class of mistake the checker exists to catch. Do not
-    reproduce the kinetic formulas of the stale legacy problems.
-  - **Edge cases:**
-    - `ExponentialTrial` at r = 0, where the local energy is singular: document it and
-      test that it is not NaN for r > 0;
-    - `GaussianTrial` in d = 1, 2, 3 (the legacy quartic hard-codes d = 3:
-      `quartic_oscillator.f90:78`);
-    - `FieldAlignedRotorTrial` with a = 0, which equals `ConstantTrial`.
+- **Tests** (`tests/unit/test_trial_library.py`, `tests/unit/test_check_trial.py`):
+  - The derivatives of each built-in equal the analytic forms and central or geodesic
+    differences.
+  - The kinetic terms equal the legacy formulas, and exact ground states give a constant
+    local energy.
+  - `GaussianTrial` passes in d = 1, 2, 3 (the legacy quartic hard-codes d = 3:
+    `quartic_oscillator.f90:78`).
+  - `check_trial` passes for every built-in, for products, for pair Jastrows, for a
+    non-separable pair term in `dr`, `u_i` and `u_j`, and for a periodic pair term with a
+    smooth cutoff.
+  - **Positive controls**, each of which raises:
+    - a wrong factor;
+    - the B15 flat-space rotor derivatives;
+    - a non-tangent gradient;
+    - a wrong pair-gradient sign, next to a one-body term;
+    - an asymmetric pair term;
+    - a `CustomTrial` with a wrong λ, a NaN, or an inconsistent `log_ratio`.
+
+*Decided (Phase 4):*
+- **One- and two-body Jastrow with analytic derivatives** (user decision). The first
+  Phase 4 version supported only products $\prod_i\phi(x_i,u_i)$ with a hand-written
+  per-particle kinetic term. It was replaced before commit, because pair trials (for
+  example a dipolar Jastrow coupling `dr` and the orientations) were wanted, and those
+  need gradients for the cross terms. Finite differences were considered for the kinetic
+  term. The user chose analytic derivatives, which are exact; `check_trial` verifies
+  them.
+- **Derivative functions add into zeroed buffers.** Products then chain without
+  temporaries. `log_ratio` never allocates. `kinetic_local` runs once per measurement and
+  allocates its $O(N)$ buffers.
+- **`ExponentialTrial` is rejected in d = 1.** The kink of $e^{-\alpha|x|}$ adds
+  $2\lambda\alpha\,\delta(x)$ to $H\Psi_T/\Psi_T$, which a pointwise local energy cannot
+  carry. On $-\tfrac12\partial_x^2+\tfrac12x^2$ with α = 1, the mixed energy would come
+  out as −0.26 instead of 0.5. At r = 0 in d ≥ 2, its kinetic term is `+inf`.
+- **`GaussianTrial` and `ExponentialTrial` reject periodic boxes.** They are
+  origin-centred functions of the wrapped position, which would jump at the box edge.
+- **`check_trial` does more than compare kinetic terms.** It also requires `log_ratio` to
+  vanish for a null move and to be antisymmetric, since the finite differences are built
+  from it, and pair terms to be symmetric.
+  - Its tolerance is `rtol · max(|K|, |K_fd|, Σ(λ_i + B_i))`.
+  - Rotor second differences are taken along two orthogonal geodesics, whose sum is the
+    Laplace–Beltrami operator.
+  - Positions are wrapped, as in a simulation.
+- **No `np.dot` in the library.** In compiled code it needs SciPy's BLAS, which is only a
+  development dependency. A test keeps it out, as one does for `cache=True`.
 
 ---
 
@@ -731,6 +776,13 @@ rule; extend that test as they are written.
     functions from other modules, ARCH §2. If startup cost ever makes it worth
     revisiting, the invalidation has to cover the whole call graph.) Add a test with a
     generous budget so that later phases cannot quietly make startup much slower.
+  - **Fast-suite time.** The suite took 68 s at the end of Phase 3 and 102 s at the end
+    of Phase 4, mostly compilation. `test_check_trial.py` alone takes 18 s, because every
+    `check_trial` call compiles fresh trial kernels and most tests build new trial
+    objects. The option deferred from Phase 4: cache `make_trial_kernels` per (trial,
+    boundary), as `Boundary.build_kernels` already caches per `ndim`, and reuse trial
+    objects across tests. This only saves test time, not simulation time. Decide here,
+    together with the compile-time budget.
 
 ---
 

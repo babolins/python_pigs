@@ -13,48 +13,9 @@ import numpy as np
 from numba import njit
 from numpy.typing import ArrayLike
 
+from pigs._validation import finite_scalar, need_rotation, need_translation, unit_vector
 from pigs.potentials.base import Potential
 from pigs.system import System
-
-# ------------------------------------------------------------------ argument checking
-
-
-def _finite_scalar(value: object, name: str) -> float:
-    try:
-        x = float(value)  # type: ignore[arg-type]  # a TypeError is the check
-    except (TypeError, ValueError):
-        raise TypeError(f"{name} must be a real number, got {value!r}") from None
-    if not math.isfinite(x):
-        raise ValueError(f"{name} must be finite, got {x}")
-    return x
-
-
-def _unit_vector(value: ArrayLike, name: str) -> np.ndarray:
-    """``value`` as a normalised float64 3-vector; ``ValueError`` if not (3,), non-finite
-    or zero."""
-    try:
-        v = np.array(value, dtype=np.float64)
-    except (TypeError, ValueError):
-        raise TypeError(f"{name} must be an array of 3 numbers") from None
-    if v.shape != (3,):
-        raise ValueError(f"{name} must have shape (3,), got {v.shape}")
-    if not np.all(np.isfinite(v)):
-        raise ValueError(f"{name} must be finite, got {v}")
-    norm = float(np.linalg.norm(v))
-    if norm == 0.0:
-        raise ValueError(f"{name} must not be the zero vector")
-    return v / norm
-
-
-def _need_translation(system: System, who: str) -> None:
-    if system.translation is None:
-        raise ValueError(f"{who} needs a translational degree of freedom")
-
-
-def _need_rotation(system: System, who: str) -> None:
-    if system.rotation is None:
-        raise ValueError(f"{who} needs a rotational degree of freedom")
-
 
 # ----------------------------------------------------------------------------- formulas
 
@@ -189,7 +150,7 @@ class HarmonicTrap(Potential):
     """
 
     def __init__(self, k: float, center: ArrayLike | None = None) -> None:
-        k = _finite_scalar(k, "k")
+        k = finite_scalar(k, "k")
         if center is None:
             params = np.array([k])
             one_body: Callable = harmonic_origin
@@ -206,7 +167,7 @@ class HarmonicTrap(Potential):
         )
 
     def _validate(self, system: System) -> None:
-        _need_translation(system, "HarmonicTrap")
+        need_translation(system, "HarmonicTrap")
         if self._center is not None and self._center.size != system.ndim:
             raise ValueError(
                 f"HarmonicTrap center has length {self._center.size} but the system has "
@@ -220,9 +181,9 @@ class QuarticTrap(Potential):
     def __init__(self, k: float) -> None:
         super().__init__(
             one_body=quartic,
-            params=np.array([_finite_scalar(k, "k")]),
+            params=np.array([finite_scalar(k, "k")]),
             name="QuarticTrap",
-            validator=lambda system: _need_translation(system, "QuarticTrap"),
+            validator=lambda system: need_translation(system, "QuarticTrap"),
         )
 
 
@@ -234,13 +195,13 @@ class ExternalField(Potential):
     """
 
     def __init__(self, strength: float, axis: ArrayLike | None = None) -> None:
-        strength = _finite_scalar(strength, "strength")
-        n = _unit_vector([0.0, 0.0, 1.0] if axis is None else axis, "axis")
+        strength = finite_scalar(strength, "strength")
+        n = unit_vector([0.0, 0.0, 1.0] if axis is None else axis, "axis")
         super().__init__(
             one_body=field,
             params=np.concatenate(([strength], n)),
             name="ExternalField",
-            validator=lambda system: _need_rotation(system, "ExternalField"),
+            validator=lambda system: need_rotation(system, "ExternalField"),
         )
 
 
@@ -267,20 +228,20 @@ class DipoleDipole(Potential):
     """
 
     def __init__(self, strength: float, fixed_axis: ArrayLike | None = None) -> None:
-        strength = _finite_scalar(strength, "strength")
+        strength = finite_scalar(strength, "strength")
         self._fixed = fixed_axis is not None
         if fixed_axis is None:
             params = np.array([strength])
             pair: Callable = dipole_dipole
         else:
-            params = np.concatenate(([strength], _unit_vector(fixed_axis, "fixed_axis")))
+            params = np.concatenate(([strength], unit_vector(fixed_axis, "fixed_axis")))
             pair = dipole_dipole_fixed
         super().__init__(pair=pair, params=params, name="DipoleDipole", validator=self._validate)
 
     def _validate(self, system: System) -> None:
-        _need_translation(system, "DipoleDipole")
+        need_translation(system, "DipoleDipole")
         if not self._fixed:
-            _need_rotation(system, "DipoleDipole (without fixed_axis)")
+            need_rotation(system, "DipoleDipole (without fixed_axis)")
         if system.ndim > 3:
             raise ValueError(f"DipoleDipole needs at most 3 spatial dimensions, got {system.ndim}")
 
@@ -314,7 +275,7 @@ class CouplingTensor(Potential):
         )
 
     def _validate(self, system: System) -> None:
-        _need_rotation(system, "CouplingTensor")
+        need_rotation(system, "CouplingTensor")
         if system.n_particles != self._n:
             raise ValueError(
                 f"CouplingTensor is for {self._n} particles but the system has {system.n_particles}"

@@ -167,3 +167,49 @@ def test_system_is_immutable():
     assert isinstance(species, np.ndarray) and species.dtype == np.int64  # stored normalised
     with pytest.raises(ValueError):
         species[0] = 3
+
+
+def test_system_lam_array_and_B_array_broadcast_scalars():
+    """lam_array() / B_array() broadcast scalar lam and B to float64 arrays of length N."""
+    system = System(4, translation=Translation(ndim=3, lam=0.5), rotation=LinearRotor(B=2.0))
+    lam, b = system.lam_array(), system.B_array()
+    np.testing.assert_array_equal(lam, np.full(4, 0.5))
+    np.testing.assert_array_equal(b, np.full(4, 2.0))
+    assert lam.dtype == np.float64 and b.dtype == np.float64
+    assert lam.shape == (4,) and b.shape == (4,)
+
+
+def test_system_lam_array_and_B_array_per_particle():
+    """Per-particle lam and B come back unchanged, in order."""
+    system = System(
+        3,
+        translation=Translation(ndim=2, lam=[0.5, 0.25, 1.0]),
+        rotation=LinearRotor(B=np.array([1.0, 2.0, 3.0])),
+    )
+    np.testing.assert_array_equal(system.lam_array(), [0.5, 0.25, 1.0])
+    np.testing.assert_array_equal(system.B_array(), [1.0, 2.0, 3.0])
+
+
+def test_system_lam_array_and_B_array_are_zeros_for_absent_dof():
+    """Without translation lam_array() is zeros(N); without rotation B_array() is zeros(N)."""
+    rotation_only = System(3, rotation=LinearRotor(B=2.0))
+    translation_only = System(2, translation=Translation(ndim=1, lam=0.5))
+    for out, n in [(rotation_only.lam_array(), 3), (translation_only.B_array(), 2)]:
+        np.testing.assert_array_equal(out, np.zeros(n))
+        assert out.dtype == np.float64 and out.shape == (n,)
+
+
+def test_system_lam_array_and_B_array_return_new_arrays():
+    """Every call returns a fresh C-contiguous array: mutating one does not affect the
+    system or later calls."""
+    system = System(2, translation=Translation(ndim=1, lam=0.5), rotation=LinearRotor(B=2.0))
+    lam, b = system.lam_array(), system.B_array()
+    assert lam.flags.c_contiguous and b.flags.c_contiguous
+    lam[0], b[1] = 99.0, 99.0
+    assert system.lam_array() is not lam and system.B_array() is not b
+    np.testing.assert_array_equal(system.lam_array(), [0.5, 0.5])
+    np.testing.assert_array_equal(system.B_array(), [2.0, 2.0])
+    empty = System(2, rotation=LinearRotor(B=1.0))
+    zeros = empty.lam_array()
+    zeros[:] = 5.0
+    np.testing.assert_array_equal(empty.lam_array(), [0.0, 0.0])

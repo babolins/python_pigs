@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import operator
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import ArrayLike
+
+if TYPE_CHECKING:
+    from pigs.system import System
 
 
 def as_int(value: object, name: str) -> int:
@@ -54,3 +59,44 @@ def broadcast_per_particle(value: float | np.ndarray, n_particles: int, name: st
     if arr.ndim == 1 and arr.shape[0] != n_particles:
         raise ValueError(f"{name} has {arr.shape[0]} values but there are {n_particles} particles")
     return np.array(np.broadcast_to(arr, (n_particles,)), dtype=np.float64)
+
+
+def finite_scalar(value: object, name: str) -> float:
+    """``value`` as a finite ``float``; ``TypeError`` if not a number, ``ValueError`` if
+    not finite."""
+    try:
+        x = float(value)  # type: ignore[arg-type]  # a TypeError is the check
+    except (TypeError, ValueError):
+        raise TypeError(f"{name} must be a real number, got {value!r}") from None
+    if not math.isfinite(x):
+        raise ValueError(f"{name} must be finite, got {x}")
+    return x
+
+
+def unit_vector(value: ArrayLike, name: str) -> np.ndarray:
+    """``value`` as a normalised float64 3-vector; ``ValueError`` if not (3,), non-finite
+    or zero."""
+    try:
+        v = np.array(value, dtype=np.float64)
+    except (TypeError, ValueError):
+        raise TypeError(f"{name} must be an array of 3 numbers") from None
+    if v.shape != (3,):
+        raise ValueError(f"{name} must have shape (3,), got {v.shape}")
+    if not np.all(np.isfinite(v)):
+        raise ValueError(f"{name} must be finite, got {v}")
+    norm = float(np.linalg.norm(v))
+    if norm == 0.0:
+        raise ValueError(f"{name} must not be the zero vector")
+    return v / norm
+
+
+def need_translation(system: System, who: str) -> None:
+    """``ValueError`` unless ``system`` has a translational DOF (``who`` names the caller)."""
+    if system.translation is None:
+        raise ValueError(f"{who} needs a translational degree of freedom")
+
+
+def need_rotation(system: System, who: str) -> None:
+    """``ValueError`` unless ``system`` has a rotational DOF (``who`` names the caller)."""
+    if system.rotation is None:
+        raise ValueError(f"{who} needs a rotational degree of freedom")

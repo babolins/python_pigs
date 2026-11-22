@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from pigs.dof.base import DOFKernels
     from pigs.path import TimeGrid
     from pigs.potentials.kernels import EnergyKernels
-    from pigs.trial.base import TrialKernels
+    from pigs.trial.kernels import TrialKernels
 
 
 class MoveContext(NamedTuple):

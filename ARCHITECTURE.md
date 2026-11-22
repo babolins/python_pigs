@@ -449,33 +449,77 @@ The action is a runtime object, replacing the compile-time flag `SECOND_ORDER` (
 
 ### 6.3 Trial wavefunction: `pigs/trial/`
 
-The trial wavefunction appears only at slices $0$ and $M-1$. User interface:
+The trial wavefunction appears only at slices $0$ and $M-1$. It is a Jastrow form with
+one- and two-body terms, mirroring the potential (§6.5):
+
+$$\ln\Psi_T=\sum_i f(x_i,u_i)+\sum_{i<j}w(\mathbf{dr}_{ij},u_i,u_j)$$
+
+The pair term may couple translations and rotations (for example $e^{-a\,u(\mathbf{dr},
+\hat n_i,\hat n_j)}$ for dipoles), so the DOFs are not assumed separable. Each term gives
+its value and, in a second function, its analytic derivatives:
 
 ```python
 @njit
-def log_ratio(x_end, u_end, p, xp, up, params):  # ln Ψ(new) − ln Ψ(old), particle p moved
-    ...
+def f(x, u, p, species_p, params): ...  # same signatures as potential terms
 @njit
-def kinetic_local(x_end, u_end, lam, B, params):  # Σ_i (−λ_i∇_i² + B_i L_i²) Ψ / Ψ
-    ...
+def f_derivs(
+    x, u, p, species_p, params, grad_x, grad_u
+): ...  # add ∇f and the tangential ∇_S f; return (∇²f, ∇_S² f)
+@njit
+def w(dr, ui, uj, i, j, species_i, species_j, params): ...  # symmetric under i <-> j
+@njit
+def w_derivs(
+    dr, ui, uj, i, j, species_i, species_j, params, grad_dr, grad_ui, grad_uj
+): ...  # add ∇_dr w and the tangential gradients; return (∇_dr² w, ∇_S,i² w, ∇_S,j² w)
 
 
-trial = pigs.TrialWavefunction(log_ratio, kinetic_local, params)
+trial = pigs.TrialWavefunction(f, f_derivs, w, w_derivs, params=params, cutoff=rc)
+trial = pigs.GaussianTrial(0.5) * pigs.FieldAlignedRotorTrial(1.0) * trial  # composition
 ```
 
-- `log_ratio` keeps the legacy contract of returning a ratio for a change to one particle
-  (legacy §6.8). It now receives the proposed coordinates explicitly instead of reading
-  shadow arrays.
-- The library adds $V(R_\text{end})$, from the energy cache, to `kinetic_local` to form the
-  local energy $E_L$. Problems no longer re-implement the mixed estimator (A5).
-- Built-in trial wavefunctions:
-  - `ConstantTrial` ($\Psi_T = 1$);
-  - `ProductTrial`, from a one-body $\ln\phi$ together with its local kinetic term;
-  - `GaussianTrial`;
-  - `ExponentialTrial`;
-  - `FieldAlignedRotorTrial` ($e^{a\cos\theta}$).
-- Planned: a Jastrow pair product, and an automatic finite-difference `kinetic_local` for
-  checking an analytic implementation against.
+- **Why derivatives.** With pair terms the local kinetic energy has cross terms:
+  $E_\text{kin}=\sum_i[-\lambda_i(\nabla_i^2F+|\nabla_iF|^2)-B_i(\nabla_{S,i}^2F+|\nabla_{S,i}F|^2)]$
+  with $F=\ln\Psi_T$, and $|\nabla_iF|^2$ couples every term acting on particle $i$. Each
+  term therefore supplies its gradient and Laplacian, and the library assembles the sum.
+  The rotor part uses the sphere: tangential gradients and the Laplace–Beltrami operator,
+  with $L^2=-\nabla_S^2$. LEGACY_REVIEW B15 is the flat-space version of the same terms.
+- **Derivative functions add** into gradient buffers that the caller has zeroed, so the
+  terms of a product chain without temporaries; a single term may also assign.
+- **Composition** works as in `Potential.__add__`: `A * B` concatenates the terms, and
+  `params` becomes the flat tuple of each term's params. A pair term has a `cutoff`
+  (exactly zero beyond it), and `validate(system)` requires `cutoff <= L_min/2` under
+  periodic boundaries. It also runs each term's validator.
+- **Kernels.** `pigs.trial.kernels.make_trial_kernels(trial, boundary)` builds them, as
+  `make_energy_kernels` does:
+  - `log_ratio(x_end, u_end, p, xp, up, species, params, work)` gives
+    $\ln\Psi(\text{new})-\ln\Psi(\text{old})$ when particle $p$ moves. It costs $2(N-1)$
+    pair calls and never allocates. It keeps the legacy one-particle contract (legacy
+    §6.8), with the proposed coordinates passed explicitly.
+  - `kinetic_local(x_end, u_end, lam, B, species, params)` runs once per measurement, and
+    allocates its $O(N)$ gradient buffers. Particles with $\lambda_i=0$ (or $B_i=0$) are
+    skipped for that DOF, not multiplied by zero.
+  - `x_end` is `(N, d)` and `u_end` is `(N, 3)`, each with a trailing dimension of 0 for an
+    absent DOF. `lam` and `B` come from `System.lam_array()` and `System.B_array()`.
+- **The mixed estimator.** The library adds $V(R_\text{end})$, from the energy cache, to
+  `kinetic_local` to form the local energy $E_L$. Problems no longer re-implement the
+  mixed estimator (A5).
+- **Built-ins** (one-body terms): `ConstantTrial` ($\Psi_T=1$, no terms),
+  `GaussianTrial(alpha)` ($e^{-\alpha r^2}$, any $d$), `ExponentialTrial(alpha)`
+  ($e^{-\alpha r}$) and `FieldAlignedRotorTrial(a, axis)` ($e^{a\,\hat n\cdot u}$).
+  - `GaussianTrial` and `ExponentialTrial` are origin-centred functions of the wrapped
+    position, so they reject a box that is periodic in any dimension (§4.4).
+  - `ExponentialTrial` has an infinite local energy at $r=0$. It is rejected in $d=1$,
+    because the kink at the origin puts a δ-function in $\nabla^2\Psi$ that no pointwise
+    $E_L$ can carry, so the mixed energy would be biased. For the oscillator
+    $-\tfrac12\partial_x^2+\tfrac12x^2$ with $e^{-|x|}$, at large β the pointwise estimate
+    gives −0.26 instead of $E_0=0.5$.
+- **`CustomTrial(log_ratio, kinetic_local, params)`** is the escape hatch for trials that
+  are not one- plus two-body. The user supplies both kernels, with the signatures above.
+- **`pigs.testing.check_trial`** compares `kinetic_local` with a finite-difference
+  Laplacian built only from `log_ratio`. It uses second differences along the coordinate
+  axes and, for rotors, along two orthogonal geodesics, which gives the Laplace–Beltrami
+  operator. It also checks that `log_ratio` is 0 for a null move and antisymmetric, and
+  that pair terms are symmetric. It catches the flat-space rotor derivatives of B15.
 
 ### 6.4 Moves: `pigs/moves/`
 
@@ -732,7 +776,8 @@ src/pigs/
     kernels.py             energy-cache strategies and ΔV kernel factories
     lattice_sums.py        Ewald lattice sums (dipolar coupling tensors)
   trial/
-    base.py                TrialWavefunction, ConstantTrial, ProductTrial
+    base.py                TrialWavefunction (Jastrow terms, composition), ConstantTrial, CustomTrial
+    kernels.py             log_ratio and kinetic_local kernel factory
     library.py             built-in trial wavefunctions
   moves/
     base.py                Move interface, MoveStats

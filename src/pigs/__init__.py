@@ -35,10 +35,10 @@ from pigs.simulation import BlockResult, Simulation
 from pigs.system import System
 from pigs.trial import (
     ConstantTrial,
+    CustomTrial,
     ExponentialTrial,
     FieldAlignedRotorTrial,
     GaussianTrial,
-    ProductTrial,
     TrialWavefunction,
 )
 
@@ -52,6 +52,7 @@ __all__ = [
     "ConstantTrial",
     "CouplingTensor",
     "CustomPotential",
+    "CustomTrial",
     "DipoleDipole",
     "ExponentialTrial",
     "ExternalField",
@@ -74,7 +75,6 @@ __all__ = [
     "Polarization",
     "Potential",
     "PrimitiveAction",
-    "ProductTrial",
     "QuarticTrap",
     "RadialDensity",
     "RigidMove",

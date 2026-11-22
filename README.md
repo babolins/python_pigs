@@ -12,9 +12,10 @@ so there is no C or Fortran to write and nothing to rebuild when the physics cha
 
 > **Status: pre-alpha, not yet functional.** The foundations are implemented and tested:
 > random numbers, geometry, boundaries, the time grid, path storage and the
-> degree-of-freedom kernels, including the rotor propagator. Potentials, trial
-> wavefunctions, actions, moves and the `Simulation` driver are still stubs that raise
-> `NotImplementedError`, so nothing can be simulated yet. This README describes the target
+> degree-of-freedom kernels, including the rotor propagator. So are the potentials, the
+> energy cache, the dipolar lattice sums and the trial wavefunctions. Actions, moves and
+> the `Simulation` driver are still stubs that raise `NotImplementedError`, so nothing can
+> be simulated yet. This README describes the target
 > API, which the stubs already follow. The library re-implements an earlier Fortran code,
 > kept in [`legacy/`](legacy/).
 
@@ -298,13 +299,23 @@ def pair(dr, ui, uj, i, j, species_i, species_j, params):
 pot = pigs.Potential(one_body=one_body, pair=pair, params=params, cutoff=float("inf"))
 ```
 
-**Example: a Lennard-Jones fluid in a periodic box.**
+**Example: a Lennard-Jones fluid in a periodic box.** These functions run millions of
+times per sweep, so the examples write small loops rather than `(dr * dr).sum()`, which
+would allocate a temporary array on every call:
 
 ```python
 @njit
+def dot(a, b):
+    s = 0.0
+    for k in range(a.shape[0]):
+        s += a[k] * b[k]
+    return s
+
+
+@njit
 def lennard_jones(dr, ui, uj, i, j, si, sj, params):
     eps, sigma, rc = params[0], params[1], params[2]
-    r2 = (dr * dr).sum()
+    r2 = dot(dr, dr)
     if r2 > rc * rc:
         return 0.0
     s6 = (sigma * sigma / r2) ** 3
@@ -320,9 +331,9 @@ and needs 3D translations so that `dr` and `u` have the same length.
 ```python
 @njit
 def dipolar(dr, ui, uj, i, j, si, sj, params):
-    r2 = (dr * dr).sum()
+    r2 = dot(dr, dr)
     r = np.sqrt(r2)
-    return params[0] * (np.dot(ui, uj) - 3.0 * np.dot(ui, dr) * np.dot(uj, dr) / r2) / (r2 * r)
+    return params[0] * (dot(ui, uj) - 3.0 * dot(ui, dr) * dot(uj, dr) / r2) / (r2 * r)
 
 
 pot = pigs.Potential(pair=dipolar, params=np.array([0.5])) + pigs.ExternalField(strength=1.0)
@@ -333,7 +344,7 @@ pot = pigs.Potential(pair=dipolar, params=np.array([0.5])) + pigs.ExternalField(
 ```python
 @njit
 def soft_core(dr, ui, uj, i, j, si, sj, params):
-    return params[si, sj] * np.exp(-(dr * dr).sum())
+    return params[si, sj] * np.exp(-dot(dr, dr))
 
 
 pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
@@ -347,7 +358,9 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
   changing a global afterwards has no effect. Values in `params` can change between runs
   without recompiling. `params` can be an array, a tuple of arrays, or any other
   Numba-compatible value.
-- Avoid allocating arrays inside `pair`, because it is called $O(N)$ times per move.
+- Avoid allocating arrays inside `pair`, because it is called $O(N)$ times per move:
+  array expressions such as `dr * dr` create a temporary on every call. Use loops, and
+  avoid `np.dot`, which in Numba needs SciPy's BLAS.
 - Under periodic boundaries:
   - set `cutoff` for short-range interactions; the simulation checks it against half the
     box length;
@@ -371,59 +384,81 @@ The first simulation in each process compiles your functions, which takes a few 
 ## Writing a trial wavefunction
 
 The trial wavefunction $\Psi_T$ enters only at the two path ends. A good $\Psi_T$ shortens
-the $\beta$ needed for convergence and lowers the variance of the energy. You supply two
-`@njit` functions:
+the $\beta$ needed for convergence and lowers the variance of the energy. It is a Jastrow
+form with one- and two-body terms, like the potential:
+
+$$\ln\Psi_T=\sum_i f(x_i,u_i)+\sum_{i<j}w(\mathbf{dr}_{ij},u_i,u_j).$$
+
+The value functions have the same signatures as potential terms. The pair term can depend
+on `dr` and on both orientations together. Each term also needs a function for its
+derivatives, from which the library computes the local kinetic energy, including the
+cross terms between terms. For example, a McMillan pair Jastrow $w=-(b/r)^5$, for which
+$\nabla w=5b^5r^{-7}\,\mathbf{dr}$ and $\nabla^2w=-5(7-d)\,b^5r^{-7}$, times a Gaussian:
 
 ```python
 @njit
-def log_ratio(x_end, u_end, p, xp, up, params):
-    """ln Psi(new) - ln Psi(old) when particle p in the end slice (x_end, u_end)
-    moves to (xp, up)."""
-    ...
+def mcmillan(dr, ui, uj, i, j, si, sj, params):
+    r2 = dot(dr, dr)  # the loop helper from the potential examples
+    return -((params[0] ** 2 / r2) ** 2.5)
 
 
 @njit
-def kinetic_local(x_end, u_end, lam, B, params):
-    """sum_i (-lam_i nabla_i^2 + B_i L_i^2) Psi / Psi for one end slice.
-    lam and B are per-particle arrays."""
-    ...
+def mcmillan_derivs(dr, ui, uj, i, j, si, sj, params, grad_dr, grad_ui, grad_uj):
+    b5 = params[0] ** 5
+    r2 = dot(dr, dr)
+    r_7 = r2**-3.5
+    for a in range(dr.shape[0]):
+        grad_dr[a] += 5.0 * b5 * r_7 * dr[a]  # ADD into the gradient buffers
+    # Laplacians: in dr, and on the sphere for ui and uj (w does not depend on them)
+    return -5.0 * (7.0 - dr.shape[0]) * b5 * r_7, 0.0, 0.0
 
 
-trial = pigs.TrialWavefunction(log_ratio, kinetic_local, params=params)
+jastrow = pigs.TrialWavefunction(pair=mcmillan, pair_derivs=mcmillan_derivs, params=np.array([1.1]))
+trial = pigs.GaussianTrial(0.2) * jastrow
 ```
 
-The library adds the potential energy to `kinetic_local` to form the local energy, and
-computes the mixed estimator itself.
+- **One-body terms** take `one_body(x, u, p, species_p, params)` and
+  `one_body_derivs(x, u, p, species_p, params, grad_x, grad_u) -> (lap_x, lap_u)`.
+- **Derivative functions add** their gradients into buffers the library has zeroed.
+- **Rotor derivatives are taken on the sphere.** `grad_u` must be the tangential gradient
+  ($c-(c\cdot u)\,u$ for $f=c\cdot u$), and the returned Laplacian is the
+  Laplace–Beltrami operator ($-2\,c\cdot u$). Using the flat-space gradient and
+  Laplacian instead is a mistake the legacy code made.
+- **Composition and parameters.** Multiply trial wavefunctions with `*`; `params` then
+  becomes a tuple, one entry per term, as for potentials. It can be reassigned without
+  recompiling.
+- **Pair cutoffs.** A pair term can have a `cutoff`, beyond which it is zero. Under
+  periodic boundaries the cutoff must be at most half the box. Make the term go smoothly
+  to zero there, or the kink biases the energy.
+- **Validators.** Both kinds of term accept `name=` and `validator=` (a function of the
+  `System` that raises if the term does not fit it).
+- **Other trial forms.** For a trial that is not one- plus two-body, use
+  `pigs.CustomTrial(log_ratio, kinetic_local, params)` and supply both kernels yourself
+  (see its docstring).
 
-**Product trial wavefunctions.** For $\ln\Psi=\sum_i f(x_i,u_i)$ you only need the
-one-particle pieces. For example, a Gaussian $\phi=e^{-a r^2}$, for which
-$-\lambda\nabla^2\phi/\phi=\lambda(2ad-4a^2r^2)$:
-
-```python
-@njit
-def log_phi(x, u, params):
-    return -params[0] * (x * x).sum()
-
-
-@njit
-def kinetic_one_body(x, u, lam, B, params):
-    a = params[0]
-    return lam * (2.0 * a * x.shape[0] - 4.0 * a * a * (x * x).sum())
-
-
-trial = pigs.ProductTrial(log_phi, kinetic_one_body, params=np.array([0.4]))
-```
-
-Built-in trial wavefunctions:
+Built-in trial wavefunctions (one-body terms, so they combine with each other and with
+your own):
 
 - `pigs.ConstantTrial()`: $\Psi_T = 1$;
-- `pigs.GaussianTrial(alpha)`;
-- `pigs.ExponentialTrial(alpha)`;
-- `pigs.FieldAlignedRotorTrial(a, axis)`.
+- `pigs.GaussianTrial(alpha)`: $e^{-\alpha r^2}$ in any dimension;
+- `pigs.ExponentialTrial(alpha)`: $e^{-\alpha r}$ for $d\ge2$. Its local energy is
+  $+\infty$ at $r = 0$. In $d = 1$ it is rejected, because the kink at the origin would
+  bias the mixed energy;
+- `pigs.FieldAlignedRotorTrial(a, axis)`: $e^{a\,\hat n\cdot u}$, with `axis`
+  normalised (default $z$).
 
-Check a new trial wavefunction with `pigs.testing.check_trial(trial, system, rng)`. It
-compares `kinetic_local` against a finite-difference Laplacian built from `log_ratio`,
-which catches most algebra mistakes.
+`GaussianTrial` and `ExponentialTrial` are centred on the origin and reject periodic
+boxes, where a function of the wrapped position would jump at the box edge.
+
+Check a new trial wavefunction with `pigs.testing.check_trial(trial, system, rng)`:
+
+- It compares the kinetic energy computed from your derivatives with a finite-difference
+  Laplacian of $\ln\Psi_T$ (along geodesics on the sphere for rotors).
+- It checks that `log_ratio` is 0 for a null move and antisymmetric, and that pair terms
+  are symmetric.
+
+That catches most algebra mistakes. Finite differences cannot see a kink or cusp in
+$\Psi_T$, so make sure it is smooth.
 
 ---
 
