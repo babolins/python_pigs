@@ -1,0 +1,553 @@
+"""Exact reference solutions for tests (IMPLEMENTATION_PLAN §0.3).
+
+These make most physics tests *exact at finite tau*: they describe the same discrete path
+distribution that ``pigs`` samples, so the only allowed discrepancy is statistical.
+
+Conventions (shared with ``pigs``): hbar = 1; ``lam`` = hbar^2 / 2m and ``B`` are the
+translational and rotational kinetic constants; ``M = n_slices`` beads numbered
+``0 .. M-1``; ``tau = beta / (M - 1)``; the trial function sits at slices 0 and M-1. The
+discrete PIGS density is
+
+    P(R_0..R_{M-1}) ∝ Psi_T(R_0) Psi_T(R_{M-1}) prod_links rho_free(R_s, R_{s+1}; tau)
+                      × prod_blocks w_block,
+
+where ``w_block = sum_k c_k prod_j exp(-tau a_kj V(R_{s_b + j}))`` (see :data:`PRIMITIVE`
+and :data:`EXTRAPOLATED`). ``MixedEnergy`` quantities are ``(V_c, T, E_mix)`` with
+``E_mix`` the local energy averaged over both ends and ``T = E_mix - V_c``.
+
+Contents:
+
+- :class:`GaussianPath`: closed-form precision/covariance of the path for a quadratic
+  potential and Gaussian trial with the primitive action (any M, tau, any number of
+  coupled coordinates).
+- :class:`TransferMatrix`: 1D translations on a uniform grid, or a linear rotor in the
+  ``m = 0`` sector (potential and trial depending only on ``z = cos theta``) on
+  Gauss–Legendre nodes; both actions.
+- :func:`free_rotor_correlation`: ``<P_l(u_s . u_s')>`` for free rotors.
+- Exact diagonalisation: :func:`grid_1d_energies` (sinc-DVR), :func:`rotor_m0_energies`
+  (single dipole), :func:`coupled_rotors_m0_energies` (two coupled rotors).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cached_property
+
+import numpy as np
+from scipy import linalg
+
+# ------------------------------------------------------------------- actions
+
+
+@dataclass(frozen=True)
+class ActionBlock:
+    """Potential part of an action as a weighted sum of products over the beads of a block.
+
+    A block spans ``links`` links (``links + 1`` beads). Its weight is
+    ``sum_k c_k prod_j exp(-tau a_kj V_j)`` for ``(c_k, a_k)`` in ``terms``. Adjacent blocks
+    share their boundary bead.
+    """
+
+    name: str
+    links: int
+    terms: tuple[tuple[float, tuple[float, ...]], ...]
+    #: ``n_slices - 1`` must be a multiple of this (the centre must be a block boundary).
+    link_multiple: int
+
+
+#: Primitive (trapezoid) action: one link per block, weights 1/2 at each end.
+PRIMITIVE = ActionBlock("primitive", 1, ((1.0, (0.5, 0.5)),), link_multiple=2)
+
+#: 6th-order Zillich–Mayrhofer–Chin extrapolation of the trapezoid over blocks of 4 links:
+#: steps tau, 2 tau and 4 tau (``greens_function.f90:147-214``). Blocks start at slice 0.
+EXTRAPOLATED = ActionBlock(
+    "extrapolated",
+    4,
+    (
+        (64.0 / 45.0, (0.5, 1.0, 1.0, 1.0, 0.5)),
+        (-4.0 / 9.0, (1.0, 0.0, 2.0, 0.0, 1.0)),
+        (1.0 / 45.0, (2.0, 0.0, 0.0, 0.0, 2.0)),
+    ),
+    link_multiple=8,
+)
+
+
+def _check_slices(n_slices: int, action: ActionBlock) -> None:
+    if n_slices < 3 or (n_slices - 1) % action.link_multiple:
+        if action.link_multiple == 2:
+            raise ValueError(f"n_slices must be odd and >= 3 for the {action.name} action")
+        raise ValueError(
+            f"n_slices - 1 must be a positive multiple of {action.link_multiple} for the "
+            f"{action.name} action (got n_slices = {n_slices})"
+        )
+
+
+# ------------------------------------------------------------- Gaussian path
+
+
+class GaussianPath:
+    """Exact discrete path distribution for a quadratic problem, primitive action.
+
+    The potential is ``V(x) = x^T K x / 2`` and the trial function ``ln Psi_T = -x^T A x``
+    over ``n`` coordinates (all particles and dimensions, flattened). ``HarmonicTrap(k)``
+    is ``K = k I`` and ``GaussianTrial(alpha)`` is ``A = alpha I``. The path density is then
+    Gaussian with an ``(M n) x (M n)`` precision matrix known in closed form.
+
+    Parameters
+    ----------
+    lam
+        Scalar or per-coordinate array, length ``n``.
+    k
+        Scalar (times identity) or ``(n, n)`` symmetric matrix.
+    trial_alpha
+        Scalar (times identity) or ``(n, n)`` symmetric matrix ``A``.
+    """
+
+    def __init__(self, beta: float, n_slices: int, *, lam, k, trial_alpha) -> None:
+        _check_slices(n_slices, PRIMITIVE)
+        n = max(np.size(lam), _dim(k), _dim(trial_alpha))
+        self.beta = float(beta)
+        self.n_slices = n_slices
+        self.tau = self.beta / (n_slices - 1)
+        self.center = (n_slices - 1) // 2
+        self.lam = np.broadcast_to(np.asarray(lam, dtype=float), (n,)).copy()
+        self.k = _as_matrix(k, n)
+        self.trial_alpha = _as_matrix(trial_alpha, n)
+        self.n = n
+        _ = self.precision  # validate now: raises if the density is improper
+
+    @cached_property
+    def precision(self) -> np.ndarray:
+        """Precision matrix ``P`` with density ∝ exp(-X^T P X / 2), slice-major ordering
+        (index ``s * n + i``)."""
+        m, tau = self.n_slices, self.tau
+        links = np.zeros((m, m))
+        i = np.arange(m - 1)
+        links[i, i] += 1
+        links[i + 1, i + 1] += 1
+        links[i, i + 1] = links[i + 1, i] = -1
+        weights = np.ones(m)
+        weights[[0, -1]] = 0.5
+        ends = np.zeros((m, m))
+        ends[0, 0] = ends[-1, -1] = 1.0
+        p = (
+            np.kron(links, np.diag(1.0 / (2.0 * self.lam * tau)))
+            + np.kron(np.diag(tau * weights), self.k)
+            + np.kron(ends, 2.0 * self.trial_alpha)
+        )
+        try:
+            linalg.cholesky(p)
+        except linalg.LinAlgError:
+            raise ValueError("path precision is not positive definite (improper density)") from None
+        return p
+
+    @cached_property
+    def covariance(self) -> np.ndarray:
+        """Full covariance, shape ``(M, n, M, n)``."""
+        cov = linalg.inv(self.precision)
+        return cov.reshape(self.n_slices, self.n, self.n_slices, self.n)
+
+    def slice_covariance(self, s: int) -> np.ndarray:
+        """``<x_s x_s^T>``, shape ``(n, n)`` (the mean is zero)."""
+        return self.covariance[s, :, s, :]
+
+    def potential(self, s: int) -> float:
+        """``<V(x_s)>``."""
+        return 0.5 * float(np.trace(self.k @ self.slice_covariance(s)))
+
+    def local_energy(self, s: int) -> float:
+        """``<E_L(x_s)>`` with ``E_L = sum_i lam_i (2 A_ii - 4 (A x)_i^2) + V``."""
+        c = self.slice_covariance(s)
+        a = self.trial_alpha
+        kinetic = np.sum(self.lam * (2.0 * np.diag(a) - 4.0 * np.diag(a @ c @ a)))
+        return float(kinetic) + self.potential(s)
+
+    def energy(self) -> tuple[float, float, float]:
+        """``(V_c, T, E_mix)`` as reported by ``MixedEnergy`` (totals, not per particle)."""
+        e_mix = 0.5 * (self.local_energy(0) + self.local_energy(self.n_slices - 1))
+        v_c = self.potential(self.center)
+        return v_c, e_mix - v_c, e_mix
+
+
+def _dim(a) -> int:
+    a = np.asarray(a)
+    return a.shape[0] if a.ndim else 1
+
+
+def _as_matrix(a, n: int) -> np.ndarray:
+    a = np.asarray(a, dtype=float)
+    if a.ndim == 0:
+        return a * np.eye(n)
+    if a.shape != (n, n) or not np.allclose(a, a.T):
+        raise ValueError(f"expected a symmetric ({n}, {n}) matrix")
+    return a
+
+
+# ----------------------------------------------------------- transfer matrix
+
+# Accuracy requirements checked by the grid builders.
+_EDGE_TOLERANCE = 1e-12  # marginal density at the grid edge, relative to its maximum
+_SPACING_PER_WIDTH = 0.5  # grid spacing / sqrt(2 lam tau); trapezoid error ~exp(-2 pi^2 / r^2)
+_LMAX_CUTOFF = 40.0  # drop rotor terms with exp(-B tau l(l+1)) < exp(-40)
+
+
+class TransferMatrix:
+    """Exact finite-tau marginals of the discrete path density on a quadrature grid.
+
+    Every action here factorises over beads within a block, so marginals, correlations and
+    ``E_mix`` are matrix products. Build one with :meth:`translation_1d` or
+    :meth:`rotor_m0`; the generic constructor takes the quadrature directly.
+
+    Parameters
+    ----------
+    nodes, weights
+        Quadrature nodes and weights for one bead.
+    kernel
+        Symmetric free link ``rho(x_i, x_j; tau)`` (any constant factor).
+    potential, log_psi, local_energy
+        ``V``, ``ln Psi_T`` and ``E_L`` evaluated at the nodes.
+
+    With the extrapolated action the block weight can be negative for some configurations;
+    the reference uses the signed weight (which is what ``pigs`` samples whenever negative
+    weights don't occur in practice).
+    """
+
+    def __init__(
+        self,
+        nodes: np.ndarray,
+        weights: np.ndarray,
+        kernel: np.ndarray,
+        potential: np.ndarray,
+        log_psi: np.ndarray,
+        local_energy: np.ndarray,
+        *,
+        beta: float,
+        n_slices: int,
+        action: ActionBlock,
+    ) -> None:
+        _check_slices(n_slices, action)
+        self.nodes = np.asarray(nodes, dtype=float)
+        self.weights = np.asarray(weights, dtype=float)
+        self.kernel = np.asarray(kernel, dtype=float)
+        self.potential = np.asarray(potential, dtype=float)
+        self.local_energy = np.asarray(local_energy, dtype=float)
+        log_psi = np.asarray(log_psi, dtype=float)
+        self.psi = np.exp(log_psi - log_psi.max())
+        self.beta = float(beta)
+        self.n_slices = n_slices
+        self.tau = self.beta / (n_slices - 1)
+        self.center = (n_slices - 1) // 2
+        self.action = action
+        self.n_blocks = (n_slices - 1) // action.links
+        # diag[k][j] = exp(-tau a_kj V) for term k at block position j.
+        self._coef = np.array([c for c, _ in action.terms])
+        self._diag = np.array(
+            [[np.exp(-self.tau * aj * self.potential) for aj in a] for _, a in action.terms]
+        )
+
+    # ----------------------------------------------------------- builders
+
+    @classmethod
+    def translation_1d(
+        cls,
+        *,
+        lam: float,
+        potential: Callable[[np.ndarray], np.ndarray],
+        log_psi: Callable[[np.ndarray], np.ndarray],
+        local_energy: Callable[[np.ndarray], np.ndarray],
+        beta: float,
+        n_slices: int,
+        action: ActionBlock,
+        x_max: float = 8.0,
+        n_grid: int | None = None,
+    ) -> TransferMatrix:
+        """One particle in 1D on the uniform grid ``[-x_max, x_max]``.
+
+        The free link is ``exp(-(x - y)^2 / (4 lam tau))``. ``n_grid`` defaults to a spacing
+        of ``sqrt(2 lam tau) / 3``. Raises ``ValueError`` if the spacing is too coarse for the
+        link width, or the range too narrow for the density (marginal at the edge above
+        1e-12 of its peak at any slice).
+        """
+        _check_slices(n_slices, action)
+        tau = beta / (n_slices - 1)
+        width = np.sqrt(2.0 * lam * tau)
+        if n_grid is None:
+            n_grid = int(np.ceil(2 * x_max / (width / 3))) + 1
+        x = np.linspace(-x_max, x_max, n_grid)
+        h = x[1] - x[0]
+        if h > _SPACING_PER_WIDTH * width:
+            raise ValueError(
+                f"grid spacing {h:.3g} too coarse for the link width {width:.3g}: use "
+                f"n_grid >= {int(np.ceil(2 * x_max / (_SPACING_PER_WIDTH * width))) + 1}"
+            )
+        kernel = np.exp(-((x[:, None] - x[None, :]) ** 2) / (4.0 * lam * tau))
+        tm = cls(
+            x,
+            np.full(n_grid, h),
+            kernel,
+            potential(x),
+            log_psi(x),
+            local_energy(x),
+            beta=beta,
+            n_slices=n_slices,
+            action=action,
+        )
+        tm._check_range()
+        return tm
+
+    @classmethod
+    def rotor_m0(
+        cls,
+        *,
+        B: float,
+        potential: Callable[[np.ndarray], np.ndarray],
+        log_psi: Callable[[np.ndarray], np.ndarray],
+        local_energy: Callable[[np.ndarray], np.ndarray],
+        beta: float,
+        n_slices: int,
+        action: ActionBlock,
+        n_nodes: int | None = None,
+    ) -> TransferMatrix:
+        """One linear rotor whose potential and trial depend only on ``z = cos theta``.
+
+        Integrating each link over the relative azimuth gives the ``m = 0`` kernel
+        (:func:`rotor_kernel_m0`) on the measure ``dz``, evaluated on Gauss–Legendre nodes.
+        The callables receive ``z``.
+        """
+        _check_slices(n_slices, action)
+        b_tau = B * beta / (n_slices - 1)
+        lmax = rotor_lmax(b_tau)
+        if n_nodes is None:
+            n_nodes = 2 * lmax + 32
+        if n_nodes < lmax + 16:
+            raise ValueError(f"n_nodes must be >= {lmax + 16} to resolve the kernel (lmax={lmax})")
+        z, w = np.polynomial.legendre.leggauss(n_nodes)
+        return cls(
+            z,
+            w,
+            rotor_kernel_m0(z, b_tau, lmax),
+            potential(z),
+            log_psi(z),
+            local_energy(z),
+            beta=beta,
+            n_slices=n_slices,
+            action=action,
+        )
+
+    # ------------------------------------------------------------ sweeps
+
+    def _block_left(self, vec: np.ndarray, k: int, upto: int) -> np.ndarray:
+        """Apply term k of a block from position 0 through ``upto`` (diag at ``upto``
+        included, its weight not)."""
+        for j in range(upto):
+            vec = (vec * self._diag[k, j] * self.weights) @ self.kernel
+        return vec * self._diag[k, upto]
+
+    def _block_right(self, vec: np.ndarray, k: int, after: int) -> np.ndarray:
+        """Apply term k of a block from the end back to just after position ``after``."""
+        for j in range(self.action.links, after, -1):
+            vec = self.kernel @ (vec * self._diag[k, j] * self.weights)
+        return vec
+
+    @cached_property
+    def _left(self) -> list[np.ndarray]:
+        """``left[b]``: everything left of block boundary ``b`` (weight at ``b`` excluded),
+        normalised to max 1."""
+        out = [self.psi]
+        for _ in range(self.n_blocks):
+            v = sum(
+                c * self._block_left(out[-1], k, self.action.links)
+                for k, c in enumerate(self._coef)
+            )
+            out.append(v / np.abs(v).max())
+        return out
+
+    @cached_property
+    def _right(self) -> list[np.ndarray]:
+        """``right[b]``: everything right of block boundary ``b`` including block b's
+        diagonal there (weight excluded), normalised to max 1."""
+        out = [self.psi]
+        for _ in range(self.n_blocks):
+            v = sum(
+                c * self._diag[k, 0] * self._block_right(out[-1], k, 0)
+                for k, c in enumerate(self._coef)
+            )
+            out.append(v / np.abs(v).max())
+        return out[::-1]
+
+    def marginal(self, s: int) -> np.ndarray:
+        """Probability of each node at slice ``s`` (sums to 1; includes the quadrature
+        weight, so ``expectation(f, s) = marginal(s) @ f``)."""
+        if not 0 <= s < self.n_slices:
+            raise IndexError(s)
+        if s == self.n_slices - 1:
+            p = self._left[-1] * self.weights * self.psi
+        else:
+            b, j = divmod(s, self.action.links)
+            p = (
+                sum(
+                    c
+                    * self._block_left(self._left[b], k, j)
+                    * self._block_right(self._right[b + 1], k, j)
+                    for k, c in enumerate(self._coef)
+                )
+                * self.weights
+            )
+        return p / p.sum()
+
+    def expectation(self, f: np.ndarray, s: int) -> float:
+        """``<f(x_s)>`` for ``f`` given at the nodes."""
+        return float(self.marginal(s) @ f)
+
+    def correlation(self, f: np.ndarray, g: np.ndarray, s: int, t: int) -> float:
+        """``<f(x_s) g(x_t)>`` for functions given at the nodes."""
+        return self._sweep({s: f, t: g} if s != t else {s: f * g}) / self._sweep({})
+
+    def _sweep(self, insert: dict[int, np.ndarray]) -> float:
+        """Path integral with diagonal insertions, up to a factor common to all calls."""
+        ones = np.ones_like(self.nodes)
+        vec = self.psi
+        log_scale = 0.0
+        for b in range(self.n_blocks):
+            s0 = b * self.action.links
+            total = 0.0
+            for k, c in enumerate(self._coef):
+                v = vec
+                for j in range(self.action.links):
+                    v = (
+                        v * self._diag[k, j] * self.weights * insert.get(s0 + j, ones)
+                    ) @ self.kernel
+                total = total + c * v * self._diag[k, -1]
+            scale = np.abs(total).max()
+            vec = total / scale
+            log_scale += np.log(scale)
+        end = insert.get(self.n_slices - 1, ones)
+        return float(vec @ (self.weights * self.psi * end)) * np.exp(log_scale - self._log_norm)
+
+    @cached_property
+    def _log_norm(self) -> float:
+        # Fixed reference scale so that _sweep values stay O(1); computed with no insertions.
+        vec, log_scale = self.psi, 0.0
+        for _ in range(self.n_blocks):
+            v = sum(
+                c * self._block_left(vec, k, self.action.links) for k, c in enumerate(self._coef)
+            )
+            scale = np.abs(v).max()
+            vec, log_scale = v / scale, log_scale + np.log(scale)
+        return log_scale
+
+    def energy(self) -> tuple[float, float, float]:
+        """``(V_c, T, E_mix)`` as reported by ``MixedEnergy``."""
+        e_mix = 0.5 * (
+            self.expectation(self.local_energy, 0)
+            + self.expectation(self.local_energy, self.n_slices - 1)
+        )
+        v_c = self.expectation(self.potential, self.center)
+        return v_c, e_mix - v_c, e_mix
+
+    def _check_range(self) -> None:
+        for s in range(self.n_slices):
+            p = self.marginal(s) / self.weights
+            edge = max(abs(p[0]), abs(p[-1])) / np.abs(p).max()
+            if edge > _EDGE_TOLERANCE:
+                raise ValueError(
+                    f"grid range [{self.nodes[0]:g}, {self.nodes[-1]:g}] too narrow: the "
+                    f"marginal at slice {s} is {edge:.2g} of its peak at the edge"
+                )
+
+
+# --------------------------------------------------------------------- rotors
+
+
+def rotor_lmax(b_tau: float, cutoff: float = _LMAX_CUTOFF) -> int:
+    """Smallest ``l`` with ``B tau l (l + 1) > cutoff``."""
+    return int(np.ceil((-1 + np.sqrt(1 + 4 * cutoff / b_tau)) / 2))
+
+
+def legendre_table(z: np.ndarray, lmax: int) -> np.ndarray:
+    """``P_l(z)`` for ``l = 0..lmax``, shape ``(lmax + 1, len(z))`` (Bonnet recursion)."""
+    p = np.empty((lmax + 1, z.size))
+    p[0] = 1.0
+    if lmax:
+        p[1] = z
+    for l in range(1, lmax):
+        p[l + 1] = ((2 * l + 1) * z * p[l] - l * p[l - 1]) / (l + 1)
+    return p
+
+
+def rotor_kernel_m0(z: np.ndarray, B_tau: float, lmax: int | None = None) -> np.ndarray:
+    """Free-rotor propagator integrated over the relative azimuth:
+
+    ``K(z, z') = sum_l (2l + 1)/2 exp(-B tau l(l+1)) P_l(z) P_l(z')``,
+
+    a conditional density on the measure ``dz'``. Follows from
+    ``rho(cos gamma) = sum_l (2l+1)/(4 pi) exp(-B tau l(l+1)) P_l(cos gamma)`` and the
+    addition theorem.
+    """
+    if lmax is None:
+        lmax = rotor_lmax(B_tau)
+    p = legendre_table(np.asarray(z, dtype=float), lmax)
+    l = np.arange(lmax + 1)
+    coef = (2 * l + 1) / 2 * np.exp(-B_tau * l * (l + 1))
+    return (p.T * coef) @ p
+
+
+def free_rotor_correlation(l: int, B: float, tau: float, ds: int) -> float:
+    """``<P_l(u_s . u_s')>`` for free rotors with ``|s - s'| = ds``: the exact propagator
+    composes, so this is ``exp(-B l(l+1) tau |ds|)`` for any action (V = 0)."""
+    return float(np.exp(-B * l * (l + 1) * tau * abs(ds)))
+
+
+def _z_matrix(lmax: int) -> np.ndarray:
+    """``<l|cos theta|l'>`` in normalised ``m = 0`` Legendre functions."""
+    l = np.arange(lmax)
+    off = (l + 1) / np.sqrt((2 * l + 1) * (2 * l + 3))
+    return np.diag(off, 1) + np.diag(off, -1)
+
+
+def rotor_m0_energies(*, B: float, field: float, lmax: int) -> np.ndarray:
+    """Eigenvalues of ``B L^2 - field cos theta`` in the ``m = 0`` sector (single dipole in
+    a field), basis ``l = 0..lmax``, ascending."""
+    l = np.arange(lmax + 1)
+    off = -field * (l[:-1] + 1) / np.sqrt((2 * l[:-1] + 1) * (2 * l[:-1] + 3))
+    return linalg.eigh_tridiagonal(B * l * (l + 1.0), off, eigvals_only=True)
+
+
+def coupled_rotors_m0_energies(*, B: float, alpha: float, field: float, lmax: int) -> np.ndarray:
+    """Eigenvalues of ``B (L1^2 + L2^2) + alpha z1 z2 - field (z1 + z2)`` in the
+    ``m1 = m2 = 0`` sector, basis ``P_l1 P_l2`` with ``l1, l2 <= lmax``, ascending."""
+    l = np.arange(lmax + 1)
+    one = np.eye(lmax + 1)
+    rot = np.diag(B * l * (l + 1.0))
+    z = _z_matrix(lmax)
+    h = (
+        np.kron(rot, one)
+        + np.kron(one, rot)
+        + alpha * np.kron(z, z)
+        - field * (np.kron(z, one) + np.kron(one, z))
+    )
+    return linalg.eigh(h, eigvals_only=True)
+
+
+# ----------------------------------------------------------------- 1D grids
+
+
+def grid_1d_energies(
+    potential: Callable[[np.ndarray], np.ndarray],
+    *,
+    lam: float,
+    x_max: float,
+    n_grid: int,
+    n_levels: int = 1,
+) -> np.ndarray:
+    """Lowest ``n_levels`` eigenvalues of ``-lam d^2/dx^2 + V(x)`` by sinc-DVR
+    (Colbert–Miller) on the uniform grid ``[-x_max, x_max]``; converges exponentially in
+    the spacing for smooth potentials."""
+    x = np.linspace(-x_max, x_max, n_grid)
+    h = x[1] - x[0]
+    d = np.arange(n_grid)[:, None] - np.arange(n_grid)[None, :]
+    with np.errstate(divide="ignore"):
+        t = np.where(d == 0, np.pi**2 / 3, 2.0 * (-1.0) ** d / d.astype(float) ** 2)
+    hamiltonian = lam / h**2 * t + np.diag(potential(x))
+    return linalg.eigh(hamiltonian, eigvals_only=True, subset_by_index=[0, n_levels - 1])

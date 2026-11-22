@@ -1,0 +1,351 @@
+"""Tests for the exact reference solutions (IMPLEMENTATION_PLAN §0.3, step 0.4).
+
+Units: hbar = 1 and lambda = hbar^2 / 2m, so the harmonic oscillator V = k x^2 / 2 has
+omega = sqrt(2 lambda k).
+"""
+
+import numpy as np
+import pytest
+
+from helpers.reference import (
+    EXTRAPOLATED,
+    PRIMITIVE,
+    GaussianPath,
+    TransferMatrix,
+    coupled_rotors_m0_energies,
+    free_rotor_correlation,
+    grid_1d_energies,
+    rotor_kernel_m0,
+    rotor_m0_energies,
+)
+
+LAM = 0.5  # m = 1
+
+
+def ho_omega(k, lam=LAM):
+    return np.sqrt(2 * lam * k)
+
+
+def quartic_tm(beta, n_slices, action, *, k=1.0, alpha=0.5, x_max=6.0, n_grid=None):
+    """1D quartic oscillator V = k x^4 with GaussianTrial(alpha)."""
+    return TransferMatrix.translation_1d(
+        lam=LAM,
+        potential=lambda x: k * x**4,
+        log_psi=lambda x: -alpha * x**2,
+        local_energy=lambda x: LAM * (2 * alpha - 4 * alpha**2 * x**2) + k * x**4,
+        beta=beta,
+        n_slices=n_slices,
+        action=action,
+        x_max=x_max,
+        n_grid=n_grid,
+    )
+
+
+def dipole_tm(beta, n_slices, action, *, B=1.0, u=2.0, a=1.0, n_nodes=None):
+    """Single linear rotor, V = -u cos(theta), FieldAlignedRotorTrial(a)."""
+    return TransferMatrix.rotor_m0(
+        B=B,
+        potential=lambda z: -u * z,
+        log_psi=lambda z: a * z,
+        local_energy=lambda z: B * (2 * a * z - a**2 * (1 - z**2)) - u * z,
+        beta=beta,
+        n_slices=n_slices,
+        action=action,
+        n_nodes=n_nodes,
+    )
+
+
+def order_of_convergence(taus, errors):
+    return np.polyfit(np.log(taus), np.log(np.abs(errors)), 1)[0]
+
+
+# ------------------------------------------------------------- Gaussian path
+
+
+def test_gaussian_path_continuum_limit():
+    """tau -> 0 and beta -> infinity: E = omega/2 and <x^2> = 1/(2 m omega), for a trial
+    function that is not the ground state. The primitive error is O(tau^2)."""
+    k, alpha = 2.0, 0.3  # not exact: the ground state has alpha = m omega / 2 ~ 0.71
+    omega = ho_omega(k)
+    exact = {"E": omega / 2, "x2": LAM / omega, "V_c": omega / 4}  # <x^2> = 1/(2 m omega)
+    taus: list[float] = []
+    values: dict[str, list[float]] = {name: [] for name in exact}
+    for n_slices in (201, 401, 801):
+        path = GaussianPath(beta=20.0, n_slices=n_slices, lam=LAM, k=k, trial_alpha=alpha)
+        v_c, t, e = path.energy()
+        assert t == pytest.approx(e - v_c)
+        taus.append(path.tau)
+        values["E"].append(e)
+        values["x2"].append(path.slice_covariance(path.center)[0, 0])
+        values["V_c"].append(v_c)
+    for name, v in values.items():
+        assert v[-1] == pytest.approx(exact[name], rel=1e-3)
+        errors = np.array(v) - exact[name]
+        assert order_of_convergence(taus, errors) == pytest.approx(2.0, abs=0.05)
+        # Richardson extrapolation of the tau^2 error recovers the continuum value.
+        assert (4 * v[-1] - v[-2]) / 3 == pytest.approx(exact[name], rel=1e-5)
+
+
+def test_gaussian_path_exact_trial_gives_constant_local_energy():
+    """With Psi_T = psi_0 the local energy is omega/2 everywhere, at any tau."""
+    k = 1.0
+    omega = ho_omega(k)
+    path = GaussianPath(beta=3.0, n_slices=7, lam=LAM, k=k, trial_alpha=omega / (4 * LAM))
+    assert path.energy()[2] == pytest.approx(omega / 2, rel=1e-13)
+
+
+def test_gaussian_path_normal_modes():
+    """Two coupled 1D oscillators (10.3): V = (x1^2 + x2^2)/2 + gamma x1 x2 has
+    E_0 = (sqrt(1 + gamma) + sqrt(1 - gamma)) / 2 for m = 1."""
+    gamma = 0.5
+    K = np.array([[1.0, gamma], [gamma, 1.0]])
+    path = GaussianPath(beta=30.0, n_slices=1201, lam=LAM, k=K, trial_alpha=0.5)
+    exact = (np.sqrt(1 + gamma) + np.sqrt(1 - gamma)) / 2
+    assert path.energy()[2] == pytest.approx(exact, rel=2e-4)
+
+
+def test_gaussian_path_per_coordinate_lambda():
+    """A mixture: independent coordinates with different lambda give additive energies."""
+    lam = np.array([0.5, 0.25])
+    path = GaussianPath(beta=30.0, n_slices=801, lam=lam, k=1.0, trial_alpha=0.4)
+    e = path.energy()[2]
+    singles = [
+        GaussianPath(beta=30.0, n_slices=801, lam=l, k=1.0, trial_alpha=0.4).energy()[2]
+        for l in lam
+    ]
+    assert e == pytest.approx(sum(singles), rel=1e-12)
+    assert e == pytest.approx(sum(np.sqrt(2 * lam) / 2), rel=1e-3)
+
+
+def test_gaussian_path_validates_input():
+    with pytest.raises(ValueError, match="odd"):
+        GaussianPath(beta=1.0, n_slices=4, lam=LAM, k=1.0, trial_alpha=0.5)
+    with pytest.raises(ValueError, match="positive definite"):
+        GaussianPath(beta=1.0, n_slices=5, lam=LAM, k=0.0, trial_alpha=0.0)
+
+
+# ----------------------------------------------------------- transfer matrix
+
+
+def test_transfer_matrix_matches_gaussian_path():
+    """Primitive transfer matrix on a grid == Gaussian path covariance, to grid accuracy,
+    at finite tau and beta, for every slice."""
+    k, alpha, beta, n_slices = 1.0, 0.35, 4.0, 33
+    tm = TransferMatrix.translation_1d(
+        lam=LAM,
+        potential=lambda x: 0.5 * k * x**2,
+        log_psi=lambda x: -alpha * x**2,
+        local_energy=lambda x: LAM * (2 * alpha - 4 * alpha**2 * x**2) + 0.5 * k * x**2,
+        beta=beta,
+        n_slices=n_slices,
+        action=PRIMITIVE,
+    )
+    path = GaussianPath(beta=beta, n_slices=n_slices, lam=LAM, k=k, trial_alpha=alpha)
+    x2_tm = np.array([tm.expectation(tm.nodes**2, s) for s in range(n_slices)])
+    x2_gauss = np.array([path.slice_covariance(s)[0, 0] for s in range(n_slices)])
+    np.testing.assert_allclose(x2_tm, x2_gauss, rtol=1e-10)
+    np.testing.assert_allclose(tm.energy(), path.energy(), rtol=1e-10)
+
+
+def test_marginals_are_normalised_and_symmetric():
+    tm = quartic_tm(beta=2.0, n_slices=17, action=EXTRAPOLATED)
+    for s in range(tm.n_slices):
+        p = tm.marginal(s)
+        assert p.sum() == pytest.approx(1.0, rel=1e-13)
+        np.testing.assert_allclose(p, tm.marginal(tm.n_slices - 1 - s), atol=1e-13)
+        np.testing.assert_allclose(p, p[::-1], atol=1e-13)  # V and Psi_T are even
+
+
+def test_marginals_agree_with_insertion_sweep():
+    """The forward/backward marginals (with partial products inside extrapolated blocks)
+    agree with the independent insertion sweep used for correlations, at every slice."""
+    tm = quartic_tm(beta=2.0, n_slices=17, action=EXTRAPOLATED)
+    ones = np.ones_like(tm.nodes)
+    f = tm.nodes**2  # varies with s, since Psi_T is not the ground state
+    for s in range(tm.n_slices):
+        assert tm.expectation(f, s) == pytest.approx(tm.correlation(f, ones, s, 0), rel=1e-11)
+
+
+def test_extrapolated_constant_potential_block_weight():
+    """For constant V the extrapolated block weight is exactly exp(-4 tau V)."""
+    for action in (PRIMITIVE, EXTRAPOLATED):
+        weight = sum(c * np.exp(-0.3 * 1.7 * np.sum(a)) for c, a in action.terms)
+        assert weight == pytest.approx(np.exp(-0.3 * 1.7 * action.links), rel=1e-14)
+
+
+def test_extrapolated_converges_to_exact_diagonalisation_as_tau6():
+    """Quartic oscillator: the extrapolated transfer matrix converges to the exact E_0 as
+    tau^6; the primitive one as tau^2.
+
+    The tau^6 regime only starts at small tau: the extrapolation combines steps up to
+    4 tau, and the commutators of x^4 grow quickly. The local order is ~4.5 at tau = 1/8,
+    ~5.4 at 1/32 and ~5.9 at 1/64 (the block operator's eigenvalue behaves the same way,
+    so this is the method, not the sweep).
+    """
+    e0 = grid_1d_energies(lambda x: x**4, lam=LAM, x_max=6.0, n_grid=301)[0]
+    beta = 16.0
+
+    def errors(action, links_list):
+        taus = [beta / links for links in links_list]
+        errs = [
+            quartic_tm(beta, links + 1, action, x_max=5.0).energy()[2] - e0 for links in links_list
+        ]
+        return taus, errs
+
+    taus, err6 = errors(EXTRAPOLATED, (128, 256, 512, 1024))
+    assert np.all(np.diff(np.abs(err6)) < 0)
+    assert abs(err6[-1]) < 2e-8
+    local_orders = np.diff(np.log(np.abs(err6))) / np.diff(np.log(taus))
+    assert np.all(np.diff(local_orders) > 0)  # approaching the asymptotic order from below
+    assert local_orders[-1] == pytest.approx(6.0, abs=0.2)
+
+    taus, err2 = errors(PRIMITIVE, (128, 256, 512))
+    assert order_of_convergence(taus, err2) == pytest.approx(2.0, abs=0.1)
+    assert abs(err6[1]) < abs(err2[1]) / 50  # tau = 1/16
+
+
+def test_rotor_transfer_matrix_matches_diagonalisation():
+    """Single dipole in a field: the m = 0 transfer matrix converges to the exact ground
+    state as beta -> infinity."""
+    B, u = 1.0, 2.0
+    e0 = rotor_m0_energies(B=B, field=u, lmax=40)[0]
+    tm = dipole_tm(beta=20.0, n_slices=641, action=EXTRAPOLATED, B=B, u=u)
+    assert tm.energy()[2] == pytest.approx(e0, rel=1e-7)
+    # Primitive at the same tau is visibly worse, but close.
+    prim = dipole_tm(beta=20.0, n_slices=641, action=PRIMITIVE, B=B, u=u)
+    assert abs(prim.energy()[2] - e0) > 100 * abs(tm.energy()[2] - e0)
+    assert prim.energy()[2] == pytest.approx(e0, rel=1e-2)
+
+
+def test_rotor_kernel_is_a_conditional_density():
+    """The azimuth-integrated free-rotor link integrates to 1 over z' and is symmetric."""
+    nodes, weights = np.polynomial.legendre.leggauss(80)
+    kern = rotor_kernel_m0(nodes, B_tau=0.05)
+    np.testing.assert_allclose(kern @ weights, 1.0, rtol=1e-12)
+    np.testing.assert_allclose(kern, kern.T, rtol=1e-12, atol=1e-14)
+
+
+def test_rotor_kernel_composes():
+    """rho(2 tau) = rho(tau) * rho(tau): the exact propagator composes."""
+    nodes, weights = np.polynomial.legendre.leggauss(80)
+    k1 = rotor_kernel_m0(nodes, B_tau=0.05)
+    k2 = rotor_kernel_m0(nodes, B_tau=0.10)
+    np.testing.assert_allclose((k1 * weights) @ k1, k2, rtol=1e-10, atol=1e-12)
+
+
+def test_free_rotor_correlations_from_transfer_matrix():
+    """With V = 0 and Psi_T = 1: <P_1(z_s) P_1(z_s')> = <z_s z_s'> = exp(-2 B tau |s-s'|)/3,
+    i.e. free_rotor_correlation(1, ...) / 3 for the m = 0 projection."""
+    B, beta, n_slices = 1.0, 1.0, 9
+    tm = TransferMatrix.rotor_m0(
+        B=B,
+        potential=lambda z: 0 * z,
+        log_psi=lambda z: 0 * z,
+        local_energy=lambda z: 0 * z,
+        beta=beta,
+        n_slices=n_slices,
+        action=PRIMITIVE,
+    )
+    tau = tm.tau
+    for s, t in [(0, 0), (0, 1), (2, 7), (0, 8)]:
+        expected = free_rotor_correlation(1, B, tau, t - s) / 3
+        assert tm.correlation(tm.nodes, tm.nodes, s, t) == pytest.approx(expected, rel=1e-10)
+    assert free_rotor_correlation(2, B, tau, 3) == pytest.approx(np.exp(-6 * B * 3 * tau))
+    assert free_rotor_correlation(0, B, tau, 5) == 1.0
+
+
+def test_correlation_matches_gaussian_covariance():
+    k, alpha, beta, n_slices = 1.0, 0.35, 2.0, 17
+    tm = TransferMatrix.translation_1d(
+        lam=LAM,
+        potential=lambda x: 0.5 * k * x**2,
+        log_psi=lambda x: -alpha * x**2,
+        local_energy=lambda x: 0 * x,
+        beta=beta,
+        n_slices=n_slices,
+        action=PRIMITIVE,
+    )
+    path = GaussianPath(beta=beta, n_slices=n_slices, lam=LAM, k=k, trial_alpha=alpha)
+    for s, t in [(0, 16), (3, 8), (8, 8)]:
+        assert tm.correlation(tm.nodes, tm.nodes, s, t) == pytest.approx(
+            path.covariance[s, 0, t, 0], rel=1e-10
+        )
+
+
+# ---------------------------------------------------- grid / basis convergence
+
+
+def test_transfer_matrix_grid_is_converged():
+    """Edge case: refining the grid and extending its range changes the results by far
+    less than 1e-6 relative."""
+    base = quartic_tm(beta=8.0, n_slices=65, action=EXTRAPOLATED)
+    finer = quartic_tm(beta=8.0, n_slices=65, action=EXTRAPOLATED, n_grid=2 * base.nodes.size)
+    wider = quartic_tm(
+        beta=8.0, n_slices=65, action=EXTRAPOLATED, x_max=9.0, n_grid=int(base.nodes.size * 1.5)
+    )
+    for other in (finer, wider):
+        np.testing.assert_allclose(other.energy(), base.energy(), rtol=1e-9)
+        c = base.center
+        assert other.expectation(other.nodes**2, c) == pytest.approx(
+            base.expectation(base.nodes**2, c), rel=1e-9
+        )
+
+
+def test_transfer_matrix_rejects_unconverged_grids():
+    """The builder checks its own grid: too coarse for the link width, or too narrow for
+    the density."""
+    with pytest.raises(ValueError, match="spacing"):
+        quartic_tm(beta=8.0, n_slices=65, action=EXTRAPOLATED, n_grid=41)
+    with pytest.raises(ValueError, match="range"):
+        quartic_tm(beta=8.0, n_slices=65, action=EXTRAPOLATED, x_max=1.5)
+
+
+def test_rotor_transfer_matrix_nodes_are_converged():
+    base = dipole_tm(beta=8.0, n_slices=65, action=EXTRAPOLATED)
+    finer = dipole_tm(beta=8.0, n_slices=65, action=EXTRAPOLATED, n_nodes=2 * base.nodes.size)
+    np.testing.assert_allclose(finer.energy(), base.energy(), rtol=1e-10)
+
+
+def test_transfer_matrix_validates_slices():
+    with pytest.raises(ValueError, match="multiple of 8"):
+        quartic_tm(beta=1.0, n_slices=11, action=EXTRAPOLATED)
+    with pytest.raises(ValueError, match="odd"):
+        quartic_tm(beta=1.0, n_slices=10, action=PRIMITIVE)
+
+
+def test_grid_diagonalisation_converges():
+    """Sinc-DVR converges exponentially; the quartic E_0 matches the literature value for
+    H = p^2/2 + x^4."""
+    coarse = grid_1d_energies(lambda x: x**4, lam=LAM, x_max=6.0, n_grid=121, n_levels=4)
+    fine = grid_1d_energies(lambda x: x**4, lam=LAM, x_max=8.0, n_grid=401, n_levels=4)
+    np.testing.assert_allclose(coarse, fine, rtol=1e-10)
+    assert fine[0] == pytest.approx(0.667986259155777, rel=1e-12)
+    ho = grid_1d_energies(lambda x: 0.5 * x**2, lam=LAM, x_max=10.0, n_grid=201, n_levels=3)
+    np.testing.assert_allclose(ho, [0.5, 1.5, 2.5], rtol=1e-12)
+
+
+def test_rotor_diagonalisation_converges():
+    a = rotor_m0_energies(B=1.0, field=2.0, lmax=15)
+    b = rotor_m0_energies(B=1.0, field=2.0, lmax=60)
+    np.testing.assert_allclose(a[:3], b[:3], rtol=1e-12)
+    # Free rotor: E = B l (l + 1).
+    np.testing.assert_allclose(
+        rotor_m0_energies(B=1.5, field=0.0, lmax=5),
+        1.5 * np.arange(6) * np.arange(1, 7),
+        atol=1e-12,
+    )
+    # Weak field: E_0 = -u^2 / (6 B) + O(u^4).
+    u = 1e-2
+    assert rotor_m0_energies(B=1.0, field=u, lmax=10)[0] == pytest.approx(-(u**2) / 6, rel=1e-4)
+
+
+def test_coupled_rotors_diagonalisation():
+    single = rotor_m0_energies(B=1.0, field=1.0, lmax=30)[0]
+    uncoupled = coupled_rotors_m0_energies(B=1.0, alpha=0.0, field=1.0, lmax=20)[0]
+    assert uncoupled == pytest.approx(2 * single, rel=1e-12)
+    a = coupled_rotors_m0_energies(B=1.0, alpha=1.0, field=1.0, lmax=12)
+    b = coupled_rotors_m0_energies(B=1.0, alpha=1.0, field=1.0, lmax=24)
+    np.testing.assert_allclose(a[:3], b[:3], rtol=1e-11)
+    # Weak coupling: first order is alpha <z>_0^2 > 0 for aligned rotors.
+    weak = coupled_rotors_m0_energies(B=1.0, alpha=1e-4, field=1.0, lmax=20)[0]
+    assert weak > uncoupled

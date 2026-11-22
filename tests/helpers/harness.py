@@ -1,0 +1,191 @@
+"""Kernel test harness: exercise compiled kernels without a ``Simulation``.
+
+The harness lets kernels and moves be tested before the driver exists (IMPLEMENTATION_PLAN
+step 0.5, ARCHITECTURE.md §5.2). It grows step by step as kernels appear, and its tests live
+with the kernels it serves:
+
+- compilation bookkeeping for the closure-factory pattern (§5.1): this module, now;
+- ``Path`` construction for a ``System`` and ``TimeGrid``: this module, now;
+- DOF kernel bundles, and compiled loops that run one kernel many times (so statistical
+  tests do not pay a Python call per draw): this module, now;
+- energy-cache kernels, consistent with the path: phase 3;
+- action, trial and move kernels assembled in ``Simulation.__init__`` order: phases 4-6.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+
+import numpy as np
+from numba import njit
+from numba.core.dispatcher import Dispatcher
+
+from pigs.boundary import PeriodicBox
+from pigs.dof import DOFKernels, LinearRotor, Translation
+from pigs.path import InitialCondition, Path, TimeGrid
+from pigs.system import System
+
+
+def signature_count(dispatcher: Dispatcher) -> int:
+    """Number of type signatures ``dispatcher`` has compiled so far."""
+    return len(dispatcher.signatures)
+
+
+@contextmanager
+def no_new_compilation(*dispatchers: Dispatcher) -> Iterator[None]:
+    """Assert that the block compiles no new specialisation of any of ``dispatchers``.
+
+    Use it to check that runtime parameters (``params``) are arguments rather than closure
+    constants: changing their values must not trigger a recompilation.
+    """
+    before = [signature_count(d) for d in dispatchers]
+    yield
+    after = [signature_count(d) for d in dispatchers]
+    grown = [
+        f"{d.py_func.__qualname__}: {b} -> {a} signatures"
+        for d, b, a in zip(dispatchers, before, after, strict=True)
+        if a != b
+    ]
+    assert not grown, "unexpected recompilation: " + "; ".join(grown)
+
+
+def translation_of(system: System) -> Translation:
+    """The system's translational DOF; fails the test if it is absent."""
+    assert system.translation is not None, "system has no translational DOF"
+    return system.translation
+
+
+def rotation_of(system: System) -> LinearRotor:
+    """The system's rotational DOF; fails the test if it is absent."""
+    assert system.rotation is not None, "system has no rotational DOF"
+    return system.rotation
+
+
+def random_configuration(system: System, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """A random single configuration ``(x0, u0)`` for ``system``.
+
+    Positions are uniform in the box for periodic dimensions and standard normal for open
+    ones; orientations are uniform on the sphere. Absent DOFs get zero-width arrays.
+    """
+    n = system.n_particles
+    x0 = rng.standard_normal((n, system.ndim))
+    if system.translation is not None and isinstance(system.translation.boundary, PeriodicBox):
+        lengths = system.translation.boundary.box_lengths(system.ndim)
+        periodic = np.isfinite(lengths)
+        x0[:, periodic] = rng.uniform(0.0, 1.0, (n, int(periodic.sum()))) * lengths[periodic]
+    u0 = rng.standard_normal((n, system.orientation_width))
+    if system.orientation_width:
+        u0 /= np.linalg.norm(u0, axis=1, keepdims=True)
+    return x0, u0
+
+
+def make_path(
+    system: System,
+    grid: TimeGrid,
+    initial: InitialCondition | None = None,
+    *,
+    seed: int = 0,
+) -> Path:
+    """A ``Path`` for ``system`` on ``grid``; by default every slice starts from one
+    :func:`random_configuration` drawn with ``seed``."""
+    rng = np.random.Generator(np.random.PCG64DXSM(seed))
+    return Path.from_initial(
+        grid, system, random_configuration if initial is None else initial, rng
+    )
+
+
+# ------------------------------------------------------------------------ DOF kernels
+
+
+def dof_kernels(system: System, grid: TimeGrid, dof: str) -> DOFKernels:
+    """The compiled kernel bundle of the system's ``dof`` ("translation" or "rotation")."""
+    if dof == "translation":
+        return translation_of(system).build_kernels(grid, system)
+    if dof == "rotation":
+        return rotation_of(system).build_kernels(grid, system)
+    raise ValueError(f"unknown DOF {dof!r}")
+
+
+def near_sampler(kernels: DOFKernels) -> Callable:
+    """``draw(olds (n, w), sigma, rng) -> news (n, w)``: one ``sample_near`` per row."""
+    sample_near = kernels.sample_near
+
+    @njit
+    def draw(olds, sigma, rng):
+        out = np.empty_like(olds)
+        for i in range(olds.shape[0]):
+            sample_near(olds[i], sigma, rng, out[i])
+        return out
+
+    return draw
+
+
+def bridge_sampler(kernels: DOFKernels) -> Callable:
+    """``draw(a, b, sigma, rng, n) -> (n, w)``: ``n`` draws of ``sample_bridge(a, b)``."""
+    sample_bridge = kernels.sample_bridge
+
+    @njit
+    def draw(a, b, sigma, rng, n):
+        out = np.empty((n, a.shape[0]))
+        for i in range(n):
+            sample_bridge(a, b, sigma, rng, out[i])
+        return out
+
+    return draw
+
+
+def bridge_log_densities(kernels: DOFKernels) -> Callable:
+    """``f(xs (n, w), a, b, sigma) -> (n,)``: ``log_bridge_density`` of each row."""
+    log_bridge_density = kernels.log_bridge_density
+
+    @njit
+    def f(xs, a, b, sigma):
+        out = np.empty(xs.shape[0])
+        for i in range(xs.shape[0]):
+            out[i] = log_bridge_density(xs[i], a, b, sigma)
+        return out
+
+    return f
+
+
+def link_values(kernels: DOFKernels) -> Callable:
+    """``f(a (n, w), b (n, w), p, k) -> (n,)``: ``log_link`` of each pair of rows."""
+    log_link = kernels.log_link
+
+    @njit
+    def f(a, b, p, k):
+        out = np.empty(a.shape[0])
+        for i in range(a.shape[0]):
+            out[i] = log_link(a[i], b[i], p, k)
+        return out
+
+    return f
+
+
+def rigid_sampler(kernels: DOFKernels, size: int) -> Callable:
+    """``draw(sigma, rng, n) -> (n, size)``: ``n`` transforms from ``sample_rigid``."""
+    sample_rigid = kernels.sample_rigid
+
+    @njit
+    def draw(sigma, rng, n):
+        out = np.empty((n, size))
+        for i in range(n):
+            sample_rigid(sigma, rng, out[i])
+        return out
+
+    return draw
+
+
+def rigid_applier(kernels: DOFKernels) -> Callable:
+    """``f(transform, xs (n, w)) -> (n, w)``: ``apply_rigid`` to every row."""
+    apply_rigid = kernels.apply_rigid
+
+    @njit
+    def f(transform, xs):
+        out = np.empty_like(xs)
+        for i in range(xs.shape[0]):
+            apply_rigid(transform, xs[i], out[i])
+        return out
+
+    return f
