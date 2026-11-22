@@ -147,12 +147,12 @@ class Boundary(ABC):
         ``<= L/4``)."""
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def _open_min_image(d: float, a: int) -> float:
     return d
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def _open_wrap(x: np.ndarray) -> None:
     pass
 

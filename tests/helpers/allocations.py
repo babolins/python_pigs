@@ -1,11 +1,12 @@
-"""Count heap allocations made per call by the hot DOF kernels.
+"""Count heap allocations made per call by the hot DOF and energy kernels.
 
 Numba records allocation statistics only if ``NUMBA_NRT_STATS=1`` is set before it is
 imported, so this runs as a separate process (see tests/unit/test_allocations.py):
 
     NUMBA_NRT_STATS=1 python -m helpers.allocations
 
-It prints a JSON object ``{"<dof case>.<kernel>": allocations per call}``. Each kernel is
+It prints a JSON object ``{"<case>.<kernel>": allocations per call}``, with the DOF cases
+and one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``). Each kernel is
 called in a compiled loop of two different lengths; the difference in allocation counts,
 divided by the difference in length, cancels any one-off allocations in the loop itself.
 """
@@ -14,14 +15,24 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 
 import numpy as np
 from numba import njit
 from numba.core.runtime.nrt import rtsys
 
+from helpers.harness import EnergySetup, energy_setup
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
 from pigs.path import TimeGrid
+from pigs.potentials.base import Potential
+from pigs.potentials.library import (
+    CouplingTensor,
+    DipoleDipole,
+    ExternalField,
+    HarmonicTrap,
+    QuarticTrap,
+)
 from pigs.system import System
 
 SHORT, LONG = 10, 1010
@@ -123,6 +134,96 @@ def cases():
     yield "rotor", rotation.build_kernels(grid, System(2, rotation=rotation)), 9
 
 
+@njit(nogil=True)
+def _one_body(x, u, p, species_p, params):  # compiled kernel
+    e = -params[1] * u[2]
+    for a in range(x.shape[0]):
+        e += 0.5 * params[0] * x[a] * x[a]
+    return e
+
+
+@njit(nogil=True)
+def _pair(dr, ui, uj, i, j, species_i, species_j, params):  # compiled kernel
+    r_sq = 0.0
+    for a in range(dr.shape[0]):
+        r_sq += dr[a] * dr[a]
+    return params[2] * math.exp(-r_sq) + params[3] * (ui[0] * uj[0] + ui[1] * uj[1] + ui[2] * uj[2])
+
+
+def energy_loops(st: EnergySetup) -> dict:
+    """One compiled loop per energy kernel: ``loop(st arrays..., xp, up, n)``. ``commit``
+    moves particle 0 of slice 1 to a new place every time, so the cache really changes."""
+    particle_energy, delta, commit = st.kernels.particle_energy, st.kernels.delta, st.kernels.commit
+
+    @njit(nogil=True)
+    def energy(x, u, species, params, cache, pair_out, work, xp, up, count):
+        total = 0.0
+        for _ in range(count):
+            total += particle_energy(x[1], u[1], 0, xp, up, species, params, pair_out, work)
+        return total
+
+    @njit(nogil=True)
+    def dv(x, u, species, params, cache, pair_out, work, xp, up, count):
+        total = 0.0
+        for _ in range(count):
+            total += delta(x[1], u[1], 1, 0, xp, up, species, params, cache, pair_out, work)
+        return total
+
+    @njit(nogil=True)
+    def accept(x, u, species, params, cache, pair_out, work, xp, up, count):
+        for _ in range(count):
+            d = delta(x[1], u[1], 1, 0, xp, up, species, params, cache, pair_out, work)
+            commit(x[1], u[1], 1, 0, xp, up, species, params, cache, d, pair_out, work)
+
+    # ``accept`` includes its ``delta`` call, which ``dv`` covers on its own.
+    return {"particle_energy": energy, "delta": dv, "commit": accept}
+
+
+def count_per_call(loop: Callable, *args: object) -> float:
+    """Allocations per iteration of ``loop(*args, count)``, from two loop lengths."""
+    loop(*args, 1)  # compile
+    counts = []
+    for n in (SHORT, LONG):
+        before = rtsys.get_allocation_stats().alloc
+        loop(*args, n)
+        counts.append(rtsys.get_allocation_stats().alloc - before)
+    return (counts[1] - counts[0]) / (LONG - SHORT)
+
+
+def energy_cases() -> dict:
+    """Allocations per call of the energy kernels, for every cache strategy, on a
+    translation + rotation system with a one-body and a pair term."""
+    system = System(5, translation=Translation(3, 0.5, OpenBoundary()), rotation=LinearRotor(1.0))
+    potential = Potential(_one_body, _pair, np.array([1.0, 0.5, 0.7, 0.3]))
+    result = {}
+    xp, up = np.array([0.1, 0.2, -0.3]), np.array([0.0, 0.6, 0.8])
+    for strategy in ("none", "particle", "pair"):
+        st = energy_setup(system, TimeGrid(1.0, 5), potential, strategy)
+        args = (st.path.x, st.path.u, st.species, potential.params, st.cache)
+        for name, loop in energy_loops(st).items():
+            result[f"energy-{strategy}.{name}"] = count_per_call(
+                loop, *args, st.pair_out, st.work, xp, up
+            )
+    # Every built-in formula, composed with ``+`` (so the sum kernels are covered too).
+    rng = np.random.default_rng(1)
+    tensor = rng.standard_normal((5, 5, 3, 3))
+    builtins = {
+        "free": HarmonicTrap(1.0, center=[0.1, 0.0, 0.0])
+        + QuarticTrap(0.1)
+        + ExternalField(1.0)
+        + DipoleDipole(1.0)
+        + CouplingTensor(tensor + tensor.transpose(1, 0, 3, 2)),
+        "fixed": HarmonicTrap(1.0) + DipoleDipole(1.0, fixed_axis=[0.0, 0.0, 1.0]),
+    }
+    for label, pot in builtins.items():
+        st = energy_setup(system, TimeGrid(1.0, 5), pot, "particle")
+        args = (st.path.x, st.path.u, st.species, pot.params, st.cache)
+        result[f"energy-builtins-{label}.delta"] = count_per_call(
+            energy_loops(st)["delta"], *args, st.pair_out, st.work, xp, up
+        )
+    return result
+
+
 def main() -> None:
     rng = np.random.default_rng(0)
     result = {}
@@ -138,6 +239,7 @@ def main() -> None:
                 loop(x, y, transform, rng, n)
                 counts.append(rtsys.get_allocation_stats().alloc - before)
             result[f"{case}.{name}"] = (counts[1] - counts[0]) / (LONG - SHORT)
+    result.update(energy_cases())
     print(json.dumps(result))
 
 

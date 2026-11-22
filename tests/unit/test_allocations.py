@@ -1,4 +1,4 @@
-"""The hot DOF kernels make no heap allocations (Phase 2 review).
+"""The hot DOF and energy kernels make no heap allocations (Phase 2 review, Phase 3).
 
 Numba does not elide small ``np.empty`` scratch arrays: one costs ~25 ns, more than the
 arithmetic of a whole link. The kernels run millions of times per sweep, so they must not
@@ -15,7 +15,7 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent.parent
 
 
-def test_dof_kernels_do_not_allocate():
+def test_hot_kernels_do_not_allocate():
     env = dict(os.environ, NUMBA_NRT_STATS="1")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(TESTS), env.get("PYTHONPATH")]))
     run = subprocess.run(
@@ -27,6 +27,7 @@ def test_dof_kernels_do_not_allocate():
         timeout=300,
     )
     per_call = json.loads(run.stdout.strip().splitlines()[-1])
-    assert len(per_call) == 30  # 3 DOF cases x 10 kernels
+    # 3 DOF cases x 10 kernels, 3 cache strategies x 3 energy kernels, 2 sums of built-ins
+    assert len(per_call) == 41
     allocating = {name: n for name, n in per_call.items() if n != 0}
     assert not allocating, f"kernels allocate on every call: {allocating}"

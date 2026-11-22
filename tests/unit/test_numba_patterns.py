@@ -5,6 +5,9 @@ user's ``@njit`` functions; parameters are passed at run time, so changing them 
 recompile. IMPLEMENTATION_PLAN step 0.2.
 """
 
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 from numba import njit
@@ -111,3 +114,19 @@ def test_each_factory_call_specialises_independently(x):
     assert trap(x, params) == pytest.approx(0.5 * np.sum(x**2), rel=1e-14)
     assert quart(x, params) == pytest.approx(np.sum(x**4), rel=1e-14)
     assert trap is not quart
+
+
+SRC = Path(__file__).resolve().parents[2] / "src" / "pigs"
+
+
+def test_library_does_not_use_the_numba_disk_cache():
+    """Numba's ``cache=True`` is invalidated only when the defining file changes, not when a
+    function it calls from another module does, so it can run stale machine code
+    (ARCHITECTURE.md §2). The library therefore never uses it."""
+    offenders = [
+        f"{path.relative_to(SRC)}:{n}"
+        for path in sorted(SRC.rglob("*.py"))
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if re.search(r"\bcache\s*=\s*True", line)
+    ]
+    assert not offenders, f"cache=True found at {offenders}"

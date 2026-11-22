@@ -11,12 +11,144 @@ particle; ``dr`` is the minimum-image displacement ``x_i - x_j`` supplied by the
 :func:`pigs.testing.check_potential`, not on every call). ``params`` is any
 Numba-compatible object (float array, tuple of arrays, ...); it is passed at runtime, so
 changing parameter values does not trigger recompilation.
+
+A :class:`Potential` exposes combined compiled kernels ``one_body`` and ``pair`` with the
+same signatures, taking the potential's ``params``; the energy layer
+(:mod:`pigs.potentials.kernels`) calls those, never the user functions directly.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, NamedTuple, cast
+
+from numba import njit
+from numba.core.dispatcher import Dispatcher
+
+from pigs.system import System
+
+
+class PotentialTerm(NamedTuple):
+    """One term of a :class:`Potential`: the user's functions and how to treat them. The
+    parameters are not part of a term: :attr:`Potential.params` is their only home."""
+
+    one_body: Callable | None  # a numba Dispatcher
+    pair: Callable | None
+    cutoff: float
+    images: Literal["minimum", "included"]
+    name: str | None
+    validator: Callable[[System], None] | None
+
+
+def _check_dispatcher(f: object, what: str) -> None:
+    if not isinstance(f, Dispatcher):
+        raise TypeError(
+            f"{what} must be a numba @njit function, got {getattr(f, '__qualname__', f)!r}"
+            f" ({type(f).__name__})"
+        )
+
+
+def _select(index: int | None) -> Callable:
+    """Compiled ``params -> params[index]``; the identity for ``index=None``.
+
+    ``index`` is a closure constant, so indexing a heterogeneous tuple compiles.
+    """
+    if index is None:
+        return njit(nogil=True)(lambda params: params)
+    return njit(nogil=True)(lambda params: params[index])
+
+
+def _one_body_term(f: Callable, index: int | None) -> Callable:
+    select = _select(index)
+
+    @njit(nogil=True)
+    def one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
+        return f(x, u, p, species_p, select(params))
+
+    return one_body
+
+
+def _pair_term(f: Callable, cutoff: float, index: int | None) -> Callable:
+    select = _select(index)
+    cutoff_sq = cutoff * cutoff
+    bounded = math.isfinite(cutoff)
+
+    @njit(nogil=True)
+    def pair(
+        dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
+    ) -> float:
+        if bounded:
+            r_sq = 0.0
+            for a in range(dr.shape[0]):
+                r_sq += dr[a] * dr[a]
+            if r_sq > cutoff_sq:
+                return 0.0
+        return f(dr, ui, uj, i, j, species_i, species_j, select(params))
+
+    return pair
+
+
+def _sum_one_body(a: Callable, b: Callable) -> Callable:
+    @njit(nogil=True)
+    def one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
+        return a(x, u, p, species_p, params) + b(x, u, p, species_p, params)
+
+    return one_body
+
+
+def _sum_pair(a: Callable, b: Callable) -> Callable:
+    @njit(nogil=True)
+    def pair(
+        dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
+    ) -> float:
+        return a(dr, ui, uj, i, j, species_i, species_j, params) + b(
+            dr, ui, uj, i, j, species_i, species_j, params
+        )
+
+    return pair
+
+
+@njit(nogil=True)
+def _zero_one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
+    return 0.0
+
+
+@njit(nogil=True)
+def _zero_pair(
+    dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
+) -> float:
+    return 0.0
+
+
+def _combine(terms: tuple[PotentialTerm, ...]) -> tuple[Dispatcher, Dispatcher]:
+    """Combined ``(one_body, pair)`` kernels of a flat tuple of terms.
+
+    Term ``k`` of a sum receives ``params[k]``. Each term gets its own small kernel, and
+    the kernels are chained pairwise: Numba compiles that without its experimental
+    first-class-function support, which a tuple of dispatchers would need.
+    """
+
+    def index(k: int) -> int | None:
+        return None if len(terms) == 1 else k
+
+    one_bodies = [
+        _one_body_term(t.one_body, index(k)) for k, t in enumerate(terms) if t.one_body is not None
+    ]
+    pairs = [
+        _pair_term(t.pair, t.cutoff, index(k)) for k, t in enumerate(terms) if t.pair is not None
+    ]
+    one_body = _zero_one_body
+    pair = _zero_pair
+    if one_bodies:
+        one_body = one_bodies[0]
+        for f in one_bodies[1:]:
+            one_body = _sum_one_body(one_body, f)
+    if pairs:
+        pair = pairs[0]
+        for f in pairs[1:]:
+            pair = _sum_pair(pair, f)
+    return cast(Dispatcher, one_body), cast(Dispatcher, pair)
 
 
 class Potential:
@@ -33,23 +165,41 @@ class Potential:
     name
         Optional label (used in diagnostics).
     cutoff
-        Range of the pair term (``inf`` if unbounded). Used with ``images="minimum"``.
+        Range of the pair term (``inf`` if unbounded). Only for ``images="minimum"`` and
+        a pair function. The combined ``pair`` kernel returns exactly ``0.0`` beyond it,
+        without calling the user function.
     images
         How the pair term treats periodic images. ``"minimum"`` (default): a short-range
-        term evaluated at the minimum image only, so under periodic boundaries the
-        simulation raises if ``cutoff > L_min / 2``. ``"included"``: the pair function
-        is periodic in ``dr`` and already sums every image (for example a table built by
-        :mod:`pigs.potentials.lattice_sums`), so no cutoff applies; only valid under
-        periodic boundaries. Long-range interactions are split into a short-range
-        minimum-image part and an image-summed long-range part, composed with ``+``
-        (ARCHITECTURE.md §6.5).
+        term evaluated at the minimum image only, so :meth:`validate` rejects it if
+        ``cutoff > L_min / 2`` (which includes an unbounded term in a periodic box).
+        ``"included"``: the pair function is periodic in ``dr`` and already sums every
+        image (for example a table built by :mod:`pigs.potentials.lattice_sums`), so no
+        cutoff applies and :meth:`validate` never rejects it, under any boundary (with an
+        open boundary there are no images, so the declaration holds vacuously).
+        Long-range interactions are split into a short-range minimum-image part and an
+        image-summed long-range part, composed with ``+`` (ARCHITECTURE.md §6.5).
+    validator
+        Optional ``validator(system)`` that raises if the potential does not fit the
+        system (called by :meth:`validate`).
 
     One-body terms receive wrapped absolute positions, so under periodic boundaries they
-    must be periodic in the box length.
+    must be periodic in the box length. ``Potential()`` has no terms and V = 0.
 
-    Potentials compose with ``+``; the sum's parameters are the tuple of the operands'
-    parameters, and it keeps each term's ``cutoff`` and ``images`` declaration, so each
-    term is validated on its own.
+    Attributes
+    ----------
+    terms
+        Flat tuple of :class:`PotentialTerm`; ``(A + B) + C`` has three.
+    params
+        For one term, that term's ``params``; for a sum, the flat tuple of each term's
+        ``params`` in order (term ``k`` receives ``params[k]``). May be reassigned: the
+        combined kernels take it at call time, so nothing recompiles.
+    name
+        Label, or ``None``.
+    has_one_body, has_pair
+        Whether any term has a one-body or pair function.
+    one_body, pair
+        Combined compiled kernels with the user signatures, taking the combined
+        :attr:`params`. They return ``0.0`` if no term has such a function.
     """
 
     def __init__(
@@ -59,13 +209,73 @@ class Potential:
         params: Any = None,
         name: str | None = None,
         cutoff: float = float("inf"),
-        images: str = "minimum",
+        images: Literal["minimum", "included"] = "minimum",
+        *,
+        validator: Callable[[System], None] | None = None,
     ) -> None:
-        raise NotImplementedError
+        for f, what in ((one_body, "one_body"), (pair, "pair")):
+            if f is not None:
+                _check_dispatcher(f, what)
+        if images not in ("minimum", "included"):
+            raise ValueError(f"images must be 'minimum' or 'included', got {images!r}")
+        if math.isnan(cutoff) or cutoff <= 0:
+            raise ValueError(f"cutoff must be > 0, got {cutoff}")
+        if math.isfinite(cutoff) and (images == "included" or pair is None):
+            raise ValueError(
+                "a finite cutoff needs a pair function with images='minimum', got "
+                f"images={images!r} and pair={'None' if pair is None else 'given'}"
+            )
+        if one_body is None and pair is None:
+            terms: tuple[PotentialTerm, ...] = ()
+        else:
+            terms = (PotentialTerm(one_body, pair, cutoff, images, name, validator),)
+        self._set_terms(terms, name)
+        self.params = params
+
+    def _set_terms(self, terms: tuple[PotentialTerm, ...], name: str | None) -> None:
+        self.terms = terms
+        self.name = name
+        self.has_one_body = any(t.one_body is not None for t in terms)
+        self.has_pair = any(t.pair is not None for t in terms)
+        self.one_body, self.pair = _combine(terms)
+
+    def _term_params(self) -> tuple[Any, ...]:
+        """Current ``params`` of each term."""
+        if len(self.terms) == 1:
+            return (self.params,)
+        return tuple(self.params) if self.terms else ()
 
     def __add__(self, other: Potential) -> Potential:
         """Compose two potentials into one whose kernels sum both."""
-        raise NotImplementedError
+        if not isinstance(other, Potential):
+            return NotImplemented
+        terms = self.terms + other.terms
+        params = self._term_params() + other._term_params()
+        result = Potential()
+        result._set_terms(terms, None)
+        result.params = params if len(terms) > 1 else (params[0] if terms else None)
+        return result
+
+    def validate(self, system: System) -> None:
+        """Check the potential against ``system``; raises ``ValueError`` (or whatever a
+        term's validator raises).
+
+        With a translational DOF, every ``images="minimum"`` pair term needs
+        ``cutoff <= L_min / 2``, so under :class:`~pigs.boundary.PeriodicBox` an unbounded
+        one is rejected. Then each term's own validator runs.
+        """
+        for k, t in enumerate(self.terms):
+            label = f"potential term {k}" + (f" ({t.name!r})" if t.name else "")
+            if system.translation is not None and t.pair is not None and t.images == "minimum":
+                half = system.translation.boundary.min_periodic_length / 2
+                if t.cutoff > half:
+                    raise ValueError(
+                        f"{label}: minimum-image pair term has cutoff {t.cutoff} > L_min/2 = "
+                        f"{half}; give it a cutoff <= L_min/2, or images='included' if the "
+                        "pair function already sums all images"
+                    )
+            if t.validator is not None:
+                t.validator(system)
 
 
 class CustomPotential:
@@ -73,7 +283,8 @@ class CustomPotential:
     neighbour lists). Long-range pair interactions do not need it: see ``images`` in
     :class:`Potential`.
 
-    The user supplies the two kernels the energy cache needs directly::
+    The user supplies the two kernels the energy cache needs directly (both must be
+    ``@njit`` functions, else ``TypeError``)::
 
         particle_energy(x_s, u_s, p, xp, up, species, params, pair_out) -> float
         slice_energy(x_s, u_s, species, params, e_out) -> float
@@ -82,7 +293,12 @@ class CustomPotential:
     ``(xp, up)`` with all other particles at slice arrays ``(x_s, u_s)``, and writes the
     per-partner contributions into ``pair_out`` (needed to update the cache on
     acceptance). ``slice_energy`` returns the total slice energy and fills per-particle
-    energies into ``e_out``.
+    energies into ``e_out``. It cannot be added to a :class:`Potential`.
+
+    The ``"particle"`` and ``"pair"`` cache strategies assume that ``pair_out[j]`` is the
+    whole change in particle ``j``'s energy when ``p`` moves, which holds for pairwise
+    interactions only; a genuinely many-body potential must use ``cache="none"``, which
+    needs only ``particle_energy(new) - particle_energy(old) == ΔV``.
     """
 
     def __init__(
@@ -92,4 +308,12 @@ class CustomPotential:
         params: Any = None,
         name: str | None = None,
     ) -> None:
-        raise NotImplementedError
+        _check_dispatcher(particle_energy, "particle_energy")
+        _check_dispatcher(slice_energy, "slice_energy")
+        self.particle_energy = particle_energy
+        self.slice_energy = slice_energy
+        self.params = params
+        self.name = name
+
+    def validate(self, system: System) -> None:
+        """Nothing to check: the kernels are the user's responsibility."""

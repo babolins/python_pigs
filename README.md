@@ -687,8 +687,9 @@ and on demand.
 
 ### Conventions
 
-- **Hot-path code is `@njit(nogil=True)`.** Kernels that don't depend on user code also
-  use `cache=True`. Kernels that close over user functions are built by factory
+- **Hot-path code is `@njit(nogil=True)`, without `cache=True`.** Numba's disk cache does
+  not notice changes to functions called from another module, so it can run stale code
+  (ARCHITECTURE.md §2). Kernels that close over user functions are built by factory
   functions; see ARCHITECTURE.md §5.
 - **No mutable module-level state.** Everything belongs to a `Simulation`; this is what
   makes the library thread-safe.

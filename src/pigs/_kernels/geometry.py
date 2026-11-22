@@ -1,7 +1,6 @@
 """Geometry kernels for unit vectors and rotations.
 
-All kernels are ``@njit(nogil=True, cache=True)``: none of them depend on user code, so
-they are compiled once and cached on disk. Input vectors are anything indexable with
+All kernels are ``@njit(nogil=True)``. Input vectors are anything indexable with
 ``[0]``, ``[1]``, ``[2]``: length-3 float64 arrays, or the 3-tuples that the vector-valued
 helpers return. Returning tuples instead of filling scratch arrays keeps the hot kernels
 free of heap allocations, which Numba does not elide. Every kernel that writes to ``out``
@@ -30,7 +29,7 @@ _ANTIPODAL_NORM = 1e-150
 _UNIFORM_PROPOSAL_SIGMA = math.sqrt(2.0 * math.pi)
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def safe_acos(c: float) -> float:
     """``acos`` with its argument clamped to [-1, 1] (legacy B5)."""
     if c >= 1.0:
@@ -40,7 +39,7 @@ def safe_acos(c: float) -> float:
     return math.acos(c)
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def angle_between(a: np.ndarray | Vec3, b: np.ndarray | Vec3) -> float:
     """Angle in ``[0, pi]`` between 3-vectors ``a`` and ``b`` (any non-zero lengths).
 
@@ -56,7 +55,7 @@ def angle_between(a: np.ndarray | Vec3, b: np.ndarray | Vec3) -> float:
     )
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def perpendicular_basis(u: np.ndarray | Vec3) -> tuple[Vec3, Vec3]:
     """Deterministic orthonormal vectors ``(e1, e2)`` perpendicular to unit vector ``u``,
     with ``(u, e1, e2)`` right-handed (``e2 = u x e1``).
@@ -83,7 +82,7 @@ def perpendicular_basis(u: np.ndarray | Vec3) -> tuple[Vec3, Vec3]:
     return (p0, p1, p2), (q0 / m, q1 / m, q2 / m)
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def random_perpendicular_axis(u: np.ndarray | Vec3, rng: np.random.Generator) -> Vec3:
     """Uniformly random unit vector perpendicular to unit vector ``u``.
 
@@ -96,7 +95,7 @@ def random_perpendicular_axis(u: np.ndarray | Vec3, rng: np.random.Generator) ->
     return (c * e1[0] + s * e2[0], c * e1[1] + s * e2[1], c * e1[2] + s * e2[2])
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def rotate_about_axis(
     v: np.ndarray | Vec3, axis: np.ndarray | Vec3, angle: float, out: np.ndarray
 ) -> None:
@@ -114,7 +113,7 @@ def rotate_about_axis(
     out[2] = c * v2 + s * (k0 * v1 - k1 * v0) + kv * k2
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def rotation_matrix(axis: np.ndarray | Vec3, angle: float, out: np.ndarray) -> None:
     """3x3 matrix ``R`` of the right-handed rotation by ``angle`` about the unit vector
     ``axis``, so that ``R @ v`` is the rotated ``v``. This is ``R`` itself, *not* its
@@ -134,7 +133,7 @@ def rotation_matrix(axis: np.ndarray | Vec3, angle: float, out: np.ndarray) -> N
     out[2, 2] = c + t * k2 * k2
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def sample_truncated_angle(sigma: float, rng: np.random.Generator) -> float:
     """``|N(0, sigma^2)|`` conditioned on being at most ``pi``.
 
@@ -157,7 +156,7 @@ def sample_truncated_angle(sigma: float, rng: np.random.Generator) -> float:
             return theta
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def sample_truncated_rayleigh(sigma: float, rng: np.random.Generator) -> float:
     """The length of a 2D Gaussian vector (per-component width ``sigma``), conditioned on
     being at most ``pi``: density ``theta exp(-theta^2 / 2 sigma^2)`` on ``[0, pi]``.
@@ -181,7 +180,7 @@ def sample_truncated_rayleigh(sigma: float, rng: np.random.Generator) -> float:
     return min(sigma * math.sqrt(-2.0 * math.log1p(-u * mass)), math.pi)
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def normalized_midpoint(a: np.ndarray | Vec3, b: np.ndarray | Vec3) -> Vec3:
     """``(a + b) / |a + b|`` for unit vectors ``a`` and ``b``.
 

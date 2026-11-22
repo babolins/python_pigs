@@ -78,8 +78,8 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 ### 0.5 Legacy behaviour that is wrong, or merely different, stays out of the library
 
 Phase 11 compares against the legacy code, and some comparisons need legacy behaviour
-that is physically incorrect (the truncated dipolar lattice sums, step 3.4; the B15
-kinetic formulas) or only less efficient (the half-normal rotor proposal and random-walk
+that is physically incorrect (the truncated dipolar lattice sums and their doubled
+self term, step 3.4 and LR B16; the B15 kinetic formulas) or only less efficient (the half-normal rotor proposal and random-walk
 path-end move, steps 2.3 and 7.2). None of it is ever in `pigs`: not as an option, not
 behind a flag, not with a default that is off. A user cannot turn on what does not exist.
 
@@ -486,6 +486,12 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 - **Note:** the legacy cross-checks (Phase 11) need couplings equivalent to
   `int_rigid_rotors` (α cos θ₁ cos θ₂) and `int_1d_harmonic_oscillators`
   (mγ²(x₁ − x₂)²/2). Either add them as built-ins or define them in the test cases.
+  *Decided (Phase 3):* no new built-ins. The rotor coupling is a `CouplingTensor` with
+  $S_{12}=S_{21}=\alpha\,\hat z\hat z^T$ and $S_{ii}=0$; the harmonic coupling is a
+  one-line user pair function, defined in the case.
+- *Decided (Phase 3):* `ExternalField` normalises a non-unit axis; a zero axis raises.
+  `DipoleDipole` returns `+inf` at r = 0 and is rejected by `Potential.validate` under a
+  periodic box (moving dipoles under periodic boundaries are R1).
 - **Lattice sums, with dipolar tensors by Ewald summation first** (Phase 2 review). The legacy
   `triangular_lattice` builds `smat` by direct summation over periodic images out to
   `rcut = 50·nmax` (`triangular_lattice.f90:206-245`). In 2D the neglected tail decays
@@ -633,6 +639,22 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 The goal is the smallest complete simulation: single-bead moves with the primitive action
 on a harmonic oscillator, compared against the *exact* discrete path distribution.
 
+**Carried over from Phase 3.**
+
+- A move evaluates and accepts one slice at a time through the energy kernels
+  (`delta`, then `commit` on acceptance; ARCH §5.3). A move that changes several slices
+  (bisection, rigid) must hold one `pair_out` row per slice it changes, shape
+  `(n_changed, N)`, because `commit` needs the `pair_out` of its own `delta`. The
+  kernels take row views, so they need no change. `tests/helpers/harness.py::energy_setup`
+  builds a path with a filled cache for move tests.
+- `commit` writes the proposed coordinates as given, so the move must project
+  (wrap / normalise) them before `delta`.
+- `Simulation.__init__` must call `potential.validate(system)` (cutoff against the box,
+  DOFs the built-ins need).
+- The fast suite grew from 22 s to about 73 s in Phase 3, almost all Numba compilation in
+  `test_energy_kernels.py` (34 s). Kernels are already shared between parametrised cases;
+  measure again at step 6.4 together with the compile-time budget.
+
 **Resolved before Phase 3: kernels do not allocate.** The Phase 2 review found DOF and
 geometry kernels allocating small scratch arrays (`np.empty(3)`) on every call, which
 Numba does not elide: translation `log_link` cost 29 ns against 1.4 ns for the bare
@@ -705,7 +727,9 @@ rule; extend that test as they are written.
     is the first step where that cost can be measured. Baseline from Phase 2: compiling
     one DOF bundle (all eight kernels) takes 0.7–1.4 s, independent of the rotor table
     size. Record the time to construct and
-    run the first sweep, with a cold and a warm Numba disk cache. Add a test with a
+    run the first sweep. (Numba's disk cache is not used: it misses changes in called
+    functions from other modules, ARCH §2. If startup cost ever makes it worth
+    revisiting, the invalidation has to cover the whole call graph.) Add a test with a
     generous budget so that later phases cannot quietly make startup much slower.
 
 ---
@@ -1084,14 +1108,18 @@ Everything else in the case files follows the default parameters.
 | L8 | `triangular_lattice` (ported, step 11.4a) | **Interacting, many partners, periodic lattice sums:** N = 12 (nmax = 2), rotations only, positions pinned, coupling tensor `smat` (`triangular_lattice.f90:159-249`) | 6th and 2nd order | (V_c, T, E); polarisation (4 components) |
 | L9 | `periodic_gaussian_core` (new, step 11.4a) | **Interacting under periodic boundaries:** 3D box, N = 8, Gaussian-core repulsion $\varepsilon e^{-r^2/2\sigma^2}$ with $\sigma$ small enough that $V(L/2)<10^{-8}\varepsilon$, translations only, Ψ_T = 1 | 6th and 2nd order | (V_c, T, E); $g(r)$ up to L/2 |
 
-**L8 and the truncated lattice sums.** The legacy `smat` is truncated and 0.66% too weak
-(step 3.4), and published results used it. The Tier 1 comparison must compare like with
-like, so L8 passes the legacy tensor, read from the step 11.4a driver output, to
-`CouplingTensor` through `validation/legacy/` (`legacy_truncated_smat`, which warns on
-use; §0.5). L8 then also runs `pigs` with the Ewald tensor from
-`lattice_sums.dipolar_coupling_tensor` and reports the shift in (V_c, T, E) and the polarisation,
-with error bars, in `REPORT.md`. That number tells whether published results need
-correcting. `deformed_square_lattice` has the same flaw but is out of scope (LR B14).
+**L8 and the legacy lattice sums.** The legacy `smat` has two errors that published
+results share: it is truncated, which makes it 0.66% too weak (N6, step 3.4), and its
+diagonal blocks lack the ½ of the self-image energy, which makes the energy of polarised
+states 2.4% too high at N = 12 (B16). `CouplingTensor` uses the same energy formula as
+the legacy `vext` + `vint`, so passing it the legacy tensor unchanged reproduces both
+errors. The Tier 1 comparison must compare like with like, so L8 passes the legacy tensor,
+read from the step 11.4a driver output, to `CouplingTensor` through `validation/legacy/`
+(`legacy_truncated_smat`, which warns on use; §0.5). L8 then also runs `pigs` twice more
+and reports each shift in (V_c, T, E) and the polarisation, with error bars, in
+`REPORT.md`: once with the Ewald tensor with its diagonal blocks doubled (isolating N6),
+and once with `dipolar_coupling_tensor` as it is (the correct result). Those numbers tell
+whether published results need correcting. `deformed_square_lattice` has the same flaw but is out of scope (LR B14).
 
 Together, the cases cover these combinations:
 

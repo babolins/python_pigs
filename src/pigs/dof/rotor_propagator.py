@@ -75,7 +75,7 @@ def required_lmax(B_tau: float, cutoff: float = DEFAULT_EXPONENT_CUTOFF) -> int:
     return l
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def _series(c: np.ndarray, B_tau: float, lmax: int, out: np.ndarray) -> None:
     weights = np.empty(lmax + 1)
     peak = 0.0
@@ -110,7 +110,7 @@ def log_density_series(cos_gamma: ArrayLike, B_tau: float, lmax: int) -> np.ndar
     return out
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def _integral(c: np.ndarray, B_tau: float, out: np.ndarray) -> None:
     s = B_tau
     two_pi = 2.0 * math.pi
@@ -185,7 +185,7 @@ def log_density(
     return out
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def interpolate(row: np.ndarray, cos_gamma: float) -> float:
     """Linear interpolation in ``row``, tabulated on ``len(row)`` evenly spaced points over
     ``[-1, 1]`` (both ends included). ``cos_gamma`` is clamped to ``[-1, 1]``; ``nan``

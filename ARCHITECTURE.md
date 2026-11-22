@@ -64,8 +64,11 @@ last requirement decides the technology.
 Two consequences need managing:
 
 - **Compile time.** Kernels specialised per simulation are compiled once per process,
-  taking a few seconds. That is negligible for production runs. Kernels that don't depend
-  on user code are compiled with `cache=True`.
+  taking a few seconds. That is negligible for production runs. Nothing uses Numba's disk
+  cache (`cache=True`): it is invalidated only when the file defining a function changes,
+  not when a function it calls from another module does, so it can silently run stale
+  machine code. It also saved only about 2 s of a 65 s test run, because kernels that close
+  over user code cannot be cached anyway. A test keeps `cache=True` out of `src/pigs`.
 - **Numba restricts what user code can contain.** User potentials and trial
   wavefunctions must be `@njit`-compilable. Observables, which run once per sweep (§7.5),
   may be plain Python.
@@ -223,13 +226,13 @@ and returns new `@njit` functions that close over them:
 ```python
 def make_particle_energy(one_body, pair, displacement):
     @njit(nogil=True)
-    def particle_energy(x_s, u_s, p, xp, up, params, species, pair_out):
+    def particle_energy(x_s, u_s, p, xp, up, species, params, pair_out, work):
         e = one_body(xp, up, p, species[p], params)
         for j in range(x_s.shape[0]):
             if j == p:
                 continue
-            displacement(xp, x_s[j], dr)  # minimum-image vector
-            pair_out[j] = pair(dr, up, u_s[j], p, j, species[p], species[j], params)
+            displacement(xp, x_s[j], work)  # minimum-image vector, into caller's scratch
+            pair_out[j] = pair(work, up, u_s[j], p, j, species[p], species[j], params)
             e += pair_out[j]
         return e
 
@@ -267,17 +270,33 @@ Two alternatives were rejected:
 ### 5.3 Energy cache and ΔV (`pigs/potentials/kernels.py`)
 
 ΔV for moving particle $p$ at slice $s$ is computed as `particle_energy(new) − e_particle[s, p]`.
-The old energy comes from the cache, so it takes $N$ pair evaluations, not the legacy
-$2N$ (P1).
+The old energy comes from the cache, so it takes $N-1$ pair evaluations, not the legacy
+$2(N-1)$ (P1).
 
 On acceptance, the cache entries of all other particles $j$ must also be updated, and
 that needs the old pair values $v(p,j)$. The cache is therefore a swappable strategy:
 
 | Strategy | Memory | Pair evaluations per proposal |
 |---|---|---|
-| `"none"` (legacy) | $M$ | $2N$ |
-| `"particle"` (default) | $MN$ | $N$, plus $N$ more on acceptance |
-| `"pair"` | $MN^2$ | $N$; usable for small $N$ |
+| `"none"` (legacy) | $M$ | $2(N-1)$ |
+| `"particle"` (default) | $MN$ | $N-1$, plus $N-1$ more on acceptance |
+| `"pair"` | $MN^2$ | $N-1$; usable for small $N$ (allocation is refused above a memory limit) |
+
+The cache is an `EnergyCache` of three arrays passed to the kernels as one argument:
+`v_slice` and `e_particle`, which are the `Path`'s own arrays, and the pair matrix (empty
+unless the strategy is `"pair"`). The kernels move **one particle at one slice**; a move that
+changes many slices (bisection, rigid) calls them once per slice:
+
+- `delta(x_s, u_s, s, p, xp, up, species, params, cache, pair_out, work)` returns ΔV and
+  leaves the new pair terms in `pair_out`; it changes nothing.
+- `commit(…, cache, dv, pair_out, work)` accepts that proposal: it updates the cache of
+  slice $s$ and *then* writes the new coordinates into the path, so the cache update can
+  still read the old ones.
+- `recompute(x, u, species, params, cache)` rebuilds every cache entry from scratch and
+  returns the largest absolute change.
+
+`pair_out` (length $N$) and `work` (length $d$, for the displacement) are scratch arrays
+owned by the caller, so no kernel allocates (Phase 6 intro of the plan).
 
 - A full recomputation, `recompute_energies()`, runs every `check_interval` sweeps. It
   checks drift with an absolute plus relative tolerance (B8) and records the drift in the
@@ -494,14 +513,23 @@ pot = pigs.ExternalField(...) + pigs.DipoleDipole(...)  # composition
 
 - Either term may be omitted.
 - `Potential.__add__` composes potentials by generating a summed kernel. Parameters
-  compose as a tuple.
+  compose as a flat tuple: term $k$ of `A + B + C` receives `params[k]`. Each term keeps
+  its own `cutoff` and `images`, and a finite cutoff is applied inside the summed kernel
+  (the term contributes exactly 0 beyond it).
+- `Potential.validate(system)` runs once at setup: under periodic boundaries a
+  minimum-image pair term needs `cutoff <= L_min/2`, and each built-in checks the DOFs it
+  needs. `images="included"` is accepted under any boundary (with open boundaries there are
+  no images to include).
 - Built-in potentials:
   - `HarmonicTrap`;
   - `QuarticTrap`;
   - `ExternalField` ($-u\,\hat z\cdot\hat n$);
   - `DipoleDipole` (with an option for a fixed polarisation);
-  - `CouplingTensor` (a precomputed $\hat n_i^T S_{ij}\hat n_j$, which covers the legacy
-    `triangular_lattice` model).
+  - `CouplingTensor`: $V=\sum_{i<j}\hat n_i^T S_{ij}\hat n_j+\sum_i\hat n_i^T S_{ii}\hat n_i$,
+    which covers the legacy `triangular_lattice` model. For a periodic lattice the
+    physical self-image energy is $\tfrac12\sum'_R\hat n_i^T T(R)\hat n_i$, so the
+    $\tfrac12$ belongs in $S_{ii}$; `dipolar_coupling_tensor` includes it, and the legacy
+    `smat` does not (LEGACY_REVIEW B16).
 - `CustomPotential(particle_energy, slice_energy)` is the escape hatch for many-body terms
   and neighbour lists (A6).
 - **Long-range interactions** (N3, N6). A long-range pair interaction is still pairwise:
@@ -702,6 +730,7 @@ src/pigs/
     base.py                Potential, composition, CustomPotential
     library.py             built-in potentials
     kernels.py             energy-cache strategies and ΔV kernel factories
+    lattice_sums.py        Ewald lattice sums (dipolar coupling tensors)
   trial/
     base.py                TrialWavefunction, ConstantTrial, ProductTrial
     library.py             built-in trial wavefunctions

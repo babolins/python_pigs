@@ -8,7 +8,7 @@ with the kernels it serves:
 - ``Path`` construction for a ``System`` and ``TimeGrid``: this module, now;
 - DOF kernel bundles, and compiled loops that run one kernel many times (so statistical
   tests do not pay a Python call per draw): this module, now;
-- energy-cache kernels, consistent with the path: phase 3;
+- energy-cache kernels, consistent with the path: this module, now;
 - action, trial and move kernels assembled in ``Simulation.__init__`` order: phases 4-6.
 """
 
@@ -16,14 +16,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import NamedTuple
 
 import numpy as np
 from numba import njit
 from numba.core.dispatcher import Dispatcher
 
-from pigs.boundary import PeriodicBox
+from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
 from pigs.path import InitialCondition, Path, TimeGrid
+from pigs.potentials.base import CustomPotential, Potential
+from pigs.potentials.kernels import (
+    CacheStrategy,
+    EnergyCache,
+    EnergyKernels,
+    allocate_cache,
+    make_energy_kernels,
+)
 from pigs.system import System
 
 
@@ -203,3 +212,44 @@ def rigid_applier(kernels: DOFKernels) -> Callable:
         return out
 
     return f
+
+
+# -------------------------------------------------------------------- energy kernels
+
+
+class EnergySetup(NamedTuple):
+    """Everything an energy-kernel test needs, consistent with each other."""
+
+    path: Path
+    kernels: EnergyKernels
+    cache: EnergyCache  # filled by ``kernels.recompute``, so it matches ``path``
+    species: np.ndarray
+    work: np.ndarray  # scratch of length ``d`` for the kernels
+    pair_out: np.ndarray  # scratch of length ``N`` for the kernels
+
+
+def energy_setup(
+    system: System,
+    grid: TimeGrid,
+    potential: Potential | CustomPotential,
+    strategy: CacheStrategy = "particle",
+    *,
+    seed: int = 0,
+    kernels: EnergyKernels | None = None,
+) -> EnergySetup:
+    """A random path for ``system`` with the energy kernels of ``potential`` and a cache
+    for ``strategy`` already filled. Call the kernels with ``potential.params``.
+
+    Pass ``kernels`` (built for the same potential, boundary and strategy) to reuse their
+    compilation across systems that differ only in ``N`` or the seed."""
+    path = make_path(system, grid, seed=seed)
+    if kernels is None:
+        boundary = system.translation.boundary if system.translation else OpenBoundary()
+        boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
+        kernels = make_energy_kernels(potential, boundary_kernels, strategy)
+    cache = allocate_cache(path, strategy)
+    species = system.species_array()
+    kernels.recompute(path.x, path.u, species, potential.params, cache)
+    return EnergySetup(
+        path, kernels, cache, species, np.empty(system.ndim), np.empty(system.n_particles)
+    )

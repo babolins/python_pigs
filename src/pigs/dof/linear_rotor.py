@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from pigs.system import System
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def _rotate_near(
     centre: np.ndarray | Vec3, sigma: float, rng: np.random.Generator, out: np.ndarray
 ) -> None:
@@ -63,7 +63,7 @@ def _rotate_near(
 _MIN_SIN = 1e-300
 
 
-@njit(nogil=True, cache=True)
+@njit(nogil=True)
 def _log_rotation_density(x: np.ndarray, centre: np.ndarray | Vec3, sigma: float) -> float:
     """Log density, up to a constant in ``sigma``, of :func:`_rotate_near` producing ``x``:
     ``-theta^2 / 2 sigma^2 + ln(theta / sin theta)``. Smooth at ``theta = 0``, where the
