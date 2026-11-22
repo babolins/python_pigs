@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Outbound allowlist firewall for the dev container.
 # Runs as root from postStartCommand. If a CDN rotates IPs and something stops
-# working, re-run:  sudo /usr/local/bin/init-firewall.sh
+# working, re-run:  sudo /usr/local/bin/sandbox-firewall.sh
 set -euo pipefail
 
 ALLOWED_DOMAINS=(
@@ -13,8 +13,6 @@ ALLOWED_DOMAINS=(
   # Python packages
   pypi.org
   files.pythonhosted.org
-  # npm (Claude Code is installed via npm)
-  registry.npmjs.org
   # VS Code server + the extensions listed in devcontainer.json
   update.code.visualstudio.com
   marketplace.visualstudio.com
@@ -26,6 +24,7 @@ ALLOWED_DOMAINS=(
   ms-toolsai.gallerycdn.vsassets.io
   llvm-vs-code-extensions.gallerycdn.vsassets.io
   ms-vscode.gallerycdn.vsassets.io
+  anthropic.gallerycdn.vsassets.io
 )
 
 # Open up first so a re-run can resolve DNS, then clear the filter table.
