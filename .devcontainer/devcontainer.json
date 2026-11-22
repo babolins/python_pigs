@@ -1,0 +1,83 @@
+// Dev container for porting a Fortran 95 scientific code to Python,
+// with Claude Code running inside a locked-down sandbox.
+{
+  "name": "fortran-to-python",
+  "build": { "dockerfile": "Dockerfile" },
+
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "lts" },
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1": {}
+  },
+
+  "remoteUser": "vscode",
+
+  // Needed only so the firewall script (run as root) can set iptables rules.
+  // The vscode user cannot use these: it has no general sudo (see Dockerfile).
+  "runArgs": ["--cap-add=NET_ADMIN", "--cap-add=NET_RAW"],
+
+  "mounts": [
+    // The sandbox's own config is read-only inside the container, so the agent
+    // can't loosen its own walls (e.g. add an initializeCommand that runs on your host).
+    "source=${localWorkspaceFolder}/.devcontainer,target=${containerWorkspaceFolder}/.devcontainer,type=bind,readonly",
+
+    // The agent can commit and branch, but .git/config and .git/hooks are read-only,
+    // so it can't plant hooks or settings (core.fsmonitor, core.hooksPath, new remotes)
+    // that would run on your host the next time you use git there.
+    // Pushing is impossible from inside: no credentials, no SSH agent, and the
+    // firewall blocks github.com. You review the agent's branch, merge, and push from the host.
+    "source=${localWorkspaceFolder}/.git/config,target=${containerWorkspaceFolder}/.git/config,type=bind,readonly",
+    "source=${localWorkspaceFolder}/.git/hooks,target=${containerWorkspaceFolder}/.git/hooks,type=bind,readonly",
+
+    // The original Fortran is the reference implementation: read-only so it can't be
+    // "fixed" by accident. Build it out of tree, e.g. cmake -S legacy -B build/legacy.
+    "source=${localWorkspaceFolder}/legacy,target=${containerWorkspaceFolder}/legacy,type=bind,readonly",
+
+    // Claude Code login + settings survive rebuilds without touching your real home folder.
+    "source=claude-config-${devcontainerId},target=/home/vscode/.claude,type=volume"
+  ],
+
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "UV_PYTHON_DOWNLOADS": "never",
+    "UV_LINK_MODE": "copy"
+  },
+
+  // Don't hand your SSH agent (and therefore your keys) to the container.
+  "remoteEnv": { "SSH_AUTH_SOCK": "" },
+
+  // Runs once, before the firewall is up.
+  "postCreateCommand": "uv tool install fortls && if [ -f pyproject.toml ]; then uv sync; fi",
+
+  // Runs on every start: lock down outbound network to the allowlist.
+  "postStartCommand": "sudo /usr/local/bin/init-firewall.sh",
+  "waitFor": "postStartCommand",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "fortran-lang.linter-gfortran",
+        "ms-toolsai.jupyter",
+        "llvm-vs-code-extensions.vscode-clangd",
+        "ms-vscode.cmake-tools"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python",
+        "fortran.fortls.path": "/home/vscode/.local/bin/fortls",
+        "fortran.linter.compiler": "gfortran",
+        "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
+        // Use the system clangd; don't let the extension try to download one
+        // (that would be blocked by the firewall anyway).
+        "clangd.path": "/usr/bin/clangd",
+        "clangd.checkUpdates": false,
+        "clangd.arguments": ["--compile-commands-dir=${workspaceFolder}/build"],
+        "cmake.configureSettings": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" },
+        "cmake.generator": "Ninja",
+        "[cpp]": { "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd" }
+      }
+    }
+  }
+}
