@@ -15,6 +15,7 @@ from helpers.harness import (
     bridge_sampler,
     dof_kernels,
     link_values,
+    near_log_densities,
     near_sampler,
     rigid_applier,
     rigid_sampler,
@@ -51,13 +52,21 @@ def truncated_half_normal(sigma):
     return stats.truncnorm(0, math.pi / sigma, scale=sigma)
 
 
+def truncated_rayleigh_cdf(sigma):
+    """CDF on [0, pi] of the density proportional to theta exp(-theta^2 / 2 sigma^2): the
+    angle of a 2D Gaussian in the tangent plane, conditioned on theta <= pi."""
+    top = -np.expm1(-(math.pi**2) / (2 * sigma**2))
+    return lambda t: -np.expm1(-(np.clip(t, 0, math.pi) ** 2) / (2 * sigma**2)) / top
+
+
 def assert_rotation_about(samples, centre, sigma):
-    """Samples are rotated from ``centre`` by a truncated half-normal angle, about a
-    uniform perpendicular axis: chi^2 in theta and in the azimuth (Bonferroni over 2)."""
+    """Samples are rotated from ``centre`` by a truncated Rayleigh angle (a tangent-plane
+    Gaussian), about a uniform perpendicular axis: chi^2 in theta and in the azimuth
+    (Bonferroni over 2)."""
     theta, phi = polar(samples, centre)
     top = min(math.pi, 8 * sigma)
     alpha = DEFAULT_ALPHA / 2
-    assert_hist_matches(theta, truncated_half_normal(sigma), np.linspace(0, top, 31), alpha)
+    assert_hist_matches(theta, truncated_rayleigh_cdf(sigma), np.linspace(0, top, 31), alpha)
     assert_hist_matches(phi, stats.uniform(0, 2 * math.pi), np.linspace(0, 2 * math.pi, 25), alpha)
 
 
@@ -67,9 +76,9 @@ def assert_rotation_about(samples, centre, sigma):
 @pytest.mark.parametrize("sigma", [0.05, 1.0, 4.0], ids=["narrow", "wide", "above-pi"])
 @pytest.mark.parametrize("centre", ["+z", "-z", "random"])
 def test_sample_near_density_matches_formula(rotor, sigma, centre, rng):
-    """The proposals follow exp(-theta^2 / 2 sigma^2) / sin(theta) on the sphere: a
-    half-normal angle truncated at pi, uniform in azimuth. Includes u along +-z and
-    sigma > pi."""
+    """The proposals follow exp(-theta^2 / 2 sigma^2) theta / sin(theta) on the sphere: a
+    Gaussian in the tangent plane (a Rayleigh angle truncated at pi), uniform in azimuth.
+    Includes u along +-z and sigma > pi."""
     u = {"+z": Z, "-z": -Z, "random": random_unit(rng)}[centre]
     samples = near_sampler(rotor)(np.tile(u, (40_000, 1)), sigma, rng)
     np.testing.assert_allclose(np.linalg.norm(samples, axis=1), 1.0, atol=1e-14)
@@ -87,28 +96,31 @@ def test_bridge_samples_centred_on_midpoint(rotor, antipodal, rng):
     assert_rotation_about(samples, midpoint(a, b), sigma)
 
 
-def test_bridge_density_formula(rotor, rng):
-    """log_bridge_density = -theta^2 / 2 sigma^2 - ln sin(theta), theta measured from the
-    normalised midpoint of the neighbours."""
-    f = bridge_log_densities(rotor)
+def test_near_and_bridge_density_formulas(rotor, rng):
+    """log_near_density = -theta^2 / 2 sigma^2 + ln(theta / sin theta), theta measured from
+    the centre; log_bridge_density is the same about the normalised midpoint."""
+    near, bridge = near_log_densities(rotor), bridge_log_densities(rotor)
     for sigma in (0.1, 1.0, 5.0):
-        a, b = random_unit(rng), random_unit(rng)
+        a, b, c = random_unit(rng), random_unit(rng), random_unit(rng)
         x = random_unit(rng, 200)
-        theta, _ = polar(x, midpoint(a, b))
-        expected = -(theta**2) / (2 * sigma**2) - np.log(np.sin(theta))
-        np.testing.assert_allclose(f(x, a, b, sigma), expected, rtol=1e-12)
+        for got, centre in ((near(x, c, sigma), c), (bridge(x, a, b, sigma), midpoint(a, b))):
+            theta, _ = polar(x, centre)
+            expected = -(theta**2) / (2 * sigma**2) + np.log(theta / np.sin(theta))
+            np.testing.assert_allclose(got, expected, rtol=1e-12)
+    assert near(x, c, 0.0).tolist() == [0.0] * len(x)
 
 
 def test_bridge_density_finite_at_the_poles(rotor, rng):
     """Edge cases: x exactly at the midpoint (theta = 0, e.g. identical neighbours with
-    the bead between them) and exactly opposite it (theta = pi). The true density
-    diverges there like 1/theta, an integrable singularity of zero probability; the
-    kernel caps it so that acceptance ratios stay finite."""
+    the bead between them) and exactly opposite it (theta = pi). At theta = 0 the
+    density is smooth, with the limit theta / sin(theta) -> 1. At theta = pi it
+    diverges like 1/(pi - theta), an integrable singularity of zero probability, which
+    the kernel caps so that acceptance ratios stay finite."""
     f = bridge_log_densities(rotor)
     a = random_unit(rng)
     values = f(np.array([a, -a]), a, a, 0.2)
     assert np.all(np.isfinite(values))
-    assert values[0] > f(np.array([midpoint(a, random_unit(rng))]), a, a, 0.2)[0]
+    assert abs(values[0]) < 1e-12
     m = midpoint(a, -a)
     assert np.all(np.isfinite(f(np.array([m, -m]), a, -a, 0.2)))
 
@@ -131,10 +143,32 @@ def test_log_link_is_table_lookup(rotor, rng):
     np.testing.assert_array_equal(links(a, b, 0, 2), links(a, b, 3, 2))
 
 
-def test_bridge_sigma(rotor):
+def test_bridge_and_link_sigma(rotor):
+    """bridge_sigma = sqrt(B_p 2^k tau) and link_sigma = sqrt(2 B_p 2^k tau): the
+    tangent-plane widths of a bridge midpoint and of a free link."""
     for p in range(len(B)):
         for k in range(GRID.max_level + 1):
             assert rotor.bridge_sigma(p, k) == pytest.approx(math.sqrt(B[p] * 2**k * GRID.tau))
+            assert rotor.link_sigma(p, k) == pytest.approx(math.sqrt(2 * B[p] * 2**k * GRID.tau))
+
+
+def test_end_proposal_from_neighbour_approximates_the_free_link(rotor, rng):
+    """sample_near centred on a neighbour with sigma = link_sigma(p, k) approximates the
+    free link. The small-tau propagator is the tangent-plane Gaussian times the Jacobian
+    factor sqrt(theta / sin theta), half the power the proposal carries, so
+    log_near_density - log_link = 1/2 ln(theta / sin theta) + const, up to O((B t)^2).
+    Measured free-part acceptance of such an end move: 0.98 at B t = 0.125, 0.86 at 1."""
+    p, k = 0, 0  # B t = 0.125
+    nb = random_unit(rng)
+    sigma = rotor.link_sigma(p, k)
+    x = near_sampler(rotor)(np.tile(nb, (2000, 1)), sigma, rng)
+    mismatch = near_log_densities(rotor)(x, nb, sigma) - link_values(rotor)(
+        x, np.tile(nb, (2000, 1)), p, k
+    )
+    theta, _ = polar(x, nb)
+    residual = mismatch - 0.5 * np.log(theta / np.sin(theta))
+    assert np.ptp(residual) < 0.05
+    assert np.ptp(mismatch) > 5 * np.ptp(residual)  # the half Jacobian is the main term
 
 
 def test_project_restores_unit_norm(rotor, rng):

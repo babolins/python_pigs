@@ -4,7 +4,7 @@ The generic moves rely on these for detailed balance; if one fails, the shared a
 formulas silently sample the wrong distribution. Every test is parametrised over the DOF
 cases below, and any future DOF must be added to them.
 
-1. ``sample_near`` is symmetric.
+1. ``sample_near`` is symmetric, and ``log_near_density`` is its log density.
 2. ``log_bridge_density`` is the log density of ``sample_bridge``, up to a constant that
    does not depend on the neighbours.
 3. ``apply_rigid`` leaves every ``log_link`` unchanged, and ``sample_rigid`` proposes a
@@ -32,6 +32,7 @@ from helpers.harness import (
     bridge_sampler,
     dof_kernels,
     link_values,
+    near_log_densities,
     near_sampler,
     rigid_applier,
     rigid_sampler,
@@ -297,20 +298,16 @@ def check_near_symmetric(case, kernels, sigma, rng, n_bins=4):
     return assert_symmetric_counts(table)
 
 
-def bridge_normalisation_and_test(case, kernels, sigma, a, b, rng, alpha, n_bins=6):
-    """Contract 2 for one pair of neighbours: the histogram of ``sample_bridge`` draws in
-    a chart around the midpoint matches ``exp(log_bridge_density)`` integrated over each
-    cell. Returns the integral of ``exp(log_bridge_density)`` over the region, which must
-    not depend on the neighbours."""
-    centre = case.midpoint(a, b)
+def density_normalisation_and_test(case, draws, log_density, centre, sigma, alpha, n_bins=6):
+    """The histogram of ``draws`` in a chart around ``centre`` matches ``exp(log_density)``
+    integrated over each cell. Returns the integral of ``exp(log_density)`` over the
+    region, so callers can check that the dropped constant depends on ``sigma`` only."""
     region = case.region(8 * sigma)
-    log_density = bridge_log_densities(kernels)
 
     def density(q):
-        return np.exp(log_density(case.point(q, centre), a, b, sigma))
+        return np.exp(log_density(case.point(q, centre)))
 
     mass = cell_integrals(density, case, region, n_bins)
-    draws = bridge_sampler(kernels)(a, b, sigma, rng, N_BRIDGE)
     cells = cell_index(case.coords(draws, centre), region, n_bins)
     counts = np.bincount(cells[cells >= 0], minlength=mass.size)
     outside = int(np.sum(cells < 0))
@@ -319,11 +316,42 @@ def bridge_normalisation_and_test(case, kernels, sigma, a, b, rng, alpha, n_bins
     return mass.sum()
 
 
+def check_near_density(case, kernels, sigma, rng):
+    """Contract 1b: ``log_near_density`` is the log density of ``sample_near`` (the
+    path-end move draws from a neighbour and needs it), up to a constant in sigma."""
+    centres = [case.centre, case.neighbours(rng, sigma)[0][0]]
+    alpha = DEFAULT_ALPHA / len(centres)
+    draw, log_near = near_sampler(kernels), near_log_densities(kernels)
+    norms = [
+        density_normalisation_and_test(
+            case,
+            draw(np.tile(c, (N_BRIDGE, 1)), sigma, rng),
+            lambda x, c=c: log_near(x, c, sigma),
+            c,
+            sigma,
+            alpha,
+        )
+        for c in centres
+    ]
+    np.testing.assert_allclose(norms, norms[0], rtol=1e-9)
+
+
 def check_bridge_density(case, kernels, sigma, rng):
+    """Contract 2: ``log_bridge_density`` is the log density of ``sample_bridge``, up to
+    a constant that does not depend on the neighbours."""
     pairs = case.neighbours(rng, sigma)
     alpha = DEFAULT_ALPHA / len(pairs)  # Bonferroni over the pairs of neighbours
+    draw, log_bridge = bridge_sampler(kernels), bridge_log_densities(kernels)
     norms = [
-        bridge_normalisation_and_test(case, kernels, sigma, a, b, rng, alpha) for a, b in pairs
+        density_normalisation_and_test(
+            case,
+            draw(a, b, sigma, rng, N_BRIDGE),
+            lambda x, a=a, b=b: log_bridge(x, a, b, sigma),
+            case.midpoint(a, b),
+            sigma,
+            alpha,
+        )
+        for a, b in pairs
     ]
     np.testing.assert_allclose(norms, norms[0], rtol=1e-9)
 
@@ -350,6 +378,13 @@ def check_rigid_inverse_symmetry(case, kernels, sigma, rng, n=100_000):
 def test_sample_near_is_symmetric(case, which, rng):
     """Contract 1: the density of old -> new equals that of new -> old."""
     check_near_symmetric(case, case.kernels, case.sigmas[which], rng)
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
+def test_log_near_density_matches_sample_near(case, which, rng):
+    """Contract 1b: draws of sample_near follow exp(log_near_density) around any centre,
+    including a centre on the periodic cell edge."""
+    check_near_density(case, case.kernels, case.sigmas[which], rng)
 
 
 @pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)

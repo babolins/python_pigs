@@ -41,7 +41,10 @@ class DOFKernels(NamedTuple):
     Contracts the generic moves rely on for detailed balance (ARCHITECTURE.md §6.1):
 
     1. ``sample_near`` is symmetric: the density of ``old -> new`` equals that of
-       ``new -> old``.
+       ``new -> old``. ``log_near_density`` is exactly its log density, including
+       Jacobians, up to a constant that depends on ``sigma`` only. Single-bead moves rely
+       on the symmetry; path-end moves, which draw around a *neighbour* rather than the
+       old bead, use the density.
     2. ``log_bridge_density`` is exactly the log density of ``sample_bridge``, including
        Jacobians. Dropped constants may depend on ``sigma`` only, not on ``a`` or ``b``.
     3. ``apply_rigid`` leaves ``log_link`` of every link unchanged, and ``sample_rigid``
@@ -50,12 +53,19 @@ class DOFKernels(NamedTuple):
 
     #: ``(old, sigma, rng, out) -> None``: symmetric proposal around ``old``.
     sample_near: Callable
+    #: ``(x, centre, sigma) -> float``: log density of :attr:`sample_near` around
+    #: ``centre`` producing ``x``.
+    log_near_density: Callable
     #: ``(a, b, sigma, rng, out) -> None``: draw a midpoint between neighbours ``a``, ``b``.
     sample_bridge: Callable
     #: ``(x, a, b, sigma) -> float``: log density of :attr:`sample_bridge` producing ``x``.
     log_bridge_density: Callable
     #: ``(p, k) -> float``: natural bridge width for particle ``p`` at level ``k``.
     bridge_sigma: Callable
+    #: ``(p, k) -> float``: natural width of a free link at level ``k``. ``sample_near``
+    #: around a neighbour with this width is (close to) the free link, so a path-end move
+    #: proposed that way keeps (nearly) all of the free part of its acceptance.
+    link_sigma: Callable
     #: ``(a, b, p, k) -> float``: log free propagator for one link at level ``k``.
     log_link: Callable
     #: ``(sigma, rng, transform) -> None``: draw a rigid transformation into ``transform``.

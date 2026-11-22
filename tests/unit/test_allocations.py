@@ -27,6 +27,6 @@ def test_dof_kernels_do_not_allocate():
         timeout=300,
     )
     per_call = json.loads(run.stdout.strip().splitlines()[-1])
-    assert len(per_call) == 24  # 3 DOF cases x 8 kernels
+    assert len(per_call) == 30  # 3 DOF cases x 10 kernels
     allocating = {name: n for name, n in per_call.items() if n != 0}
     assert not allocating, f"kernels allocate on every call: {allocating}"

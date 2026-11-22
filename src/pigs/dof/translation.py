@@ -5,10 +5,14 @@ is ``-|dr|^2 / (4 lam tau)`` with the minimum-image ``dr``; the bridge proposal 
 exact free-particle Brownian bridge, so with ``scale = 1`` the free part of the
 acceptance cancels.
 
+With ``sigma = link_sigma``, ``sample_near`` around a neighbour is the exact free link,
+so a path-end move drawn that way also has no free part in its acceptance.
+
 Under periodic boundaries a proposal is drawn as a Gaussian and then wrapped, so its
-density is a sum over periodic images. ``log_bridge_density`` includes every image that
-matters for the given width; the minimum image alone would be wrong by up to a factor 2
-near ``|dx| = L/2`` and break detailed balance for wide bridges.
+density is a sum over periodic images. ``log_near_density`` and ``log_bridge_density``
+include every image that matters for the given width; the minimum image alone would be
+wrong by up to a factor 2 near ``|dx| = L/2`` and break detailed balance for wide
+proposals. (The exact cancellation above therefore holds while ``sigma << L``.)
 """
 
 from __future__ import annotations
@@ -90,6 +94,7 @@ class Translation(DegreeOfFreedom):
         lam = self.lam_array(system.n_particles)
         level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
         sigma_table = np.sqrt(lam[:, None] * level_taus[None, :])
+        link_sigma_table = np.sqrt(2.0 * lam[:, None] * level_taus[None, :])
         with np.errstate(divide="ignore"):
             # 1 / (4 lam 2^k tau); 0 for lam = 0, whose link is a delta (see DOFKernels).
             link_coef = np.where(lam[:, None] > 0, 0.25 / (lam[:, None] * level_taus), 0.0)
@@ -120,6 +125,37 @@ class Translation(DegreeOfFreedom):
             wrap(out)
 
         @njit(nogil=True)
+        def log_gaussian_component(q: float, i: int, inv: float) -> float:
+            """Log density, up to a constant, of a wrapped Gaussian at minimum-image
+            offset ``q`` in dimension ``i``; ``inv = 1 / (2 sigma^2)``."""
+            value = -q * q * inv
+            if periodic[i]:
+                # Images q -+ nL relative to the minimum image q (|q| <= L/2, so both
+                # exponents are >= 0). For |q| well inside L/2 the loop body never runs.
+                length = box[i]
+                aq = abs(q)
+                images = 1.0
+                shift = length
+                while True:
+                    near = shift * (shift - 2.0 * aq) * inv
+                    if near > _IMAGE_EXPONENT:
+                        break
+                    images += math.exp(-near) + math.exp(-shift * (shift + 2.0 * aq) * inv)
+                    shift += length
+                value += math.log(images)
+            return value
+
+        @njit(nogil=True)
+        def log_near_density(x: np.ndarray, centre: np.ndarray, sigma: float) -> float:
+            if sigma == 0.0:
+                return 0.0
+            inv = 0.5 / (sigma * sigma)
+            total = 0.0
+            for i in range(d):
+                total += log_gaussian_component(min_image(x[i] - centre[i], i), i, inv)
+            return total
+
+        @njit(nogil=True)
         def log_bridge_density(x: np.ndarray, a: np.ndarray, b: np.ndarray, sigma: float) -> float:
             if sigma == 0.0:
                 return 0.0
@@ -127,27 +163,16 @@ class Translation(DegreeOfFreedom):
             total = 0.0
             for i in range(d):
                 mid = a[i] - 0.5 * min_image(a[i] - b[i], i)
-                q = min_image(x[i] - mid, i)
-                total -= q * q * inv
-                if periodic[i]:
-                    # Images q -+ nL relative to the minimum image q (|q| <= L/2, so both
-                    # exponents are >= 0). For |q| well inside L/2 the loop body never runs.
-                    length = box[i]
-                    aq = abs(q)
-                    images = 1.0
-                    shift = length
-                    while True:
-                        near = shift * (shift - 2.0 * aq) * inv
-                        if near > _IMAGE_EXPONENT:
-                            break
-                        images += math.exp(-near) + math.exp(-shift * (shift + 2.0 * aq) * inv)
-                        shift += length
-                    total += math.log(images)
+                total += log_gaussian_component(min_image(x[i] - mid, i), i, inv)
             return total
 
         @njit(nogil=True)
         def bridge_sigma(p: int, k: int) -> float:
             return sigma_table[p, k]
+
+        @njit(nogil=True)
+        def link_sigma(p: int, k: int) -> float:
+            return link_sigma_table[p, k]
 
         @njit(nogil=True)
         def log_link(a: np.ndarray, b: np.ndarray, p: int, k: int) -> float:
@@ -177,9 +202,11 @@ class Translation(DegreeOfFreedom):
 
         return DOFKernels(
             sample_near=sample_near,
+            log_near_density=log_near_density,
             sample_bridge=sample_bridge,
             log_bridge_density=log_bridge_density,
             bridge_sigma=bridge_sigma,
+            link_sigma=link_sigma,
             log_link=log_link,
             sample_rigid=sample_rigid,
             apply_rigid=apply_rigid,

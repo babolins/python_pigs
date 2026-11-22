@@ -149,6 +149,20 @@ def bridge_log_densities(kernels: DOFKernels) -> Callable:
     return f
 
 
+def near_log_densities(kernels: DOFKernels) -> Callable:
+    """``f(xs (n, w), centre, sigma) -> (n,)``: ``log_near_density`` of each row."""
+    log_near_density = kernels.log_near_density
+
+    @njit
+    def f(xs, centre, sigma):
+        out = np.empty(xs.shape[0])
+        for i in range(xs.shape[0]):
+            out[i] = log_near_density(xs[i], centre, sigma)
+        return out
+
+    return f
+
+
 def link_values(kernels: DOFKernels) -> Callable:
     """``f(a (n, w), b (n, w), p, k) -> (n,)``: ``log_link`` of each pair of rows."""
     log_link = kernels.log_link

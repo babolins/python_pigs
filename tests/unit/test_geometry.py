@@ -18,6 +18,7 @@ from pigs._kernels.geometry import (
     rotation_matrix,
     safe_acos,
     sample_truncated_angle,
+    sample_truncated_rayleigh,
 )
 
 #: Unit vectors along each coordinate axis, both signs (the classic failure points of
@@ -179,6 +180,49 @@ def test_truncated_angle_degenerate_widths(rng):
     for bad in (math.nan, -1.0):
         with pytest.raises(ValueError, match="sigma"):
             sample_truncated_angle(bad, rng)
+
+
+@njit
+def _rayleigh_angles(sigma, rng, n):
+    out = np.empty(n)
+    for i in range(n):
+        out[i] = sample_truncated_rayleigh(sigma, rng)
+    return out
+
+
+def truncated_rayleigh_cdf(sigma):
+    """CDF on [0, pi] of the density proportional to theta exp(-theta^2 / 2 sigma^2)."""
+    top = -np.expm1(-(math.pi**2) / (2 * sigma**2))
+    return lambda t: -np.expm1(-(np.clip(t, 0, math.pi) ** 2) / (2 * sigma**2)) / top
+
+
+@pytest.mark.parametrize("sigma", [1e-3, 0.3, 1.0, 3.0, 30.0])
+def test_truncated_rayleigh_distribution(sigma, rng):
+    """sample_truncated_rayleigh is the angle of a 2D Gaussian (per-component sigma),
+    conditioned on being at most pi (χ² test)."""
+    theta = _rayleigh_angles(sigma, rng, 20_000)
+    assert np.all((theta >= 0) & (theta <= math.pi))
+    top = min(math.pi, 6 * sigma)
+    assert_hist_matches(theta, truncated_rayleigh_cdf(sigma), np.linspace(0, top, 31))
+
+
+def test_truncated_rayleigh_wide_and_degenerate_widths(rng):
+    """Edge cases: sigma >> pi and sigma = inf give the density 2 theta / pi^2 (one
+    uniform draw, no rejection loop); sigma = 0 gives 0; NaN or negative sigma raise."""
+    edges, alpha = np.linspace(0, math.pi, 31), DEFAULT_ALPHA / 2
+    for sigma in (1e6, math.inf):
+        theta = _rayleigh_angles(sigma, rng, 20_000)
+        assert_hist_matches(theta, lambda t: (np.clip(t, 0, math.pi) / math.pi) ** 2, edges, alpha)
+    assert sample_truncated_rayleigh(0.0, rng) == 0.0
+    state = rng.bit_generator.state
+    sample_truncated_rayleigh(0.5, rng)
+    after = np.random.Generator(np.random.PCG64DXSM())
+    after.bit_generator.state = state
+    after.random()  # exactly one uniform was drawn
+    assert after.bit_generator.state == rng.bit_generator.state
+    for bad in (math.nan, -1.0):
+        with pytest.raises(ValueError, match="sigma"):
+            sample_truncated_rayleigh(bad, rng)
 
 
 # ------------------------------------------------------------------- normalized_midpoint

@@ -39,7 +39,9 @@ Section references like "B1" or "A2" point to findings in the legacy review.
 **Designed for, but not built yet**
 
 - The broken path, needed for off-diagonal density matrices (§12).
-- Nonlinear rotors, many-body potentials, neighbour lists, and Ewald sums.
+- Image-summed (Ewald) pair interactions for moving particles in a periodic box: the
+  first item on the roadmap (IMPLEMENTATION_PLAN R1). §6.5 reserves the interface.
+- Nonlinear rotors, many-body potentials and neighbour lists.
 
 ---
 
@@ -198,7 +200,7 @@ removes the legacy "all dimensions periodic or none" restriction (N3).
 | Free-particle links | Use the minimum-image link vector. This is the correct free propagator only while typical link lengths are much less than $L/2$. **Validation:** the constructor warns if the RMS bridge width at the coarsest bisection level, $\sqrt{2d\,\lambda\,2^{L}\tau}$, exceeds $L_\text{min}/4$. |
 | Bisection midpoints | The neighbours' minimum-image midpoint $x_a - \tfrac12\,\mathrm{disp}(x_a, x_b)$; the drawn bead is then wrapped, and its proposal density sums over periodic images (§6.1) |
 | Rigid translations | Shift every bead, then wrap. The minimum-image link vectors are unchanged, so the kinetic action stays invariant. |
-| Pair potentials | Receive the minimum-image `dr`. The interaction is therefore truncated at $L/2$. A potential can declare a `cutoff`, and the constructor raises if `cutoff > L_min / 2`. Long-range interactions such as dipolar ones need lattice sums or Ewald summation, supplied through `CustomPotential` (§6.5). |
+| Pair potentials | Receive the minimum-image `dr`. Each pair term declares how it treats periodic images. With `images="minimum"` (the default) it is a short-range interaction truncated at $L/2$: it declares a `cutoff`, and the constructor raises if `cutoff > L_min / 2`. With `images="included"` the pair function is itself periodic in `dr` and already contains every image, for example an Ewald-summed table, so no cutoff applies. Long-range interactions are split into the two kinds and composed with `+` (§6.5). |
 | One-body potentials and trial factors | Receive the wrapped absolute position, so they must be periodic in $L$ to avoid an artificial discontinuity at the cell edge. Pair-type trial factors (future Jastrow terms) will receive `dr`, like pair potentials. |
 | Observables | `PathView` gives wrapped coordinates. `view.displacement(xi, xj)` gives minimum-image displacements, for $g(r)$ up to $L/2$. `view.unwrapped()` rebuilds continuous worldlines from the link vectors, anchored at the centre slice, for observables such as worldline extent or centre-of-mass diffusion. |
 
@@ -295,13 +297,25 @@ interface, which removes the legacy ×2 duplication between rotations and transl
 
 | Kernel | Translation (`Translation`) | Linear rotor (`LinearRotor`) |
 |---|---|---|
-| `sample_near(old, σ, rng, out)` | Gaussian displacement, then `wrap` | Rotate by $\theta=\lvert\mathcal N(0,σ^2)\rvert$ (truncated at π) about a random perpendicular axis |
-| `sample_bridge(a, b, σ, rng, out)` | Gaussian centred on the minimum-image midpoint, then `wrap` | The same rotation, centred on $(a+b)/\lvert a+b\rvert$ |
-| `log_bridge_density(x, a, b, σ)` | $-\lvert x-\bar x\rvert^2/2σ^2$, summed over periodic images where they matter | $-\theta^2/2σ^2-\ln\sin\theta$, with θ from `atan2` (never NaN, B5) |
+| `sample_near(old, σ, rng, out)` | Gaussian displacement, then `wrap` | Gaussian step in the tangent plane: rotate by a Rayleigh angle θ (the length of a 2D $\mathcal N(0,σ^2)$ vector, truncated at π) about a random perpendicular axis |
+| `log_near_density(x, c, σ)` | $-\lvert x-c\rvert^2/2σ^2$, summed over periodic images where they matter | $-\theta^2/2σ^2+\ln(\theta/\sin\theta)$, θ from `atan2` (never NaN, B5) |
+| `sample_bridge(a, b, σ, rng, out)` | Gaussian centred on the minimum-image midpoint, then `wrap` | The same step, centred on $(a+b)/\lvert a+b\rvert$ |
+| `log_bridge_density(x, a, b, σ)` | `log_near_density` about the midpoint | `log_near_density` about the midpoint |
 | `bridge_sigma(p, k)` | $\sqrt{\lambda_p 2^k\tau}$ | $\sqrt{B_p 2^k\tau}$ |
+| `link_sigma(p, k)` | $\sqrt{2\lambda_p 2^k\tau}$ | $\sqrt{2B_p 2^k\tau}$ |
 | `log_link(a, b, p, k)` | $-\lvert\Delta\rvert^2/(4\lambda_p2^k\tau)$ | Table lookup of $\ln\rho_\text{rot}(a\cdot b;\,2^k\tau)$ for $B_p$ |
 | `sample_rigid(σ, rng, T)` / `apply_rigid(T, x, out)` | Gaussian shift $\mathcal N(0,σ^2)$ per component, then `wrap` | Rotation matrix (built correctly, B10) about a uniform axis by a truncated half-normal angle |
 | `project(x)` | `wrap` | Renormalise to unit length |
+
+**Proposal shapes are near-exact free propagators.** A Gaussian bridge of width
+`bridge_sigma` is the exact free-particle bridge, and a Gaussian of width `link_sigma`
+around a neighbour is the exact free link. For rotors the tangent-plane Gaussian is the
+small-τ form of the free propagator, apart from its Jacobian factor
+$\sqrt{\theta/\sin\theta}$. The free part of the acceptance is 0.98 or more for
+$B t\le0.1$ for bridges and for $Bt = 0.125$ for path ends. The legacy code drew a
+half-normal angle, density $\propto e^{-\theta^2/2σ^2}/\sin\theta$, which reached only
+about 0.57 at scale 1 and 0.74 tuned. Legacy-shaped proposals exist only in the
+validation code (IMPLEMENTATION_PLAN §0.5).
 
 Every kernel that produces a coordinate leaves it on the manifold, so moves never call
 `project`; `project` exists for the periodic renormalisation of §5.3. Kernels are built
@@ -344,14 +358,15 @@ Notes on the rotor:
 detailed balance. If any of them fails, the shared acceptance formulas silently sample the
 wrong distribution, so each one has a test (see IMPLEMENTATION_PLAN.md).
 
-1. **`sample_near` is symmetric.** The density of proposing `new` from `old` must equal the
-   density of proposing `old` from `new`, so single-bead and endpoint moves need no
-   transition correction. Both built-in kernels satisfy this, because their densities
-   depend only on the distance (translation) or angle (rotor) between the two points.
-   A DOF with an asymmetric near-proposal must add a `log_near_density` kernel, and the
-   moves must use it.
+1. **`sample_near` is symmetric, and `log_near_density` is its log density.** The density
+   of proposing `new` from `old` must equal the density of proposing `old` from `new`, so
+   single-bead moves need no transition correction. Both built-in kernels satisfy this,
+   because their densities depend only on the distance (translation) or angle (rotor)
+   between the two points. Path-end moves draw around a *neighbour* instead (§6.4) and use
+   `log_near_density` for the transition correction; it must be exact up to a constant
+   that depends on σ only.
 2. **`log_bridge_density` is exactly the log density of `sample_bridge`**, including any
-   Jacobian, such as the rotor's $1/\sin\theta$. Normalisation constants may be dropped
+   Jacobian, such as the rotor's $\theta/\sin\theta$. Normalisation constants may be dropped
    only if they do not depend on the neighbours `a` and `b`. For the built-in kernels
    they depend only on σ, which is the same for the forward and reverse move.
 3. **Rigid transforms are symmetric and leave every link unchanged.** `apply_rigid` must
@@ -403,8 +418,12 @@ integration variables of a linear combination of propagators.
 `Bisection(levels=L)` adds $M-1\ge2^L$ for either action. `TimeGrid` validation reports
 every violated requirement together, and suggests the nearest valid $M$.
 - **Negative weights** are handled by an explicit `negative_policy`. The default,
-  `"reject"`, matches the legacy behaviour. The fraction of negative weights is always
-  recorded in `MoveStats` (N2). If the *current* configuration's weight is negative, an
+  `"reject"`, matches the legacy behaviour. It samples $\max(w,0)$, an approximation that
+  is negligible at moderate τ, where well-formed proposals are almost never negative.
+  The library sets no threshold for "negligible", because that depends on the observable
+  and its error bar. Instead the fraction of negative weights is always recorded in
+  `MoveStats` (N2), and the README tells users to watch it as the sign of having left
+  the regime where the approximation holds. If the *current* configuration's weight is negative, an
   exception is raised with a diagnostic message, rather than stopping the process (B7).
 
 The action is a runtime object, replacing the compile-time flag `SECOND_ORDER` (A4).
@@ -446,7 +465,7 @@ rotations.
 
 | Move | Parameters | Notes |
 |---|---|---|
-| `Bisection(dof, levels, scale)` | $L$ and the width multiplier | Ceperley multilevel bisection with early rejection. Level 0 moves an endpoint when the segment touches $s=0$ or $s=M-1$. |
+| `Bisection(dof, levels, scale)` | $L$ and the width multiplier | Ceperley multilevel bisection with early rejection. Level 0 moves an endpoint when the segment touches $s=0$ or $s=M-1$: it is drawn with `sample_near` around the bead at the other end of the segment, of width `scale · link_sigma(p, L)`, so the coarse free link cancels exactly for translations and nearly for rotors. |
 | `SingleBead(dof, scale)` | | Local update. Mainly for testing. |
 | `RigidMove(dof, scale)` | Width as an absolute value, not tied to $\tau$ (N4) | Moves a whole worldline. Only the potential and the $\Psi_T$ ratio enter. |
 
@@ -483,8 +502,27 @@ pot = pigs.ExternalField(...) + pigs.DipoleDipole(...)  # composition
   - `DipoleDipole` (with an option for a fixed polarisation);
   - `CouplingTensor` (a precomputed $\hat n_i^T S_{ij}\hat n_j$, which covers the legacy
     `triangular_lattice` model).
-- `CustomPotential(particle_energy, slice_energy)` is the escape hatch for many-body terms,
-  neighbour lists or Ewald sums (A6, N3).
+- `CustomPotential(particle_energy, slice_energy)` is the escape hatch for many-body terms
+  and neighbour lists (A6).
+- **Long-range interactions** (N3, N6). A long-range pair interaction is still pairwise:
+  summed over all periodic images, it is a function $\phi(\mathbf{dr},\hat n_i,\hat n_j)$
+  that is periodic in `dr`. So it fits the pair interface and the per-particle energy
+  cache unchanged, declared with `images="included"`. Nothing in the kernel design is
+  specific to dipoles.
+  - **Lattice sums** (`pigs/potentials/lattice_sums.py`, step 3.4) compute such image
+    sums. The long-range asymptotic part of an interaction (dipole–dipole first; charge
+    and quadrupole terms can be added the same way) is summed by Ewald's method.
+    Short-range parts are summed directly, with a bound on the *whole* neglected tail,
+    not on single terms (the legacy mistake, N6).
+  - **Pinned sites:** the sums are precomputed into a `CouplingTensor` (v0.1).
+  - **Moving particles in a periodic box: not supported in v0.1.** The same core will
+    tabulate the image-summed pair function over the cell, used as an `images="included"`
+    pair term (roadmap item R1; the interface and validation already allow it).
+  - **Composite potentials**, such as a steep repulsion over a dipole, or a fit to
+    electronic-structure data with a dipolar asymptote: subtract the asymptotic
+    long-range term from the fit, use the short-range remainder as a minimum-image pair
+    with a `cutoff`, and add the long-range term with images included. Under open
+    boundaries or in a trap, any pair function can be used directly.
 - **Pair symmetry** is checked on random configurations by `pigs.testing.check_potential`
   (§10), not on every call.
 

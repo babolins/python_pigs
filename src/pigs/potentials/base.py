@@ -33,16 +33,23 @@ class Potential:
     name
         Optional label (used in diagnostics).
     cutoff
-        Range of the pair term (``inf`` if unbounded). With periodic boundaries the pair
-        term is evaluated at the minimum image only, so the simulation raises if
-        ``cutoff > L_min / 2``. Long-range interactions need :class:`CustomPotential`
-        with lattice or Ewald sums.
+        Range of the pair term (``inf`` if unbounded). Used with ``images="minimum"``.
+    images
+        How the pair term treats periodic images. ``"minimum"`` (default): a short-range
+        term evaluated at the minimum image only, so under periodic boundaries the
+        simulation raises if ``cutoff > L_min / 2``. ``"included"``: the pair function
+        is periodic in ``dr`` and already sums every image (for example a table built by
+        :mod:`pigs.potentials.lattice_sums`), so no cutoff applies; only valid under
+        periodic boundaries. Long-range interactions are split into a short-range
+        minimum-image part and an image-summed long-range part, composed with ``+``
+        (ARCHITECTURE.md §6.5).
 
     One-body terms receive wrapped absolute positions, so under periodic boundaries they
     must be periodic in the box length.
 
     Potentials compose with ``+``; the sum's parameters are the tuple of the operands'
-    parameters, and its cutoff is the larger of the two.
+    parameters, and it keeps each term's ``cutoff`` and ``images`` declaration, so each
+    term is validated on its own.
     """
 
     def __init__(
@@ -52,6 +59,7 @@ class Potential:
         params: Any = None,
         name: str | None = None,
         cutoff: float = float("inf"),
+        images: str = "minimum",
     ) -> None:
         raise NotImplementedError
 
@@ -62,7 +70,8 @@ class Potential:
 
 class CustomPotential:
     """Escape hatch for potentials that are not one-body + pairwise (many-body terms,
-    neighbour lists, Ewald sums).
+    neighbour lists). Long-range pair interactions do not need it: see ``images`` in
+    :class:`Potential`.
 
     The user supplies the two kernels the energy cache needs directly::
 

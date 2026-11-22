@@ -15,6 +15,7 @@ from helpers.harness import (
     bridge_sampler,
     dof_kernels,
     link_values,
+    near_log_densities,
     near_sampler,
     rigid_applier,
     rigid_sampler,
@@ -81,6 +82,56 @@ def test_bridge_sigma_per_particle(open2):
             expected = math.sqrt(LAM[p] * 2**k * GRID.tau)
             assert kernels.bridge_sigma(p, k) == pytest.approx(expected, rel=1e-15)
     assert kernels.bridge_sigma(0, 1) != kernels.bridge_sigma(1, 1)
+
+
+def test_link_sigma_per_particle(open2):
+    """link_sigma(p, k) = sqrt(2 lam_p 2^k tau): the per-component width of a free link."""
+    _, kernels = open2
+    for p in range(3):
+        for k in range(GRID.max_level + 1):
+            expected = math.sqrt(2 * LAM[p] * 2**k * GRID.tau)
+            assert kernels.link_sigma(p, k) == pytest.approx(expected, rel=1e-15)
+
+
+@pytest.mark.parametrize("boundary", [OpenBoundary(), PeriodicBox([20.0, math.inf])])
+def test_end_proposal_from_neighbour_is_the_free_link(boundary, rng):
+    """sample_near centred on a neighbour, with sigma = link_sigma(p, k), draws exactly
+    from the free link: log_near_density - log_link is the same for every x, so the free
+    part of a path-end move cancels (bisection level 0, ARCHITECTURE.md §6.4).
+
+    Under periodic boundaries this holds while sigma << L (here L = 20). For sigma
+    comparable to L the proposal density correctly includes periodic images that the
+    minimum-image link does not, and the acceptance then corrects for the difference."""
+    _, kernels = build(boundary)
+    p, k = 1, 1
+    sigma = kernels.link_sigma(p, k)
+    nb = boundary.wrapped(np.array([0.95, 0.4]))
+    x = boundary.wrapped(nb + rng.normal(0, 0.3 * sigma, (200, 2)))  # well inside L/2
+    diff = near_log_densities(kernels)(x, nb, sigma) - link_values(kernels)(
+        x, np.tile(nb, (200, 1)), p, k
+    )
+    np.testing.assert_allclose(diff, diff[0], rtol=0, atol=1e-12)
+    if isinstance(boundary, OpenBoundary):
+        draws = near_sampler(kernels)(np.tile(nb, (40_000, 1)), sigma, rng) - nb
+        alpha = DEFAULT_ALPHA / 2
+        assert_mean_close(draws, 0.0, alpha, replicas=True, atol=1e-12)
+        t = 2**k * GRID.tau
+        assert_mean_close(draws**2, 2 * LAM[p] * t, alpha, replicas=True)
+
+
+def test_log_near_density_is_wrapped_gaussian(slab, rng):
+    """log_near_density is the Gaussian about the centre, summed over periodic images."""
+    _, kernels = slab
+    f = near_log_densities(kernels)
+    centre = np.array([0.02, -0.3])
+    for sigma in (0.05, 0.4):
+        x = BOX.wrapped(np.column_stack([rng.uniform(0, 1, 200), rng.normal(0, 1, 200)]))
+        q = BOX.displacement(x, centre)
+        expected = wrapped_gaussian_log(q[:, 0], sigma, 1.0) - q[:, 1] ** 2 / (2 * sigma**2)
+        ref = wrapped_gaussian_log(np.zeros(1), sigma, 1.0)[0]
+        got = f(x, centre, sigma) - f(centre[None, :], centre, sigma)[0]
+        np.testing.assert_allclose(got, expected - ref, rtol=1e-10, atol=1e-10)
+    assert f(x, centre, 0.0).tolist() == [0.0] * len(x)
 
 
 # ----------------------------------------------------------------------- bridge

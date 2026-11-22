@@ -34,6 +34,7 @@ def loops(k: DOFKernels) -> dict:
         k.sample_bridge,
         k.log_bridge_density,
     )
+    log_near_density, link_sigma = k.log_near_density, k.link_sigma
     log_link, bridge_sigma, sample_rigid = k.log_link, k.bridge_sigma, k.sample_rigid
     apply_rigid, project = k.apply_rigid, k.project
 
@@ -41,6 +42,20 @@ def loops(k: DOFKernels) -> dict:
     def near(x, y, t, rng, n):
         for _ in range(n):
             sample_near(x, 0.3, rng, y)
+
+    @njit
+    def near_density(x, y, t, rng, n):
+        s = 0.0
+        for _ in range(n):
+            s += log_near_density(y, x, 0.3)
+        return s
+
+    @njit
+    def lsigma(x, y, t, rng, n):
+        s = 0.0
+        for _ in range(n):
+            s += link_sigma(0, 1)
+        return s
 
     @njit
     def bridge(x, y, t, rng, n):
@@ -85,6 +100,8 @@ def loops(k: DOFKernels) -> dict:
 
     return {
         "sample_near": near,
+        "log_near_density": near_density,
+        "link_sigma": lsigma,
         "sample_bridge": bridge,
         "log_bridge_density": bridge_density,
         "log_link": link,

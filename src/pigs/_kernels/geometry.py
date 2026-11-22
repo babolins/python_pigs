@@ -158,6 +158,30 @@ def sample_truncated_angle(sigma: float, rng: np.random.Generator) -> float:
 
 
 @njit(nogil=True, cache=True)
+def sample_truncated_rayleigh(sigma: float, rng: np.random.Generator) -> float:
+    """The length of a 2D Gaussian vector (per-component width ``sigma``), conditioned on
+    being at most ``pi``: density ``theta exp(-theta^2 / 2 sigma^2)`` on ``[0, pi]``.
+
+    Rotating a unit vector by this angle about a uniformly random perpendicular axis is
+    a Gaussian step in the tangent plane, the small-angle form of free rotor diffusion.
+    Sampled by inverting the CDF with exactly one uniform, so it is exact for every
+    ``sigma >= 0``: ``0`` always gives 0 and ``inf`` gives the density
+    ``2 theta / pi^2``. Raises ``ValueError`` for a negative or NaN ``sigma``.
+    """
+    if not sigma >= 0.0:
+        raise ValueError("sigma must be >= 0 (and not NaN)")
+    u = rng.random()
+    if sigma == 0.0:
+        return 0.0
+    if sigma == math.inf:
+        return math.pi * math.sqrt(u)
+    # The mass below pi is 1 - exp(-pi^2 / 2 sigma^2); expm1 and log1p keep full
+    # precision for narrow (mass -> 1) and wide (mass -> 0) widths alike.
+    mass = -math.expm1(-(math.pi**2) / (2.0 * sigma * sigma))
+    return min(sigma * math.sqrt(-2.0 * math.log1p(-u * mass)), math.pi)
+
+
+@njit(nogil=True, cache=True)
 def normalized_midpoint(a: np.ndarray | Vec3, b: np.ndarray | Vec3) -> Vec3:
     """``(a + b) / |a + b|`` for unit vectors ``a`` and ``b``.
 

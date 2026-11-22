@@ -1,12 +1,20 @@
 """Linear-rotor degree of freedom: a unit vector on the sphere S^2.
 
 Kinetic term ``B L^2`` with ``B = hbar^2 / 2I`` (per particle). The free link is looked up
-in a :class:`~pigs.dof.rotor_propagator.RotorPropagatorTable`. Proposals rotate a centre
-vector by ``theta = |N(0, sigma^2)|`` (truncated at pi) about a uniformly random
-perpendicular axis; the density on the sphere is ``exp(-theta^2 / 2 sigma^2) / sin(theta)``
-up to a constant that depends on ``sigma`` only. The antipodal-neighbour case of the
-bridge is handled deterministically (legacy B12), and angles come from
-:func:`~pigs._kernels.geometry.angle_between`, which cannot return NaN (legacy B5).
+in a :class:`~pigs.dof.rotor_propagator.RotorPropagatorTable`.
+
+Proposals take a Gaussian step in the tangent plane: they rotate a centre vector by a
+Rayleigh angle ``theta`` (the length of a 2D Gaussian vector of per-component width
+``sigma``, truncated at pi) about a uniformly random perpendicular axis. The density on
+the sphere is ``exp(-theta^2 / 2 sigma^2) theta / sin(theta)``, up to a constant that
+depends on ``sigma`` only. This is the small-angle form of free rotor diffusion, so with
+``sigma = bridge_sigma`` the bridge is nearly exact: the free part of its acceptance is
+0.98 or more for ``B t <= 0.1`` (the legacy half-normal angle gave about 0.57). With
+``sigma = link_sigma`` a draw around a neighbour approximates the free link.
+
+The antipodal-neighbour case of the bridge is handled deterministically (legacy B12), and
+angles come from :func:`~pigs._kernels.geometry.angle_between`, which cannot return NaN
+(legacy B5).
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ from pigs._kernels.geometry import (
     rotate_about_axis,
     rotation_matrix,
     sample_truncated_angle,
+    sample_truncated_rayleigh,
 )
 from pigs._validation import as_count, broadcast_per_particle, per_particle_parameter
 from pigs.dof.base import DegreeOfFreedom, DOFKernels
@@ -40,18 +49,33 @@ if TYPE_CHECKING:
 def _rotate_near(
     centre: np.ndarray | Vec3, sigma: float, rng: np.random.Generator, out: np.ndarray
 ) -> None:
-    """Rotate ``centre`` by a truncated half-normal angle about a uniformly random
-    perpendicular axis, into ``out`` (which may alias ``centre``)."""
-    theta = sample_truncated_angle(sigma, rng)
+    """Rotate ``centre`` by a truncated Rayleigh angle about a uniformly random
+    perpendicular axis, into ``out`` (which may alias ``centre``): a Gaussian step in the
+    tangent plane."""
+    theta = sample_truncated_rayleigh(sigma, rng)
     rotate_about_axis(centre, random_perpendicular_axis(centre, rng), theta, out)
 
 
-#: ``sin(theta)`` is floored here in ``log_bridge_density``. The density on the sphere
-#: diverges like ``1/theta`` at the proposal centre (and at its antipode), an integrable
-#: singularity hit with probability zero except by an exactly repeated bead. The floor
-#: keeps the log density finite (at most ~690), so acceptance ratios never become
+#: ``sin(theta)`` is floored here. The proposal density diverges like ``1/(pi - theta)``
+#: opposite its centre, an integrable singularity hit with probability zero; the floor
+#: keeps the log density finite (below ~690), so acceptance ratios never become
 #: ``inf - inf``.
 _MIN_SIN = 1e-300
+
+
+@njit(nogil=True, cache=True)
+def _log_rotation_density(x: np.ndarray, centre: np.ndarray | Vec3, sigma: float) -> float:
+    """Log density, up to a constant in ``sigma``, of :func:`_rotate_near` producing ``x``:
+    ``-theta^2 / 2 sigma^2 + ln(theta / sin theta)``. Smooth at ``theta = 0``, where the
+    second term tends to 0; 0 for ``sigma = 0``."""
+    if sigma == 0.0:
+        return 0.0
+    theta = angle_between(x, centre)
+    if theta < 1e-4:
+        jacobian = theta * theta / 6.0  # ln(theta / sin theta), to rounding
+    else:
+        jacobian = math.log(theta) - math.log(max(math.sin(theta), _MIN_SIN))
+    return -theta * theta / (2.0 * sigma * sigma) + jacobian
 
 
 class LinearRotor(DegreeOfFreedom):
@@ -103,6 +127,7 @@ class LinearRotor(DegreeOfFreedom):
         B = self.B_array(system.n_particles)
         level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
         sigma_table = np.sqrt(B[:, None] * level_taus[None, :])
+        link_sigma_table = np.sqrt(2.0 * B[:, None] * level_taus[None, :])
         distinct = np.unique(B[B > 0])
         # table_of[p] indexes tables, or is -1 for B = 0 (a delta link).
         table_of = np.full(system.n_particles, -1, dtype=np.int64)
@@ -128,15 +153,20 @@ class LinearRotor(DegreeOfFreedom):
             _rotate_near(normalized_midpoint(a, b), sigma, rng, out)
 
         @njit(nogil=True)
+        def log_near_density(x: np.ndarray, centre: np.ndarray, sigma: float) -> float:
+            return _log_rotation_density(x, centre, sigma)
+
+        @njit(nogil=True)
         def log_bridge_density(x: np.ndarray, a: np.ndarray, b: np.ndarray, sigma: float) -> float:
-            if sigma == 0.0:
-                return 0.0
-            theta = angle_between(x, normalized_midpoint(a, b))
-            return -theta * theta / (2.0 * sigma * sigma) - math.log(max(math.sin(theta), _MIN_SIN))
+            return _log_rotation_density(x, normalized_midpoint(a, b), sigma)
 
         @njit(nogil=True)
         def bridge_sigma(p: int, k: int) -> float:
             return sigma_table[p, k]
+
+        @njit(nogil=True)
+        def link_sigma(p: int, k: int) -> float:
+            return link_sigma_table[p, k]
 
         @njit(nogil=True)
         def log_link(a: np.ndarray, b: np.ndarray, p: int, k: int) -> float:
@@ -171,9 +201,11 @@ class LinearRotor(DegreeOfFreedom):
 
         return DOFKernels(
             sample_near=sample_near,
+            log_near_density=log_near_density,
             sample_bridge=sample_bridge,
             log_bridge_density=log_bridge_density,
             bridge_sigma=bridge_sigma,
+            link_sigma=link_sigma,
             log_link=log_link,
             sample_rigid=sample_rigid,
             apply_rigid=apply_rigid,

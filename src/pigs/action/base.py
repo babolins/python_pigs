@@ -39,6 +39,12 @@ class Action(ABC):
         What to do when a proposed configuration has a negative weight (only possible for
         non-primitive actions). ``"reject"`` rejects the move; ``"raise"`` raises. A
         negative weight for the *current* configuration always raises.
+
+        ``"reject"`` samples ``max(w, 0)``: an approximation that is negligible at
+        moderate time steps, where well-formed proposals are almost never negative. The
+        fraction of negative weights is always reported in the move statistics; a
+        fraction that is more than a rare event means the time step is too large for
+        this action at these parameters.
     """
 
     def __init__(self, negative_policy: NegativePolicy = "reject") -> None:

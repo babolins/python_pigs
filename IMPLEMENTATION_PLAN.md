@@ -75,21 +75,38 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 - `tests/helpers/harness.py`: builds `Path` together with the compiled kernels, without a
   `Simulation`. Kernels and moves can then be tested before the driver exists.
 
+### 0.5 Legacy behaviour that is wrong, or merely different, stays out of the library
+
+Phase 11 compares against the legacy code, and some comparisons need legacy behaviour
+that is physically incorrect (the truncated dipolar lattice sums, step 3.4; the B15
+kinetic formulas) or only less efficient (the half-normal rotor proposal and random-walk
+path-end move, steps 2.3 and 7.2). None of it is ever in `pigs`: not as an option, not
+behind a flag, not with a default that is off. A user cannot turn on what does not exist.
+
+- Legacy-mimic code lives only in `validation/legacy/`, for example as subclasses of the
+  library's DOF and move classes, or as precomputed inputs (such as a legacy `smat`
+  tensor) passed to general library classes like `CouplingTensor`.
+- Its names say what it is (`legacy_truncated_smat`, `LegacyHalfNormalRotor`), its
+  docstrings start with a warning that it is physically incorrect or legacy-only, and it
+  emits a `UserWarning` when constructed.
+- Where a published result depends on incorrect behaviour, Phase 11 also runs the correct
+  version and reports the size of the difference (step 11.4).
+
 ---
 
 ## Milestones
 
-| Milestone | Delivered by | What works |
-|---|---|---|
-| **M0** | Phase 0 | Tooling, statistical helpers, reference solvers |
-| **M1** | Phases 1–2 | RNG, geometry, boundaries, grid, path storage, DOF kernels, rotor propagator |
-| **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions |
-| **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution |
-| **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep |
-| **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis |
-| **M6** | Phase 10 | Physics validation against exact results |
-| **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** |
-| **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass |
+| Milestone | Delivered by | What works | Status |
+|---|---|---|---|
+| **M0** | Phase 0 | Tooling, statistical helpers, reference solvers | Done (2026-11-22) |
+| **M1** | Phases 1–2 | RNG, geometry, boundaries, grid, path storage, DOF kernels, rotor propagator | Done (2026-11-22) |
+| **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | |
+| **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | |
+| **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | |
+| **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | |
+| **M6** | Phase 10 | Physics validation against exact results | |
+| **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** | |
+| **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass | |
 
 ---
 
@@ -247,7 +264,7 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
     - arrays with the wrong length raise;
     - negative `lam` or `B` raises;
     - `lam = 0` is allowed (a frozen-mass limit), but a translation move on it is rejected
-      at schedule validation, step 7.5;
+      at schedule validation, step 7.4;
     - N = 1 is allowed.
 
 ### Step 1.6: Path storage and initial conditions (`Path`, `PathView`)
@@ -342,6 +359,11 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 
 - **Refs:** ARCH §6.1.
 - **Legacy findings fixed:** LR B5, B12.
+- *Done differently (Phase 2 follow-up):* proposals are a Gaussian step in the tangent
+  plane (a Rayleigh angle, `sample_truncated_rayleigh`), not the legacy half-normal angle.
+  This is the small-τ free propagator, so the free part of a bridge's acceptance rises from
+  about 0.57 to 0.98 or more for $Bt\le0.1$, and the density is smooth at θ = 0. The
+  legacy shape is needed only for step 11.6 and lives in the validation code (§0.5).
 - **Fortran replaced:**
   - `greens_function.f90:28-45` (`gfn_free_rot`);
   - `sampling.f90:1707-1723` (`transition_rot`);
@@ -370,6 +392,9 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 - **Tests first:**
   1. **`sample_near` is symmetric.** Estimate the transition density by histogramming
      (old → new) and (new → old) on a binned manifold, and require them to agree (χ²).
+     *Added:* `log_near_density` matches the histogram of `sample_near` draws around two
+     different centres, including one on the periodic cell edge (contract 1b; needed by
+     the path-end move of step 7.1).
   2. **`log_bridge_density` matches `sample_bridge`.** The histogram of draws matches
      exp(log density) after normalisation (χ²). Also check that the dropped constant
      doesn't depend on (a, b): compare the empirical normalisation at two different
@@ -391,8 +416,10 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
   which changes from compile-time binding to runtime closures.
 - **Tests first** (`tests/unit/test_potentials.py`):
   - A potential with only a one-body term, only a pair term, or both, can be built.
-  - `A + B` sums the energies. `params` becomes a tuple, and the sum's `cutoff` is the
-    larger of the two.
+  - `A + B` sums the energies. `params` becomes a tuple, and the sum keeps each term's
+    `cutoff` and `images` declaration (ARCH §6.5), so a short-range minimum-image term
+    and an image-summed long-range term can be combined and validated separately.
+  - `images` is `"minimum"` (default) or `"included"`; anything else raises.
   - Changing `params` needs no recompilation (signature count unchanged).
   - **Edge cases:**
     - `Potential()` with neither term means V = 0 and is allowed;
@@ -459,6 +486,34 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 - **Note:** the legacy cross-checks (Phase 11) need couplings equivalent to
   `int_rigid_rotors` (α cos θ₁ cos θ₂) and `int_1d_harmonic_oscillators`
   (mγ²(x₁ − x₂)²/2). Either add them as built-ins or define them in the test cases.
+- **Lattice sums, with dipolar tensors by Ewald summation first** (Phase 2 review). The legacy
+  `triangular_lattice` builds `smat` by direct summation over periodic images out to
+  `rcut = 50·nmax` (`triangular_lattice.f90:206-245`). In 2D the neglected tail decays
+  only as $2\pi/(A\,r_\text{cut})$, so the tensor is **0.66% too weak for N = 12 and
+  0.33% for N = 48**. Because the far images couple to the total polarisation, this
+  biases the energy of polarised states, and published results used these sums.
+  `deformed_square_lattice.f90:232` has the same flaw: it stops when a *single term* is
+  below `tolerance`, which leaves a much larger tail.
+  - **Do:** a module `pigs/potentials/lattice_sums.py`, structured so that dipoles are
+    the first case, not the only one (ARCH §6.5):
+    - an Ewald core for long-range asymptotic terms, with the dipole–dipole tensor
+      first; charge–charge, charge–dipole and quadrupole terms slot in the same way;
+    - direct summation for short-range parts, stopped by a bound on the whole neglected
+      tail, never by the size of a single term (the legacy N6 mistake);
+    - `dipolar_coupling_tensor(sites, lattice_vectors, ...)`, which returns the
+      $S_{ij}$ of `CouplingTensor` for 2D lattices in a 3D dipole field, and for 3D
+      lattices, converged to a stated tolerance.
+    There is no truncated or direct-sum-only mode (§0.5). The same core will later
+    tabulate image-summed pair functions for moving particles (`images="included"`;
+    out of scope for v0.1).
+  - **Tests first:**
+    - the self sum of the unit triangular lattice is
+      $\sum'r^{-3}=11.034176$ for the $zz$ component and $-11.034176/2$ in-plane
+      (reference: direct sum to R = 1500 plus the continuum tail, converged to 1e−6);
+    - the result does not depend on the Ewald splitting parameter (to 1e−10);
+    - $S_{ij}=S_{ji}^T$ and the in-plane trace relations hold;
+    - **positive control:** the legacy truncation, reproduced in the test, differs from
+      the helper by the predicted $2\pi/(A\,r_\text{cut})$ (−0.66% at N = 12).
 
 ### Step 3.5: `pigs.testing.check_potential`
 
@@ -548,12 +603,28 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
     calls on an instrumented build. This also prevents the legacy habit of adding a
     neighbouring block (`greens_function.f90:162-166`).
   - A configuration with w < 0 makes `delta_full` return `ok = False`.
+  - *Decided:* `negative_policy="reject"` stays the default. It avoids defining a
+    threshold for "non-negligible", which depends on the observable. The documentation
+    (README, ARCH §6.2, docstring) tells users to watch the reported fraction as the sign
+    of a time step too large for the extrapolated action.
   - With `negative_policy="raise"`, a negative proposal raises. A negative *current*
     weight always raises with a diagnostic message (LR B7).
   - `validate` rejects (M − 1) % 8 ≠ 0 with a message that suggests valid M.
   - **Edge cases:** M = 9, the smallest valid grid with a single block on each side of
     the centre; very large τV, where w can underflow and must not give log(0) = −inf
     unless the weight really is zero.
+- **Method (Phase 2 review): evaluate the block weight in factored form.** The legacy
+  evaluates $w=\tfrac{64}{45}e^{-\tau a}-\tfrac49e^{-\tau b}+\tfrac1{45}e^{-\tau c}$
+  directly, where $a,b,c$ are sums of whole-slice potentials and so grow with N. At
+  τ = 0.01 its log-ratio is NaN once slice energies reach about ±2×10⁴. The coefficients
+  sum to 1, so $e^{-\tau a}$ factors out exactly:
+  $\ln w=-\tau a+\ln\big(\tfrac{64}{45}-\tfrac49e^{-\tau(b-a)}+\tfrac1{45}e^{-\tau(c-a)}\big)$.
+  The bracket involves only potential *differences* within a block, and its sign alone
+  decides `ok`. In `delta_full`, form $-\tau(a_\text{new}-a_\text{old})$ from the
+  differences of the per-slice ΔV, not from the totals.
+  - **Extra tests:** adding a constant C to every slice energy shifts each $\ln w$ by
+    exactly $-4\tau C$ (to rounding) and leaves `delta_full` unchanged; slice energies of
+    ±10⁸ give finite results equal to a reference computed in extended precision.
 
 ---
 
@@ -652,6 +723,16 @@ rule; extend that test as they are written.
   - Segment starts are uniform on [0, M − 1 − 2^L].
   - The midpoints at level l are exactly the beads at spacing 2^(L−l) inside the segment.
   - Level 0 runs only when the segment touches slice 0 or slice M − 1.
+  - **Level-0 proposal (Phase 2 review).** The end bead is drawn with `sample_near`
+    around the bead at the other end of the segment (2^L slices away), of width
+    `scale · link_sigma(p, L)`, and the acceptance includes
+    `log_near_density(old) − log_near_density(new)`. For translations at `scale = 1`
+    this is exactly the coarse free link, which then cancels. The legacy instead stepped
+    the end bead around its *old* position (`sampling.f90:861-883`). On a 1D oscillator
+    end bead the new proposal cut the integrated autocorrelation time from 5.2 moves to
+    0.6. For rotors the free-part acceptance is 0.98 at $Bt = 0.125$.
+    - **Test:** for a free particle with Ψ_T = 1 and V = 0, level 0 is always accepted
+      at `scale = 1`.
   - A rejection at level l evaluates no later levels and leaves the path and caches
     exactly as they were.
   - The per-level counters are consistent: attempts at level l + 1 equal accepts at
@@ -678,6 +759,9 @@ rule; extend that test as they are written.
   - **Rotor bridges with near-antipodal neighbours** (large τ, small B·τ⁻¹): no NaN, and
     the distribution still matches.
   - `scale` ∈ {0.5, 1, 2} gives the same distribution with different acceptance.
+  - **Efficiency check:** record the end-bead integrated autocorrelation time and the
+    per-level acceptance of the default bisection in `validation/BENCHMARKS.md`
+    (informational; compare with step 7.1's numbers).
 
 ### Step 7.3: `RigidMove`
 
@@ -714,6 +798,20 @@ rule; extend that test as they are written.
     (translation and rotation) with weight ratio 1:3.
   - **Physics:** the harmonic-oscillator path covariance is exact under the full default
     schedule.
+
+
+### Step 7.5: Performance check against a hand-compiled reference
+
+- **Refs:** ARCH §2. Numba was chosen on the expectation, not a measurement, that its
+  code is as fast as ahead-of-time compiled code; per-call costs measured so far are near
+  the arithmetic floor (1.4 ns for a free link), but no whole move has been compared.
+- **Do:** write one complete move (translation bisection with the primitive action and a
+  pair potential) by hand in C or Cython, with the potential inlined, and time it
+  against the compiled `pigs` move on the same system, path and random stream. Use N = 8
+  and N = 64, L = 3, open and periodic boundaries.
+- **Acceptance:** informational; record ns per move for both in
+  `validation/BENCHMARKS.md`. A gap above ~1.5× is a finding to investigate (for example
+  allocations, missed inlining or bounds checks) before Phase 8 builds on the moves.
 
 ---
 
@@ -764,6 +862,9 @@ rule; extend that test as they are written.
 - **Tests first** (new `tests/unit/test_simulation.py`):
   - Construction validates everything together: grid against action and moves, cutoff
     against box, DOFs against schedule. Each failure gives one clear message.
+  - Cutoffs are checked per pair term: an `images="minimum"` term needs
+    `cutoff <= L_min / 2`; an `images="included"` term needs periodic boundaries and has
+    no cutoff check; a sum of the two passes when each term does.
   - A particle with λ = 0 or B = 0 (step 2.1) must start from a worldline that is
     constant in imaginary time in that DOF; anything else raises.
   - The constructor warns when the RMS bridge width at the coarsest level exceeds L/4
@@ -983,6 +1084,15 @@ Everything else in the case files follows the default parameters.
 | L8 | `triangular_lattice` (ported, step 11.4a) | **Interacting, many partners, periodic lattice sums:** N = 12 (nmax = 2), rotations only, positions pinned, coupling tensor `smat` (`triangular_lattice.f90:159-249`) | 6th and 2nd order | (V_c, T, E); polarisation (4 components) |
 | L9 | `periodic_gaussian_core` (new, step 11.4a) | **Interacting under periodic boundaries:** 3D box, N = 8, Gaussian-core repulsion $\varepsilon e^{-r^2/2\sigma^2}$ with $\sigma$ small enough that $V(L/2)<10^{-8}\varepsilon$, translations only, Ψ_T = 1 | 6th and 2nd order | (V_c, T, E); $g(r)$ up to L/2 |
 
+**L8 and the truncated lattice sums.** The legacy `smat` is truncated and 0.66% too weak
+(step 3.4), and published results used it. The Tier 1 comparison must compare like with
+like, so L8 passes the legacy tensor, read from the step 11.4a driver output, to
+`CouplingTensor` through `validation/legacy/` (`legacy_truncated_smat`, which warns on
+use; §0.5). L8 then also runs `pigs` with the Ewald tensor from
+`lattice_sums.dipolar_coupling_tensor` and reports the shift in (V_c, T, E) and the polarisation,
+with error bars, in `REPORT.md`. That number tells whether published results need
+correcting. `deformed_square_lattice` has the same flaw but is out of scope (LR B14).
+
 Together, the cases cover these combinations:
 
 | | N = 1 | N = 2 | N ≥ 7 |
@@ -1065,6 +1175,11 @@ test the core rather than new code.
   property of the stationary distribution, so the two codes must agree.
 - **Do:**
   - Configure a "legacy-mimic" schedule:
+    - the legacy proposal shapes, which `pigs` deliberately does not have (§0.5): a
+      half-normal rotor angle and a level-0 random walk around the old end bead. Write
+      them in `validation/legacy/mimic.py` as subclasses of `LinearRotor` and
+      `Bisection` (`LegacyHalfNormalRotor`, `LegacyBisection`). They are not physically
+      wrong, only slower, but follow §0.5 anyway;
     - bisection with `levels = bilevel` and `scale = r_fac`/`t_fac`;
     - rigid moves with absolute widths `r_fac·√(Bτ)` and `t_fac·√(λτ)`
       (`sampling.f90:1345`, `:1514`);
@@ -1112,13 +1227,66 @@ test the core rather than new code.
 
 ## Out of scope for v0.1
 
-- The broken path and off-diagonal estimators (ARCH §12; LR §8).
-- Nonlinear rotors, many-body potentials beyond the `CustomPotential` escape hatch,
-  neighbour lists, and Ewald sums.
+- Everything on the roadmap below.
 - Cross-validation for the remaining stale legacy problems (`deformed_square_lattice`,
   `periodic_potential`, `lattice_model_1d`; LR B14). `polarized_trapped_dipoles` and
   `triangular_lattice` are ported in step 11.4a.
 - The `feynman_spectrum` post-processor (LR T1).
+
+---
+
+## Roadmap after v0.1
+
+R1 comes first: it is the main limitation for the research use case (dipolar particles
+that move under periodic boundaries). The order of the others is not yet decided.
+
+### R1: Long-range interactions between moving particles in a periodic box
+
+- **Limitation in v0.1** (stated in the README): pair terms with `images="minimum"` must
+  have `cutoff <= L_min / 2`, so a long-range interaction between moving particles in a
+  periodic box cannot be simulated. Long-range interactions work under open boundaries,
+  in traps and for pinned lattices.
+- **Design, already in place in v0.1:** an image-summed pair interaction is pairwise and
+  periodic in `dr`, so it fits the pair interface and the per-particle energy cache
+  unchanged. Pair terms declare `images="included"` (step 3.1), each term of a composite
+  potential is validated on its own (step 8.3), and the Ewald core exists (step 3.4).
+- **Do:**
+  - a builder in `pigs/potentials/lattice_sums.py` that tabulates the image-summed pair
+    function over the cell for a fixed box: for dipoles, the six independent
+    components of the dipole tensor $T_{ab}(\mathbf{dr})$ on a grid, so that
+    $\phi=\hat n_i^T T(\mathbf{dr})\,\hat n_j$ (or $\hat z^T T\hat z$ for a fixed
+    polarisation);
+  - smooth interpolation (for example tricubic), with the grid chosen from a requested
+    accuracy, and the singular nearest-image term $1/r^3$ evaluated analytically rather
+    than interpolated;
+  - a `Potential` wrapper with `images="included"`, composable with a short-range term
+    (steep repulsion, or a fitted potential minus its dipolar asymptote; ARCH §6.5).
+- **Tests first:**
+  - the table matches a direct Ewald evaluation at random displacements, to the
+    requested accuracy, including near the cell boundary and near $\mathbf{dr}=0$;
+  - the pair function is periodic and symmetric under $i\leftrightarrow j$
+    (`check_potential`);
+  - **consistency with pinned lattices:** particles frozen at lattice sites give the
+    same energy as the step 3.4 `CouplingTensor` for the same lattice;
+  - the result does not depend on the Ewald splitting parameter or the box replica
+    count used to build the table;
+  - the cost per pair evaluation is recorded in `validation/BENCHMARKS.md`.
+- **Physics validation:** a small dipolar system in a periodic box against an
+  independent reference (exact diagonalisation for two particles, or published results),
+  and convergence in box size.
+
+### R2: The broken path and off-diagonal estimators
+
+ARCH §12 and LR §8; the v0.1 design keeps it cheap to add.
+
+### R3: Nonlinear rotors
+
+A new DOF (quaternion state) implementing the same kernel bundle and passing
+`test_dof_contracts.py`.
+
+### R4: Neighbour lists and many-body potentials
+
+Beyond the `CustomPotential` escape hatch.
 
 ---
 

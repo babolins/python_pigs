@@ -33,6 +33,7 @@ so there is no C or Fortran to write and nothing to rebuild when the physics cha
 - [Running, results and checkpoints](#running-results-and-checkpoints)
 - [Boundary conditions](#boundary-conditions)
 - [Running replicas in parallel](#running-replicas-in-parallel)
+- [Limitations and roadmap](#limitations-and-roadmap)
 - [For developers](#for-developers)
 - [License](#license)
 
@@ -56,7 +57,9 @@ so there is no C or Fortran to write and nothing to rebuild when the physics cha
 - Moves: multilevel bisection, single-bead and rigid-worldline moves. Each is written once
   and works for every degree of freedom.
 - Boundaries: open, or periodic orthorhombic. Periodicity can be chosen per dimension,
-  for slab or wire geometries.
+  for slab or wire geometries. Under periodic boundaries, long-range interactions are
+  supported for pinned lattices only in v0.1 (see
+  [Limitations and roadmap](#limitations-and-roadmap)).
 
 **Extensibility**
 
@@ -200,6 +203,15 @@ The extrapolated action's weight can occasionally become negative. `negative_pol
 controls what happens: `"reject"` (the default) rejects the move, and `"raise"` raises an
 error. The fraction of negative weights is always reported in the move statistics.
 
+Rejecting is an approximation: it samples $\max(w, 0)$ instead of $w$. At moderate time
+steps, with reasonable parameters, well-formed proposals almost never have a negative
+weight, and the bias is negligible. **Watch the reported fraction.** If it is more than a
+rare event, or grows as you change parameters, the time step is too large for the
+extrapolated action at those parameters: reduce τ (increase `n_slices`), or compare with
+`PrimitiveAction`, which never has negative weights. There is deliberately no automatic
+threshold, because what counts as negligible depends on the observable and its error
+bar.
+
 ### Moves
 
 The default schedule uses bisection for every degree of freedom present, plus occasional
@@ -340,7 +352,12 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
   - set `cutoff` for short-range interactions; the simulation checks it against half the
     box length;
   - one-body terms must be periodic in the box length.
-- For many-body terms, neighbour lists or Ewald/lattice sums, use
+- Long-range interactions under periodic boundaries are split in two and added
+  together: the short-range part as an ordinary pair term with a `cutoff`, and the
+  long-range part as a pair term that already sums every periodic image
+  (`images="included"`). For pinned lattices, `pigs.potentials.lattice_sums` computes the
+  image sums by Ewald summation for a `CouplingTensor`.
+- For many-body terms or neighbour lists, use
   `pigs.CustomPotential(particle_energy, slice_energy, params)` and supply the two energy
   kernels directly (see its docstring).
 - Check a new potential once:
@@ -531,7 +548,9 @@ midpoints and the observable helpers. Your code never handles periodicity itself
 - **Periodic boundaries.**
   - Coordinates are stored wrapped into the box.
   - Pair interactions use the nearest image only, so they are truncated at half the box
-    length. Use `CustomPotential` with lattice or Ewald sums for long-range interactions.
+    length, unless the pair term declares `images="included"` (it already sums every
+    periodic image). See "Writing a potential" for long-range interactions, and
+    [Limitations and roadmap](#limitations-and-roadmap) for what v0.1 cannot do yet.
   - The simulation warns if path links are long compared with the box. That means the
     box is too small for the chosen $\beta$ and bisection level.
 
@@ -562,6 +581,43 @@ with ProcessPoolExecutor() as pool:
   and different replica numbers are independent.
 
 ---
+
+## Limitations and roadmap
+
+### Long-range interactions between moving particles in a periodic box
+
+**v0.1 cannot simulate long-range interactions, such as dipole–dipole, between particles
+that move in a periodic box.** A dipolar gas or liquid under periodic boundaries is
+therefore out of reach for now. What does work:
+
+| Situation | Long-range interactions in v0.1 |
+|---|---|
+| Open boundaries, or particles in a trap | Supported. Every pair is evaluated exactly. |
+| Pinned sites on a periodic lattice (rotors on a lattice) | Supported. `pigs.potentials.lattice_sums` sums every periodic image by Ewald summation into a `CouplingTensor`. |
+| Moving particles in a periodic box, short-range interactions | Supported. Declare a `cutoff` of at most half the box length. |
+| Moving particles in a periodic box, long-range interactions | **Not supported.** Planned first after v0.1 (below). |
+
+The library will not silently approximate the last case. A pair term evaluated at the
+nearest image must declare a `cutoff` of at most half the box length, and the simulation
+raises otherwise. You *can* declare such a cutoff for a dipolar interaction, but that
+changes the model rather than approximating it: in two and three dimensions the
+neglected tail of a dipolar sum shrinks only slowly with the cutoff, so the results
+describe a different, truncated interaction. Do this only if a truncated interaction is
+what you mean to study.
+
+**Roadmap.** The fix needs no change to the design. An interaction summed over all
+periodic images is still a pair interaction, one that is periodic in the displacement, so
+it fits the existing pair interface and energy cache. The plan is to tabulate the
+image-summed pair function over the box with the same Ewald core that v0.1 uses for
+pinned lattices, and to use it as an `images="included"` pair term, added with `+` to a
+short-range part. The interface and validation for such terms are already in v0.1. See
+the roadmap in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md#roadmap-after-v01), item R1.
+
+### Also not in v0.1
+
+- The broken path and off-diagonal estimators (for example one-body density matrices).
+- Nonlinear rotors (asymmetric and symmetric tops).
+- Neighbour lists, and many-body potentials other than through `CustomPotential`.
 
 ## For developers
 
