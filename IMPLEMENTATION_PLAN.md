@@ -100,7 +100,7 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 |---|---|---|---|
 | **M0** | Phase 0 | Tooling, statistical helpers, reference solvers | Done (2026-11-22) |
 | **M1** | Phases 1–2 | RNG, geometry, boundaries, grid, path storage, DOF kernels, rotor propagator | Done (2026-11-22) |
-| **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | |
+| **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | Done (2026-11-22) |
 | **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | |
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | |
 | **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | |
@@ -624,18 +624,18 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 - **Refs:** ARCH §6.2.
 - **Fortran replaced:** `greens_function.f90:110-143` (`gfn_pot_2nd`), without the
   cut-path branch at `:131-134`.
-- **Tests first** (`tests/unit/test_actions.py`):
-  - `slice_weights` are ½ at slices 0 and M − 1 and 1 elsewhere.
+- **Tests first** (`tests/unit/test_action_primitive.py`):
   - `delta_full(v_old, v_new, s0, s1)` equals $-[S(\text{new})-S(\text{old})]$ computed
-    from scratch, for random ranges.
+    from scratch, for random ranges; the ½ weights at slices 0 and M − 1.
   - `delta_coarse(…, k)` uses step 2^k τ on the coarse beads only, and gives half
     weights at the path ends.
+  - Neither kernel reads a slice outside its range (NaN-poisoned slices).
   - `validate` accepts any odd M ≥ 3.
   - **Edge cases:**
     - a range that starts at 0, ends at M − 1, or covers the whole path;
-    - a single slice (s0 = s1);
+    - a single slice (s0 = s1), at any k;
     - k = 0;
-    - a coarse range whose spacing doesn't divide (s1 − s0), which raises in debug mode.
+    - a coarse range whose spacing doesn't divide (s1 − s0), or out of bounds, raises.
 
 ### Step 5.2: Extrapolated action (`pigs/action/extrapolated.py`)
 
@@ -650,8 +650,8 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
     random ranges. **Edge cases:** ranges starting on and off a block boundary (blocks
     start at 0, 4, 8, …); ranges at 0 and M − 1; a single-slice change at a block
     boundary, which touches two blocks.
-  - Only the blocks that overlap the changed range are evaluated, checked by counting
-    calls on an instrumented build. This also prevents the legacy habit of adding a
+  - Only the blocks that overlap the changed range are evaluated, checked by filling
+    every other slice with NaN. This also prevents the legacy habit of adding a
     neighbouring block (`greens_function.f90:162-166`).
   - A configuration with w < 0 makes `delta_full` return `ok = False`.
   - *Decided:* `negative_policy="reject"` stays the default. It avoids defining a
@@ -659,7 +659,8 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
     (README, ARCH §6.2, docstring) tells users to watch the reported fraction as the sign
     of a time step too large for the extrapolated action.
   - With `negative_policy="raise"`, a negative proposal raises. A negative *current*
-    weight always raises with a diagnostic message (LR B7).
+    weight always raises with a diagnostic message naming the block (LR B7); it is
+    checked before the proposal.
   - `validate` rejects (M − 1) % 8 ≠ 0 with a message that suggests valid M.
   - **Edge cases:** M = 9, the smallest valid grid with a single block on each side of
     the centre; very large τV, where w can underflow and must not give log(0) = −inf
@@ -676,6 +677,28 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
   - **Extra tests:** adding a constant C to every slice energy shifts each $\ln w$ by
     exactly $-4\tau C$ (to rounding) and leaves `delta_full` unchanged; slice energies of
     ±10⁸ give finite results equal to a reference computed in extended precision.
+
+*Decided (Phase 5):*
+- **Kernels return the log weight ratio** $\ln(W_\text{new}/W_\text{old})$. `v_old` is the
+  path's `v_slice`; `v_new` holds the proposal on `s0..s1` and is never read elsewhere, so
+  a move need not keep it in sync. The primitive `delta_coarse` is shared by both actions.
+- **`slice_weights()` was dropped**: nothing used it. **`negative_policy` belongs to
+  `ExtrapolatedAction` only**; the primitive action cannot produce negative weights.
+  Negative weights raise `RuntimeError`, bad ranges `ValueError`. There is no separate
+  debug mode: `delta_coarse` always checks its range, at the cost of one integer test.
+- **The largest exponential is factored out of the bracket**, not only $e^{-\tau a}$. With
+  only $e^{-\tau a}$ factored out, a proposed bead in a hard core (one slice ~10⁸ above
+  its neighbours) still overflows both bracket terms and gives inf − inf = NaN. Factoring
+  out $e^{\max(0,x,y)}$ never overflows. Such a bead has a negative weight at block
+  positions 1 and 3, and a finite positive one ($\ln w\approx-\tau c+\ln\tfrac1{45}$) at
+  the block centre.
+- **Extended-precision reference**: `tests/helpers/reference.py::extrapolated_log_weight_exact`
+  uses 60-digit `decimal` with an unbounded exponent range. float128 is not enough, since
+  $e^{10^6}$ overflows it too.
+- `tests/unit/test_action_integration.py` runs the kernels with the energy cache as a
+  Phase 6 move will (per-slice `delta`, `v_new`, `delta_full`, then `commit`), and checks
+  both actions against the `ActionBlock` definitions that the transfer-matrix and
+  Gaussian-path references use.
 
 ---
 
@@ -699,6 +722,16 @@ on a harmonic oscillator, compared against the *exact* discrete path distributio
 - The fast suite grew from 22 s to about 73 s in Phase 3, almost all Numba compilation in
   `test_energy_kernels.py` (34 s). Kernels are already shared between parametrised cases;
   measure again at step 6.4 together with the compile-time budget.
+
+**Carried over from Phase 5.**
+
+- A move keeps one `v_new` scratch array of length M and writes only the slices it
+  changes, `v_slice[s] + dv`. It then calls `delta_coarse` at each intermediate level and
+  `delta_full` at the end. `ok = False` counts as a rejection and increments
+  `MoveStats.negative_weights`.
+- `Simulation.__init__` should check that the initial path has positive extrapolated
+  weights (`block_log_weight` over all blocks), so that a bad start fails at setup with a
+  clear message, not at the first move that touches the block.
 
 **Resolved before Phase 3: kernels do not allocate.** The Phase 2 review found DOF and
 geometry kernels allocating small scratch arrays (`np.empty(3)`) on every call, which
@@ -1388,7 +1421,7 @@ Beyond the `CustomPotential` escape hatch.
 | `tests/unit/test_potentials.py` | 3.1, 3.4, 3.5 |
 | `tests/unit/test_energy_kernels.py` | 3.2, 3.3 |
 | `tests/unit/test_trial.py` | 4.1, 4.2 |
-| `tests/unit/test_actions.py` | 5.1, 5.2 |
+| `tests/unit/test_action_primitive.py`, `test_action_blocks.py`, `test_action_extrapolated.py`, `test_action_integration.py` (new) | 5.1, 5.2 |
 | `tests/unit/test_moves_detailed_balance.py` | 6.1, 6.2, 7.2, 7.3 |
 | `tests/unit/test_bisection_mechanics.py` (new) | 7.1 |
 | `tests/unit/test_schedule.py` | 6.3, 7.4 |

@@ -23,6 +23,8 @@ Contents:
 - :class:`TransferMatrix`: 1D translations on a uniform grid, or a linear rotor in the
   ``m = 0`` sector (potential and trial depending only on ``z = cos theta``) on
   Gauss–Legendre nodes; both actions.
+- :func:`extrapolated_log_weight_exact`: the extrapolated action's ``sum_blocks ln w`` in
+  high-precision decimal arithmetic, free of overflow and cancellation.
 - :func:`free_rotor_correlation`: ``<P_l(u_s . u_s')>`` for free rotors.
 - Exact diagonalisation: :func:`grid_1d_energies` (sinc-DVR), :func:`rotor_m0_energies`
   (single dipole), :func:`coupled_rotors_m0_energies` (two coupled rotors).
@@ -30,8 +32,10 @@ Contents:
 
 from __future__ import annotations
 
+import decimal
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import cached_property
 
 import numpy as np
@@ -71,6 +75,38 @@ EXTRAPOLATED = ActionBlock(
     ),
     link_multiple=8,
 )
+
+
+def extrapolated_log_weight_exact(v: np.ndarray, tau: float) -> Decimal | None:
+    """``sum_blocks ln w`` of the extrapolated action for the slice energies ``v`` (length
+    ``4 n + 1``; a single block is ``len(v) == 5``), or ``None`` if any block has
+    ``w <= 0``.
+
+    Evaluated directly from the defining formula in 60-digit decimal arithmetic with an
+    unbounded exponent range, from the exact values of the float64 inputs: no overflow,
+    underflow or cancellation at any slice energy a test uses. Subtract two results
+    *before* converting to float, so that large ``-tau a`` terms cancel exactly.
+    """
+    v = np.asarray(v, dtype=np.float64)
+    if v.ndim != 1 or (len(v) - 1) % 4 or len(v) < 5:
+        raise ValueError(f"need 4 n + 1 slice energies, got shape {v.shape}")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60
+        ctx.Emax = decimal.MAX_EMAX
+        ctx.Emin = decimal.MIN_EMIN
+        t = Decimal(float(tau))
+        c = [Decimal(64) / 45, Decimal(-4) / 9, Decimal(1) / 45]
+        total = Decimal(0)
+        for i in range(0, len(v) - 1, 4):
+            v0, v1, v2, v3, v4 = (Decimal(float(x)) for x in v[i : i + 5])
+            a = (v0 + v4) / 2 + v1 + v2 + v3
+            b = v0 + 2 * v2 + v4
+            cc = 2 * (v0 + v4)
+            w = c[0] * (-t * a).exp() + c[1] * (-t * b).exp() + c[2] * (-t * cc).exp()
+            if w <= 0:
+                return None
+            total += w.ln()
+        return total
 
 
 def _check_slices(n_slices: int, action: ActionBlock) -> None:

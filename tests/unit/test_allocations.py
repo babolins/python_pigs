@@ -28,7 +28,7 @@ def test_hot_kernels_do_not_allocate():
     )
     per_call = json.loads(run.stdout.strip().splitlines()[-1])
     # 3 DOF cases x 10 kernels, 3 cache strategies x 3 energy kernels, 2 sums of built-ins,
-    # 5 trials x log_ratio
-    assert len(per_call) == 46
+    # 5 trials x log_ratio, 2 actions x (delta_coarse, delta_full)
+    assert len(per_call) == 50
     allocating = {name: n for name, n in per_call.items() if n != 0}
     assert not allocating, f"kernels allocate on every call: {allocating}"

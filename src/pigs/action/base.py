@@ -1,63 +1,50 @@
 """Action interface.
 
-An action computes the change in potential action over the slices a move touched.
-Intermediate bisection levels always use the primitive (trapezoid) approximation at the
-coarse spacing; only the final level uses the action's full form.
+An action gives the change in the potential part of the path weight when a move changes
+the slice energies on a range of slices. Intermediate bisection levels always use the
+primitive (trapezoid) approximation at the coarse spacing; only the final level uses the
+action's full form.
+
+Both kernels return a log weight ratio, ``ln(W_new / W_old) = -(S_new - S_old)``, which a
+move adds to its log acceptance ratio. ``v_old`` is the path's ``v_slice`` (length ``M``)
+and ``v_new`` a scratch array of the same length that holds the proposed slice energies on
+the changed range ``s0..s1`` (inclusive). Entries of ``v_new`` outside that range are
+never read, so the caller need not keep them in sync.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, NamedTuple
-
-import numpy as np
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from pigs.path import TimeGrid
-
-NegativePolicy = Literal["reject", "raise"]
 
 
 class ActionKernels(NamedTuple):
     """Compiled action kernels (``@njit``)."""
 
-    #: ``(v_old, v_new, s0, s1, k) -> float``: primitive delta-S on slices ``s0..s1``
-    #: at spacing ``2**k``.
+    #: ``(v_old, v_new, s0, s1, k) -> float``: log weight ratio of the primitive action at
+    #: spacing ``h = 2**k``, over the slices ``s0, s0 + h, ..., s1``, with time step
+    #: ``h * tau`` and weight ½ at the path ends ``0`` and ``M - 1``. Reads only those
+    #: slices. Raises ``ValueError`` unless ``0 <= s0 <= s1 <= M - 1``, ``k >= 0`` and
+    #: ``(s1 - s0) % h == 0``.
     delta_coarse: Callable
-    #: ``(v_old, v_new, s0, s1) -> (float, bool)``: full delta-S and an ``ok`` flag
-    #: (``False`` when the proposed weight is negative).
+    #: ``(v_old, v_new, s0, s1) -> (float, bool)``: log weight ratio of the full action,
+    #: and ``ok``. ``ok`` is ``False`` (with ratio ``-inf``) when the proposed weight is
+    #: not positive, which only the extrapolated action can produce. Raises ``ValueError``
+    #: unless ``0 <= s0 <= s1 <= M - 1``.
     delta_full: Callable
 
 
 class Action(ABC):
-    """Base class for actions.
-
-    Parameters
-    ----------
-    negative_policy
-        What to do when a proposed configuration has a negative weight (only possible for
-        non-primitive actions). ``"reject"`` rejects the move; ``"raise"`` raises. A
-        negative weight for the *current* configuration always raises.
-
-        ``"reject"`` samples ``max(w, 0)``: an approximation that is negligible at
-        moderate time steps, where well-formed proposals are almost never negative. The
-        fraction of negative weights is always reported in the move statistics; a
-        fraction that is more than a rare event means the time step is too large for
-        this action at these parameters.
-    """
-
-    def __init__(self, negative_policy: NegativePolicy = "reject") -> None:
-        self.negative_policy = negative_policy
+    """Base class for actions."""
 
     @abstractmethod
     def validate(self, grid: TimeGrid) -> None:
         """Raise ``ValueError`` if ``grid`` violates this action's constraints."""
 
     @abstractmethod
-    def slice_weights(self, grid: TimeGrid) -> np.ndarray:
-        """Trapezoid weights per slice (½ at the two ends), shape ``(M,)``."""
-
-    @abstractmethod
     def build_kernels(self, grid: TimeGrid) -> ActionKernels:
-        """Compile the kernels for this grid."""
+        """Validate ``grid`` and compile the kernels for it."""

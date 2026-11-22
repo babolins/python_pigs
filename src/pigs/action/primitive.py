@@ -3,24 +3,66 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numba import njit
 
 from pigs.action.base import Action, ActionKernels
 
 if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
     from pigs.path import TimeGrid
 
 
+def make_delta_coarse(tau: float, n_slices: int) -> Callable:
+    """Compile ``delta_coarse(v_old, v_new, s0, s1, k) -> float`` (see
+    :class:`~pigs.action.base.ActionKernels`) for a grid of ``n_slices`` slices with time
+    step ``tau``. Shared by every action: intermediate bisection levels always use the
+    primitive action."""
+    last = n_slices - 1
+
+    @njit(nogil=True)
+    def delta_coarse(
+        v_old: NDArray[np.float64],
+        v_new: NDArray[np.float64],
+        s0: int,
+        s1: int,
+        k: int,
+    ) -> float:
+        if k < 0 or s0 < 0 or s1 > last or s0 > s1:
+            raise ValueError("delta_coarse: bad range or level", s0, s1, k)
+        h = 1 << k
+        if (s1 - s0) % h != 0:
+            raise ValueError("delta_coarse: range not aligned to spacing", s0, s1, k)
+        total = 0.0
+        for s in range(s0, s1 + 1, h):
+            d = v_new[s] - v_old[s]
+            if s == 0 or s == last:
+                d *= 0.5
+            total += d
+        return -(h * tau) * total
+
+    return delta_coarse
+
+
 class PrimitiveAction(Action):
-    """2nd-order primitive action. Requires only an odd number of slices."""
+    """2nd-order primitive action. Requires only an odd number of slices, which every
+    :class:`~pigs.path.TimeGrid` already has. Its weights are always positive."""
 
     def validate(self, grid: TimeGrid) -> None:
-        raise NotImplementedError
-
-    def slice_weights(self, grid: TimeGrid) -> np.ndarray:
-        raise NotImplementedError
+        grid.validate()
 
     def build_kernels(self, grid: TimeGrid) -> ActionKernels:
-        raise NotImplementedError
+        self.validate(grid)
+        delta_coarse = make_delta_coarse(grid.tau, grid.n_slices)
+
+        @njit(nogil=True)
+        def delta_full(
+            v_old: NDArray[np.float64], v_new: NDArray[np.float64], s0: int, s1: int
+        ) -> tuple[float, bool]:
+            return delta_coarse(v_old, v_new, s0, s1, 0), True
+
+        return ActionKernels(delta_coarse, delta_full)

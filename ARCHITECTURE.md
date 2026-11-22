@@ -408,20 +408,28 @@ implements this same table of kernels, and every move works with it unchanged.
 ### 6.2 Actions: `pigs/action/`
 
 An action answers one question: what is the change in potential action for the slices a
-move changed, at bisection level $k$ or at full resolution?
+move changed, at bisection level $k$ or at full resolution? Both kernels return the log
+weight ratio $\ln(W_\text{new}/W_\text{old})=-(S_\text{new}-S_\text{old})$. `v_old` is the
+path's `v_slice`; `v_new` is the move's scratch array, of the same length, holding the
+proposed slice energies on the changed range `s0..s1`. Entries outside the range are never
+read, so the move need not keep them in sync.
 
 | Kernel | Meaning |
 |---|---|
-| `delta_coarse(v_old, v_new, s0, s1, k)` | Primitive trapezoid at spacing $2^k$. Used at every intermediate bisection level, whatever the final action. |
-| `delta_full(v_old, v_new, s0, s1) -> (dS, ok)` | The final action. `ok = False` when the extrapolated weight is negative. |
-| `slice_weights()` | Trapezoid weights, including the ½ at the two ends |
+| `delta_coarse(v_old, v_new, s0, s1, k)` | Primitive trapezoid at spacing $2^k$ over `s0, s0 + 2^k, …, s1`, with weight ½ at the path ends. Used at every intermediate bisection level, whatever the final action. |
+| `delta_full(v_old, v_new, s0, s1) -> (dlogw, ok)` | The final action. `ok = False` when the extrapolated weight is negative. |
 | `validate(grid)` | Checks the grid constraints |
 
 - **`PrimitiveAction`** is the 2nd-order trapezoid, kept as a first-class option. It is
   simpler, never produces negative weights, and its known $\tau^2$ error makes it the
   reference for testing the moves and the extrapolated action.
 - **`ExtrapolatedAction`** is the 6th-order Zillich–Mayrhofer–Chin action over blocks of 4
-  links (legacy §4.2).
+  links (legacy §4.2). Only the blocks that overlap the changed range are evaluated. Each
+  block weight is evaluated in factored form,
+  $\ln w=-\tau a+\ln\big(\tfrac{64}{45}-\tfrac49e^{\tau(a-b)}+\tfrac1{45}e^{\tau(a-c)}\big)$,
+  with the largest exponential factored out of the bracket. The bracket depends only on
+  energy differences within the block, so nothing overflows at large slice energies,
+  where the legacy direct form gave NaN; its sign alone decides `ok`.
 
 The two actions have different requirements on the number of slices $M$:
 
@@ -436,14 +444,16 @@ integration variables of a linear combination of propagators.
 
 `Bisection(levels=L)` adds $M-1\ge2^L$ for either action. `TimeGrid` validation reports
 every violated requirement together, and suggests the nearest valid $M$.
-- **Negative weights** are handled by an explicit `negative_policy`. The default,
-  `"reject"`, matches the legacy behaviour. It samples $\max(w,0)$, an approximation that
+- **Negative weights** are handled by an explicit `ExtrapolatedAction(negative_policy=…)`
+  (the primitive action has none to handle). The default, `"reject"`, matches the legacy behaviour. It samples $\max(w,0)$, an approximation that
   is negligible at moderate τ, where well-formed proposals are almost never negative.
   The library sets no threshold for "negligible", because that depends on the observable
   and its error bar. Instead the fraction of negative weights is always recorded in
   `MoveStats` (N2), and the README tells users to watch it as the sign of having left
-  the regime where the approximation holds. If the *current* configuration's weight is negative, an
-  exception is raised with a diagnostic message, rather than stopping the process (B7).
+  the regime where the approximation holds. `"raise"` raises `RuntimeError` at the
+  first negative proposal. If the *current* configuration's weight is negative, a
+  `RuntimeError` names the block, whatever the policy, rather than stopping the process
+  (B7).
 
 The action is a runtime object, replacing the compile-time flag `SECOND_ORDER` (A4).
 

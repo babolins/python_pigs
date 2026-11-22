@@ -7,7 +7,8 @@ imported, so this runs as a separate process (see tests/unit/test_allocations.py
 
 It prints a JSON object ``{"<case>.<kernel>": allocations per call}``, with the DOF cases
 one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``), and the
-``log_ratio`` kernel of the built-in and a one- plus two-body trial. Each kernel is
+``log_ratio`` kernel of the built-in and a one- plus two-body trial, and the
+``delta_coarse`` and ``delta_full`` kernels of both actions. Each kernel is
 called in a compiled loop of two different lengths; the difference in allocation counts,
 divided by the difference in length, cancels any one-off allocations in the loop itself.
 """
@@ -24,6 +25,7 @@ from numba.core.runtime.nrt import rtsys
 
 from helpers.harness import EnergySetup, energy_setup
 from helpers.sphere import random_unit
+from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
 from pigs.path import TimeGrid
@@ -299,6 +301,38 @@ def trial_cases() -> dict:
     }
 
 
+def action_cases() -> dict:
+    """Allocations per call of ``delta_coarse`` and ``delta_full`` of both actions, on an
+    action grid with M = 17 (valid for both)."""
+    grid = TimeGrid(1.0, 17)
+    rng = np.random.default_rng(3)
+    v_old, v_new = rng.standard_normal(17), rng.standard_normal(17)
+    result = {}
+    for label, action in [("primitive", PrimitiveAction()), ("extrapolated", ExtrapolatedAction())]:
+        kernels = action.build_kernels(grid)
+        delta_coarse, delta_full = kernels.delta_coarse, kernels.delta_full
+
+        @njit(nogil=True)
+        def coarse(v_old, v_new, count, delta_coarse=delta_coarse):
+            total = 0.0
+            for _ in range(count):
+                total += delta_coarse(v_old, v_new, 2, 10, 1)
+            return total
+
+        @njit(nogil=True)
+        def full(v_old, v_new, count, delta_full=delta_full):
+            total = 0.0
+            for _ in range(count):
+                ratio, ok = delta_full(v_old, v_new, 3, 11)
+                if ok:
+                    total += ratio
+            return total
+
+        result[f"action-{label}.delta_coarse"] = count_per_call(coarse, v_old, v_new)
+        result[f"action-{label}.delta_full"] = count_per_call(full, v_old, v_new)
+    return result
+
+
 def main() -> None:
     rng = np.random.default_rng(0)
     result = {}
@@ -316,6 +350,7 @@ def main() -> None:
             result[f"{case}.{name}"] = (counts[1] - counts[0]) / (LONG - SHORT)
     result.update(energy_cases())
     result.update(trial_cases())
+    result.update(action_cases())
     print(json.dumps(result))
 
 
