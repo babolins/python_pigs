@@ -9,7 +9,8 @@ with the kernels it serves:
 - DOF kernel bundles, and compiled loops that run one kernel many times (so statistical
   tests do not pay a Python call per draw): this module, now;
 - energy-cache kernels, consistent with the path: this module, now;
-- action, trial and move kernels assembled in ``Simulation.__init__`` order: phases 4-6.
+- move kernels with action, trial and energy kernels, assembled in ``Simulation.__init__``
+  order, and a compiled sampling loop: this module, from Phase 6.
 """
 
 from __future__ import annotations
@@ -22,8 +23,18 @@ import numpy as np
 from numba import njit
 from numba.core.dispatcher import Dispatcher
 
+from pigs.action.base import Action
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
+from pigs.moves.base import (
+    DOF_INDEX,
+    Move,
+    MoveContext,
+    MoveScratch,
+    MoveState,
+    allocate_scratch,
+    counter_width,
+)
 from pigs.path import InitialCondition, Path, TimeGrid
 from pigs.potentials.base import CustomPotential, Potential
 from pigs.potentials.kernels import (
@@ -34,6 +45,8 @@ from pigs.potentials.kernels import (
     make_energy_kernels,
 )
 from pigs.system import System
+from pigs.trial.base import CustomTrial, TrialWavefunction
+from pigs.trial.kernels import make_trial_kernels
 
 
 def signature_count(dispatcher: Dispatcher) -> int:
@@ -253,3 +266,90 @@ def energy_setup(
     return EnergySetup(
         path, kernels, cache, species, np.empty(system.ndim), np.empty(system.n_particles)
     )
+
+
+# ---------------------------------------------------------------------- move kernels
+
+
+class MoveSetup(NamedTuple):
+    """One move kernel with everything it runs on, assembled in ``Simulation.__init__``
+    order (ARCHITECTURE.md §5.2) but without a ``Simulation``."""
+
+    path: Path
+    state: MoveState  # shares x, u, v_slice and e_particle with ``path``
+    scratch: MoveScratch
+    kernel: Callable  # (state, scratch, rng, scale, counts) -> None
+    counts: np.ndarray  # int64 counter row of length counter_width(move.n_levels)
+    context: MoveContext
+    move: Move
+
+
+def move_setup(
+    system: System,
+    grid: TimeGrid,
+    potential: Potential | CustomPotential,
+    trial: TrialWavefunction | CustomTrial,
+    action: Action,
+    move: Move,
+    *,
+    strategy: CacheStrategy = "particle",
+    initial: InitialCondition | None = None,
+    seed: int = 0,
+) -> MoveSetup:
+    """Build ``move``'s kernel for ``system`` and a path with a filled energy cache.
+
+    The path starts from ``initial`` (default: one :func:`random_configuration` drawn with
+    ``seed``, replicated to every slice). Run the kernel as
+    ``setup.kernel(setup.state, setup.scratch, rng, scale, setup.counts)``, or many times
+    with :func:`move_sampler`."""
+    path = make_path(system, grid, initial, seed=seed)
+    boundary = system.translation.boundary if system.translation else OpenBoundary()
+    boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
+    energy = make_energy_kernels(potential, boundary_kernels, strategy)
+    cache = allocate_cache(path, strategy)
+    species = system.species_array()
+    energy.recompute(path.x, path.u, species, potential.params, cache)
+    context = MoveContext(
+        grid=grid,
+        dof=dof_kernels(system, grid, move.dof),
+        dof_index=DOF_INDEX[move.dof],
+        action=action.build_kernels(grid),
+        energy=energy,
+        trial=make_trial_kernels(trial, boundary_kernels),
+    )
+    state = MoveState(path.x, path.u, species, cache, potential.params, trial.params)
+    return MoveSetup(
+        path,
+        state,
+        allocate_scratch(system, grid),
+        move.build_kernel(context),
+        np.zeros(counter_width(move.n_levels), dtype=np.int64),
+        context,
+        move,
+    )
+
+
+def move_sampler(setup: MoveSetup) -> Callable:
+    """``run(rng, scale, n_samples, attempts_between) -> samples``: in one compiled call,
+    repeat ``n_samples`` times: make ``attempts_between`` attempts, then record a copy of
+    the coordinates the move acts on (``x`` or ``u``). ``samples`` has shape
+    ``(n_samples, M, N, width)``. Counters accumulate in ``setup.counts``; the path and
+    cache keep the final state, so a second call continues the chain."""
+    kernel = setup.kernel
+    state, scratch, counts = setup.state, setup.scratch, setup.counts
+    coords = setup.path.x if setup.context.dof_index == 0 else setup.path.u
+
+    @njit
+    def run_loop(state, scratch, coords, rng, scale, counts, n_samples, attempts_between):
+        m, n, w = coords.shape
+        out = np.empty((n_samples, m, n, w))
+        for i in range(n_samples):
+            for _ in range(attempts_between):
+                kernel(state, scratch, rng, scale, counts)
+            out[i] = coords
+        return out
+
+    def run(rng: np.random.Generator, scale: float, n_samples: int, attempts_between: int):
+        return run_loop(state, scratch, coords, rng, scale, counts, n_samples, attempts_between)
+
+    return run

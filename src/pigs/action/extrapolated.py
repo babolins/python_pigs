@@ -149,11 +149,13 @@ class ExtrapolatedAction(Action):
                 if not ok_old:
                     raise RuntimeError(
                         "ExtrapolatedAction: the current configuration has a negative "
-                        "weight in the block of slices",
+                        "weight in block",
+                        b,
+                        "(slices",
                         i,
                         "to",
                         i + 4,
-                        "; the time step is too large for this action (increase "
+                        "); the time step is too large for this action (increase "
                         "n_slices, or use PrimitiveAction)",
                     )
                 # Proposed values: v_new inside s0..s1, v_old outside.

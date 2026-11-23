@@ -8,7 +8,8 @@ imported, so this runs as a separate process (see tests/unit/test_allocations.py
 It prints a JSON object ``{"<case>.<kernel>": allocations per call}``, with the DOF cases
 one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``), and the
 ``log_ratio`` kernel of the built-in and a one- plus two-body trial, and the
-``delta_coarse`` and ``delta_full`` kernels of both actions. Each kernel is
+``delta_coarse`` and ``delta_full`` kernels of both actions, and the SingleBead move
+kernel (translation and rotation, primitive and extrapolated action). Each kernel is
 called in a compiled loop of two different lengths; the difference in allocation counts,
 divided by the difference in length, cancels any one-off allocations in the loop itself.
 """
@@ -23,11 +24,12 @@ import numpy as np
 from numba import njit
 from numba.core.runtime.nrt import rtsys
 
-from helpers.harness import EnergySetup, energy_setup
+from helpers.harness import EnergySetup, energy_setup, move_setup
 from helpers.sphere import random_unit
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
+from pigs.moves import SingleBead
 from pigs.path import TimeGrid
 from pigs.potentials.base import Potential
 from pigs.potentials.library import (
@@ -333,6 +335,33 @@ def action_cases() -> dict:
     return result
 
 
+def move_cases() -> dict:
+    """Allocations per call of the SingleBead kernel (translation and rotation, both
+    actions) on 3 interacting particles with translation and rotation, M = 9."""
+    system = System(3, translation=Translation(3, 0.5), rotation=LinearRotor(1.0))
+    potential = HarmonicTrap(1.0) + DipoleDipole(1.0)
+    trial = GaussianTrial(0.3) * FieldAlignedRotorTrial(0.5)
+    rng = np.random.Generator(np.random.PCG64DXSM(4))
+    result = {}
+    for dof in ("translation", "rotation"):
+        for label, action in [
+            ("primitive", PrimitiveAction()),
+            ("extrapolated", ExtrapolatedAction()),
+        ]:
+            st = move_setup(system, TimeGrid(1.0, 9), potential, trial, action, SingleBead(dof))
+            kernel = st.kernel
+
+            @njit(nogil=True)
+            def run(state, scratch, rng, scale, counts, count, kernel=kernel):
+                for _ in range(count):
+                    kernel(state, scratch, rng, scale, counts)
+
+            result[f"move-singlebead-{dof}-{label}.kernel"] = count_per_call(
+                run, st.state, st.scratch, rng, 1.0, st.counts
+            )
+    return result
+
+
 def main() -> None:
     rng = np.random.default_rng(0)
     result = {}
@@ -351,6 +380,7 @@ def main() -> None:
     result.update(energy_cases())
     result.update(trial_cases())
     result.update(action_cases())
+    result.update(move_cases())
     print(json.dumps(result))
 
 

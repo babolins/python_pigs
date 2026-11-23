@@ -720,6 +720,9 @@ sim.set_state(state)  # exact restart (A7)
 - **Half-open intervals.** Every acceptance test uses `rng.random()`, which is in
   $[0, 1)$, and compares in log space: `log(u) < log_A` (fixes B6, and avoids `exp`
   overflow).
+- **No allocation per draw.** Inside Numba, `rng.integers` makes a heap allocation on
+  every call, so compiled kernels draw indices from `rng.random()` instead
+  (`pigs.moves.base.random_index`).
 - **Reproducibility.** Inside Numba the distributions (normal, integers) are Numba's own
   implementations driven by the user's bit stream. A given seed is reproducible for a
   given Numba version, but draws can differ from pure-NumPy calls with the same seed.

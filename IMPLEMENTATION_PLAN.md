@@ -92,6 +92,23 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 - Where a published result depends on incorrect behaviour, Phase 11 also runs the correct
   version and reports the size of the difference (step 11.4).
 
+### 0.6 Test-suite run time
+
+Kernel compilation is negligible in a production run, but it dominates the test suite,
+which CI runs on every push. Most of the suite's time is spent compiling kernel chains,
+not sampling (170 s after Phase 6, of which ~35 builds of move setups and simulations at
+~1.4 s each). So tests are written to compile as few kernels as possible:
+
+- Build one setup per *distinct* configuration (DOF, cache strategy, action, system
+  shape, potential and trial structure) and share it across the tests of a module
+  (`functools.cache` or a module-scoped fixture).
+- Parameter values are runtime arguments: vary them without recompiling (for move
+  setups, `setup.state._replace(trial_params=...)`; kernels never close over values).
+- Kernels never close over the path either: start a test from a fresh path with the same
+  compiled kernels instead of building a new setup.
+- A configuration that only repeats a code path another test already compiles needs a
+  reason to exist.
+
 ---
 
 ## Milestones
@@ -101,7 +118,7 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 | **M0** | Phase 0 | Tooling, statistical helpers, reference solvers | Done (2026-11-22) |
 | **M1** | Phases 1–2 | RNG, geometry, boundaries, grid, path storage, DOF kernels, rotor propagator | Done (2026-11-22) |
 | **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | Done (2026-11-22) |
-| **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | |
+| **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | Done (2026-11-23) |
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | |
 | **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | |
 | **M6** | Phase 10 | Physics validation against exact results | |
@@ -817,9 +834,51 @@ rule; extend that test as they are written.
     objects across tests. This only saves test time, not simulation time. Decide here,
     together with the compile-time budget.
 
+**Outcome (2026-11-23).**
+
+- Move kernels take `(state, scratch, rng, scale, counts)`: `MoveState` (path arrays,
+  energy cache, potential and trial params), `MoveScratch` (shared by every move of a
+  schedule), and the move's `int64` counter row. `MoveStats` is a view of that row, so
+  nothing is copied back from compiled code. Layout: `ATTEMPTS`, `ACCEPTS`,
+  `NEGATIVE_WEIGHTS`, then per-level attempts and accepts (`pigs/moves/base.py`).
+- **`rng.integers` allocates on every call inside Numba** (measured: one allocation per
+  call); `rng.random()` does not. Moves draw indices with `pigs.moves.base.random_index`.
+  Phase 7 moves must do the same.
+- The sweep dispatches through a chain of compiled closures and is one compiled call
+  (tested by counting Python calls during a sweep).
+- With the extrapolated action at τ = 0.25 (quartic trap), about 0.25% of single-bead
+  proposals have a negative weight and are rejected; the sampled marginals still match
+  the transfer matrix. A clean statistical test that *separates* the two actions at
+  M = 9 does not exist: wherever they differ by ≥ 5σ, the signed reference has ~5e-3
+  negative mass that `max(w, 0)` sampling cannot reproduce. That the move calls
+  `delta_full` is covered by the negative-weight counting test instead.
+- **Compile time:** constructing a `Simulation` and running its first sweep takes 2.9 s in
+  a fresh process and 1.4 s for each further `Simulation` in the same process (new
+  objects, so new kernels). The budget test allows 30 s.
+- **Fast-suite time:** 170 s (105 s after Phase 5). The growth is compilation: about 35
+  move setups and simulations at ~1.4 s each in the new test files
+  (`test_single_bead.py` 19 s, `test_simulation_minimal.py` 19 s,
+  `test_single_bead_systems.py` 11 s), and `test_allocations.py` (17 s, one subprocess
+  compiling every kernel). Decision: no kernel caching in the library (startup is
+  small next to a production run). The test suite instead compiles fewer kernels (§0.6):
+  about 14 of the Phase 6 builds repeat a configuration and go in Phases 7 and 8 (see
+  their "Carried over" notes), and step 12.3 reviews the whole suite.
+
 ---
 
 ## Phase 7: Production moves (milestone M4)
+
+**Carried over from Phase 6.**
+
+- Draw indices with `pigs.moves.base.random_index`, never `rng.integers`, which allocates
+  on every call inside Numba (2.8 ns against 14.7 ns per draw). Re-run the index-draw
+  benchmark once bisection exists, since it draws more indices per move.
+- Write the Phase 7 move tests to share setups from the start (§0.6).
+- Add a harness helper that gives an existing `MoveSetup` a fresh path and cache (same
+  compiled kernels; checked to cause no recompilation), then consolidate the Phase 6 move
+  tests: `test_moves_detailed_balance.py` needs one setup instead of three (the trial
+  α is a runtime parameter), and `test_single_bead.py` can drop about three builds that
+  repeat a configuration (e.g. the reproducibility test).
 
 ### Step 7.1: Bisection structure and bookkeeping
 
@@ -925,6 +984,14 @@ rule; extend that test as they are written.
 ---
 
 ## Phase 8: Observables, driver, state and concurrency (milestone M5)
+
+**Carried over from Phase 6.**
+
+- Once `get_state`/`set_state` exist (step 8.6), add a test fixture that builds a
+  `Simulation` once per module, snapshots its state right after construction and
+  restores it before each test. `test_simulation_minimal.py` then needs about 4 builds
+  instead of 12: nine of them are the same one-particle oscillator.
+- `check_interval` is stored but unused until step 8.4.
 
 ### Step 8.1: Built-in observables
 
@@ -1325,7 +1392,17 @@ test the core rather than new code.
   record why in a "Decisions" appendix.
 - Update the README status banner.
 
-### Step 12.3: Release checklist for v0.1
+### Step 12.3: Test-suite review
+
+A critical pass over the whole suite with one question: can substantially the same
+coverage come from fewer compiled kernels (§0.6)? This may mean rewriting tests, for
+example several unit tests sharing one richer system that exercises more code paths at
+once, merging parametrisations that compile separate kernels without testing a separate
+code path, or folding the allocation subprocess (`test_allocations.py`, which compiles
+every kernel a second time) into fewer, larger cases. The aim is a fast suite that CI can
+run on every push; record the suite time before and after.
+
+### Step 12.4: Release checklist for v0.1
 
 - [ ] All non-legacy tests pass: `uv run pytest`, including the slow tests.
 - [ ] Tier 1 legacy agreement passes for L1–L5 and L7–L9, and all three positive
@@ -1335,6 +1412,7 @@ test the core rather than new code.
       dipolar system, for both codes. This is informational only, with no pass/fail
       threshold.
 - [ ] No mutable module-level state (`grep` audit, plus `test_concurrency.py`).
+- [ ] Test-suite review (step 12.3) done; fast-suite time recorded.
 
 ---
 
