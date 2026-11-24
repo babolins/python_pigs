@@ -17,10 +17,12 @@ from helpers.reference import (
     ar1_series,
     ar1_tau_int,
     coupled_rotors_m0_energies,
+    dipolar_rotor_pair_energies,
     free_rotor_correlation,
     grid_1d_energies,
     rotor_kernel_m0,
     rotor_m0_energies,
+    rotor_vector_matrices,
 )
 from helpers.stats import z_critical
 
@@ -354,6 +356,79 @@ def test_coupled_rotors_diagonalisation():
     # Weak coupling: first order is alpha <z>_0^2 > 0 for aligned rotors.
     weak = coupled_rotors_m0_energies(B=1.0, alpha=1e-4, field=1.0, lmax=20)[0]
     assert weak > uncoupled
+
+
+def coupled_rotors_tm(beta, n_slices, action, *, B=1.0, alpha=1.0, u=1.0, a=0.5):
+    """Two rotors, alpha z1 z2 - u (z1 + z2), FieldAlignedRotorTrial(a) on each."""
+
+    def single(z):
+        return B * (2 * a * z - a * a * (1 - z * z))
+
+    return TransferMatrix.rotor_pair_m0(
+        B=B,
+        potential=lambda z1, z2: alpha * z1 * z2 - u * (z1 + z2),
+        log_psi=lambda z1, z2: a * (z1 + z2),
+        local_energy=lambda z1, z2: single(z1) + single(z2) + alpha * z1 * z2 - u * (z1 + z2),
+        beta=beta,
+        n_slices=n_slices,
+        action=action,
+    )
+
+
+def test_rotor_pair_transfer_matrix_matches_diagonalisation():
+    e0 = coupled_rotors_m0_energies(B=1.0, alpha=1.0, field=1.0, lmax=20)[0]
+    ext = coupled_rotors_tm(8.0, 65, EXTRAPOLATED).energy()[2]
+    assert ext == pytest.approx(e0, abs=5e-6)
+    # Primitive: tau^2 error, visible at tau = 1/8 and down by ~4 at 1/16.
+    err = [coupled_rotors_tm(8.0, m, PRIMITIVE).energy()[2] - e0 for m in (65, 129)]
+    assert abs(err[0]) > 50 * abs(ext - e0)
+    assert err[0] / err[1] == pytest.approx(4.0, rel=0.1)
+
+
+def test_rotor_pair_transfer_matrix_factorises_without_coupling():
+    """alpha = 0: the pair is two independent single-rotor problems. Only with the
+    primitive action: the extrapolated block weight sum_k c_k exp(-tau a_k (V1 + V2)) is
+    not a product of single-rotor weights."""
+    pair = coupled_rotors_tm(4.0, 33, PRIMITIVE, alpha=0.0)
+    single = dipole_tm(4.0, 33, PRIMITIVE, B=1.0, u=1.0, a=0.5)
+    np.testing.assert_allclose(pair.energy(), 2 * np.array(single.energy()), rtol=1e-10)
+    np.testing.assert_allclose(
+        pair.expectation(pair.z1, pair.center), single.expectation(single.nodes, single.center)
+    )
+
+
+def test_rotor_vector_matrices_are_a_unit_vector_operator():
+    lmax = 8
+    z, p = rotor_vector_matrices(lmax)
+    inner, deeper = lmax**2, (lmax - 1) ** 2  # states with l <= lmax - 1, lmax - 2
+    n_sq = z @ z + 0.5 * (p @ p.T + p.T @ p)
+    np.testing.assert_allclose(n_sq[:inner, :inner], np.eye(inner), atol=1e-14)
+    for a, b in ((z, p), (p, p.T)):  # the components commute
+        np.testing.assert_allclose((a @ b - b @ a)[:deeper, :deeper], 0.0, atol=1e-14)
+
+
+def test_dipolar_rotor_pair_diagonalisation():
+    # Converged in lmax, ground state in total M = 0.
+    a = dipolar_rotor_pair_energies(B=1.0, D=2.0, lmax=8, n_levels=3)
+    b = dipolar_rotor_pair_energies(B=1.0, D=2.0, lmax=12, n_levels=3)
+    np.testing.assert_allclose(a, b, rtol=1e-10)
+    assert dipolar_rotor_pair_energies(B=1.0, D=2.0, lmax=12, total_m=1)[0] > b[0]
+    # Weak coupling: E_0 = -<V^2> / (4 B) with <V^2> = 2 D^2 / 3 over isotropic rotors.
+    d = 1e-2
+    assert dipolar_rotor_pair_energies(B=1.0, D=d, lmax=6)[0] == pytest.approx(
+        -(d**2) / 6, rel=1e-3
+    )
+    # Only the -2 D z1 z2 part: the m1 = m2 = 0 sector of coupled_rotors_m0_energies.
+    lmax = 8
+    z, _ = rotor_vector_matrices(lmax)
+    m0 = [l * l + l for l in range(lmax + 1)]
+    l_sq = np.array([l * (l + 1.0) for l in range(lmax + 1)])
+    h = np.diag(np.add.outer(l_sq, l_sq).ravel()) - 4.0 * np.kron(
+        z[np.ix_(m0, m0)], z[np.ix_(m0, m0)]
+    )
+    assert np.linalg.eigvalsh(h)[0] == pytest.approx(
+        coupled_rotors_m0_energies(B=1.0, alpha=-4.0, field=0.0, lmax=lmax)[0], rel=1e-12
+    )
 
 
 # ------------------------------------------------------------------- AR(1)

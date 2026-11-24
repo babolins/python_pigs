@@ -34,9 +34,16 @@ class Bisection(Move):
         Number of bisection levels ``L >= 1``; a segment is ``2**L`` links long.
     scale
         Multiplier on the natural widths ``bridge_sigma`` (stages 1..L) and
-        ``link_sigma`` (stage 0). Use ``scale >= 1``: below 1 the chain is still exact in
-        the limit but mixes pathologically (see Notes), and step-size tuning never lowers
-        a bisection scale below 1.
+        ``link_sigma`` (stage 0). The default 1 samples the exact free-particle bridge
+        and is the efficient choice. Below 1 the chain is still exact in the limit but
+        mixes pathologically (see Notes); above 1 the acceptance collapses (each of the
+        ``(2**L - 1) d`` widened Gaussians is penalised: in 3D with 3 levels, 0.96 at 1.0
+        and 0.06 at 1.4 for an oscillator). So step-size tuning never changes it
+        (``tuned = False``); the move size is set by ``levels``.
+
+        Choose ``levels`` for your ``tau``: the acceptance falls as the ``2**L`` links of a
+        segment span more imaginary time (in 3D at ``tau = 0.125``, 3 levels are
+        accepted ~15% of the time for an oscillator; at small ``tau``, >90%).
     name
         Label used in statistics (see :class:`~pigs.moves.base.Move`).
 
@@ -138,8 +145,8 @@ class Bisection(Move):
     beads.
     """
 
-    #: Tuning never lowers a bisection scale below 1 (see ``scale``).
-    min_scale = 1.0
+    #: Step-size tuning leaves the scale alone (see ``scale``).
+    tuned = False
 
     def __init__(
         self, dof: str, levels: int = 3, scale: float = 1.0, name: str | None = None

@@ -251,7 +251,8 @@ class Move(ABC):
         Name of the DOF this move acts on: ``"translation"`` or ``"rotation"``.
     scale
         Width multiplier (or absolute width, for rigid moves); finite and > 0. Tuned
-        during :meth:`Simulation.equilibrate` with ``tune=True`` and frozen afterwards.
+        during :meth:`Simulation.equilibrate` with ``tune=True`` (if :attr:`tuned`) and
+        frozen afterwards.
     name
         Label used in statistics; defaults to ``f"{type(self).__name__}({dof})"``.
 
@@ -272,8 +273,9 @@ class Move(ABC):
         self.scale = scale
         self.name = f"{type(self).__name__}({dof})" if name is None else name
 
-    #: Smallest scale step-size tuning may choose (``Simulation.equilibrate``).
-    min_scale: float = 0.0
+    #: Whether ``Simulation.equilibrate(tune=True)`` adjusts this move's scale. ``False``
+    #: for moves whose scale is not a step size (:class:`~pigs.moves.Bisection`).
+    tuned: bool = True
 
     @property
     def n_stages(self) -> int:

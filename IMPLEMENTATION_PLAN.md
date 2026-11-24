@@ -121,7 +121,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 | **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | Done (2026-11-23) |
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | Done (2026-11-24) |
 | **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | Done (2026-11-24) |
-| **M6** | Phase 10 | Physics validation against exact results | |
+| **M6** | Phase 10 | Physics validation against exact results | Done (2026-11-24) |
 | **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** | |
 | **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass | |
 
@@ -1191,7 +1191,8 @@ rule; extend that test as they are written.
   every bead and recompute the cache; `RuntimeWarning` above `1e-10 + 1e-8 max|V|`.
 - **Tuning:** `R = min(20, n)` rounds, `scale *= exp(a - target)`, bounded to
   `[max(min_scale, s0/100), 100 s0]` (`Move.min_scale`, 1 for Bisection); a warning names
-  a move that ends at a bound with its acceptance on the wrong side.
+  a move that ends at a bound with its acceptance on the wrong side. (Changed in Phase 10:
+  Bisection is no longer tuned, see the Phase 10 outcome.)
 - **`PairCorrelation`** is density-normalised (`g -> 1`) only when every dimension is
   periodic; otherwise it is the pair-distance density (legacy normalisation, B13 fixed).
   It rejects N = 1.
@@ -1272,15 +1273,75 @@ replicas is chosen so the target standard error is ≤ 10⁻³·|E₀|.
 | 10.2 | `physics/test_single_dipole.py` | Linear rotor, −u cos θ, several u/B values | $m=0$ transfer matrix (finite τ) and diagonalisation | E; ⟨cos θ⟩; cos θ histogram |
 | 10.3 | `physics/test_coupled_oscillators.py` | 2 coupled 1D oscillators | $E_0=(1+\sqrt{1+2\gamma^2})/2$, and zero variance with the exact Ψ_T | Every E sample is identical |
 | 10.4 | `physics/test_free_rotors.py` | N free rotors, Ψ_T = 1 | E = 0; uniform orientation; $e^{-Bl(l+1)\tau\Delta s}$ correlations | Exact |
-| 10.5 | `physics/test_coupled_rotors.py` (new) | 2 rotors, α cos θ₁ cos θ₂ − u Σ cos θ | Diagonalisation in the $P_lP_{l'}$ basis ($m_1=m_2=0$ sector) | E as β → ∞ |
-| 10.6 | `physics/test_action_convergence.py` | 1D quartic oscillator | Transfer matrix and diagonalisation | Primitive error ∝ τ² (fitted exponent 2 ± 0.2); extrapolated ∝ τ⁶ or better; exponential convergence in β with rate E₁ − E₀ |
-| 10.7 | `physics/test_periodic.py` (new) | Weakly interacting gas in a box, and a slab geometry | Comparison of the two boundary types; free-gas limit E = 0 | Results agree in the free limit; minimum-image links correct |
+| 10.5 | `physics/test_coupled_rotors.py` (new) | 2 rotors, α cos θ₁ cos θ₂ − u Σ cos θ | Two-rotor $m_1=m_2=0$ transfer matrix (finite τ, both actions) and diagonalisation in the $P_lP_{l'}$ basis | E, ⟨cos θ⟩, ⟨cos θ₁ cos θ₂⟩ exact; E as β → ∞ |
+| 10.6 | `physics/test_action_convergence.py` | 1D quartic oscillator | Transfer matrix and diagonalisation | The simulation reproduces the exact finite-τ energy of each action at several τ and β (the orders τ², τ⁶ are asserted on the reference in the fast suite); the primitive error is resolved at coarse τ; convergence in β at rate E₂ − E₀ (a symmetric trial does not overlap the odd first excited state) |
+| 10.7 | `physics/test_periodic.py` (new) | Free gas in a box; a spring-bound pair in a box; the same pair in a slab (periodic x, y, open z, trapped in z) | Free links (any action); Gaussian path of the relative coordinate (and of z) | E = 0, uniform density, g = 1, link correlations $e^{-q^2\lambda\tau s}$; pair and slab E and g(r) exact; minimum image exercised across the box faces |
 | 10.8 | `physics/test_harmonic_cluster.py` (new) | **Interacting:** N = 6 particles in 3D, trap ½mω²x² plus pair term ½k\|x_i − x_j\|² | Normal modes: $E_0=\tfrac d2[\omega+(N-1)\sqrt{\omega^2+Nk/m}]$. The action is quadratic, so the primitive action's Gaussian path covariance is exact at finite τ. | E and the full bead covariance at finite τ, exact; zero variance with the exact Ψ_T. This is the many-partner test of the energy cache and of acceptance updates for every partner, under every move type. |
 | 10.9 | `physics/test_dipolar_rotor_pair.py` (new) | **Interacting:** 2 rotors at fixed separation $\mathbf r\parallel\hat z$, with the full anisotropic dipole term $D(\hat n_1\cdot\hat n_2-3n_{1z}n_{2z})$; positions frozen | Lowest eigenvalue by sparse diagonalisation in the $\lvert l_1m_1\rangle\lvert l_2m_2\rangle$ basis. The total $M$ is conserved, so use $M = 0$, and converge in $l_\max$. | E as β → ∞. This is the first test of a pair term that depends on all orientation components, not just $n_z$. |
 
 **Edge cases across these tests:** β just above convergence; the smallest valid M for
 each action; per-particle masses in a mixture (10.1 with two values of λ, compared with
 the exact per-species E).
+
+### Phase 10 outcome (2026-11-24)
+
+- **No sampling bug found.** 69 slow tests in 9 files compare the full driver
+  (`Simulation`, `equilibrate`, `run`) against exact references. Every finite-τ
+  comparison is exact (`GaussianPath`, transfer matrices), and the β → ∞ limits carry a
+  rigorous bound on the mixed estimator, `0 ≤ E_mix − E₀ ≤ e^{−βΔ}(⟨H⟩_T − E₀)/|c₀|²`, below
+  0.2 of the statistical error. Every file also checks that the same samples reject a
+  plausible wrong reference (λ, B, k, τ or D off by 5%, the other action, no minimum
+  image). Coverage includes:
+  - all three move types and all three cache strategies on a 6-particle interacting
+    cluster, including the bead covariance;
+  - pair trial terms;
+  - per-particle λ and B;
+  - periodic and slab boundaries;
+  - a pair term that depends on every orientation component;
+  - the smallest valid M of each action.
+- **Library change: bisection is not step-size tuned.** Its acceptance collapses above the
+  natural widths (3D, 3 levels: 0.96 at scale 1, 0.06 at 1.4). The tuner therefore
+  oscillated between its floor of 1 and ~1.6 and ended wherever the round count left it. Its
+  "use fewer levels" warning also fired falsely, because it reported the acceptance
+  measured before the final clip. `Move.tuned` (False for `Bisection`) replaces
+  `Move.min_scale`. `equilibrate(tune=True)` leaves bisection scales as given and warns
+  only if a bisection's acceptance during tuning is below
+  `simulation.BISECTION_LOW_ACCEPTANCE = 0.1`.
+- **New references** (fast tests in `tests/helpers/test_reference.py`):
+  - `TransferMatrix.rotor_pair_m0`: two rotors, product grid of the m₁ = m₂ = 0 sector,
+    exact at finite τ for both actions;
+  - `rotor_vector_matrices` and `dipolar_rotor_pair_energies`: Condon–Shortley matrix
+    elements and diagonalisation at fixed total M.
+
+  `tests/helpers/physics.py` holds the shared test systems: pair spring (optionally
+  shifted with a cutoff), Gaussian pair Jastrow, single-axis trap and trial for slabs,
+  `HarmonicCluster` with its exact Ψ_T and `GaussianPath`, and `collect`.
+- **Plan corrections** (the table above is updated):
+  - 10.6: the orders τ², τ⁶ are properties of the action formula, which the reference
+    shares, and the fast suite asserts them. This file checks that the simulation follows
+    the reference at each τ and β. The β rate is E₂ − E₀, not E₁ − E₀: a symmetric trial
+    does not overlap the odd first excited state.
+  - 10.7: replaced by three exactly solvable cases (free gas, spring-bound pair in a box,
+    pair in a slab).
+  - 10.5: uses the exact two-rotor transfer matrix as well as the diagonalisation.
+- **Precision against the 10⁻³ |E₀| target:**
+  - Met for 10.1, 10.3 (finite τ), 10.8 and 10.9. 10.9 meets it only with a fitted
+    three-term Jastrow (`a(n₁z² + n₂z²) + b n₁z n₂z + c n₁·n₂`, c₀² = 0.9994); Ψ_T = 1
+    would need ~10⁸ sweeps.
+  - Missed within the 150 s per-file budget, by a factor 2–5: 10.2 (2.7·10⁻³), 10.5
+    (2.3·10⁻³), 10.6 (1–6·10⁻³) and 10.7 (4–5·10⁻³ of the physical energy, without the
+    spring's constant shift).
+  - These comparisons are exact at finite τ, so the target only sets their sensitivity.
+- **Default schedule:** its fixed 3 levels are accepted rarely at coarse τ (~0.15 at
+  τ = 0.125 in 3D, natural widths). Several tests therefore use 2 levels for efficiency,
+  not correctness. Its rigid move accepts everything when V is nearly flat, so tuning
+  rightly warns at the upper bound (free rotors, a weak field).
+  Decided: no τ-dependent default; choosing move parameters is up to the user, and the
+  caveats are documented (`default_schedule`, `Bisection`, ARCHITECTURE §7).
+- **Run time:** slow suite 9.5 min on a quiet machine, every file ≤ 94 s. Fast suite
+  1485 tests.
+- Numba against C: no hot path changed (the tuning change is Python-level), driver not
+  re-run.
 
 ---
 

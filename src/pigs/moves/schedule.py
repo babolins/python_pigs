@@ -189,7 +189,17 @@ def default_schedule(system: System, grid: TimeGrid) -> MoveSchedule:
       against ``2**L - 1`` for bisection, so rigid moves take about 10% of the work.
 
     Moves keep their default ``scale`` (tune them with
-    ``Simulation.equilibrate(tune=True)``), and ``steps_per_sweep`` is ``None``."""
+    ``Simulation.equilibrate(tune=True)``), and ``steps_per_sweep`` is ``None``.
+
+    Caveats: this is a starting point, not a tuned choice; the move parameters are up to
+    the user. ``L`` does not depend on ``tau``, and the bisection's acceptance falls as a
+    segment of ``2**L`` links spans more imaginary time: for an oscillator in 3D at
+    ``tau = 0.125`` three levels are accepted only ~15% of the time (2 levels do much
+    better), while at small ``tau`` they are accepted >90%. Tuning does not change
+    bisection, so if ``equilibrate(tune=True)`` warns about a bisection, build the schedule
+    yourself with fewer levels. Where the potential is nearly flat (free particles, weak
+    fields) the rigid move is accepted at any scale and tuning warns that its scale hit
+    the upper bound; that is harmless."""
     levels = min(3, grid.max_level)
     pairs: list[tuple[Move, float]] = []
     for dof in ("translation", "rotation"):

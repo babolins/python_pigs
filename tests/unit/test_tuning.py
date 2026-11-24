@@ -7,8 +7,8 @@ Three simulations are built for the whole module (each is shared through ``funct
   good scales. Its path distribution is known exactly (``GaussianPath``).
 * ``free_particle()``: a free particle with a lone ``RigidMove``, which is accepted with
   probability 1 whatever its scale, so the tuning rule can be checked to rounding error.
-* ``stiff_bisection()``: an oscillator where a ``Bisection`` at its floor scale of 1 is
-  accepted less often than the target.
+* ``stiff_bisection()``: an oscillator with a ``Bisection`` at scale 2, where it is
+  almost never accepted.
 
 Each builder compiles once and snapshots the state right after construction; every call
 restores that snapshot (``set_state``, which also restores the scales), so each test starts
@@ -26,6 +26,7 @@ import pigs
 from helpers.harness import SharedSimulation
 from helpers.reference import GaussianPath
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
+from pigs.simulation import BISECTION_LOW_ACCEPTANCE
 
 BETA = 2.0
 M = 9
@@ -214,23 +215,22 @@ def test_always_accepted_move_stops_at_the_upper_bound():
     assert sim.scales[RIGID] == pytest.approx(100 * s1, rel=1e-12)
 
 
-# ------------------------------------------------------------------- bisection floor
+# --------------------------------------------------------------- bisection not tuned
 
 
-def test_bisection_scale_is_floored_at_one():
-    """A stiff oscillator (k = 2): a Bisection at scale 1 is accepted ~0.11 of the time,
-    below the target 0.5, so tuning from scale 2 descends to the floor and stays there: the
-    scale is exactly 1.0, a ``UserWarning`` names the move and suggests fewer levels, and the
-    acceptance in production really is below the target. Without the floor the scale would
-    keep falling towards s0 / 100 = 0.02."""
+def test_bisection_scale_is_not_tuned():
+    """A bisection's scale is not a step size (scale 1 is the exact free bridge; wider
+    bridges collapse the acceptance), so tuning leaves it alone: started at 2 it stays
+    exactly 2. Its acceptance there is ~0 (0.11 at scale 1), below
+    ``BISECTION_LOW_ACCEPTANCE``, so a ``UserWarning`` names the move and suggests fewer
+    levels. The old tuner drove the scale to its floor of 1 instead."""
     sim = stiff_bisection()
     assert sim.scales[BISECTION] == 2.0
     with pytest.warns(UserWarning, match=re.escape(BISECTION)) as record:
         sim.equilibrate(400, tune=True)
-    assert sim.scales[BISECTION] == 1.0
+    assert sim.scales[BISECTION] == 2.0
     assert any("levels" in str(w.message) for w in record)
-    a = production_acceptance(sim, 3000)[BISECTION]
-    assert a < 0.4  # guessed: the measured value is ~0.11, the target 0.5
+    assert production_acceptance(sim, 3000)[BISECTION] < BISECTION_LOW_ACCEPTANCE
 
 
 # ---------------------------------------------------------------------------- physics

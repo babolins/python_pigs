@@ -52,6 +52,10 @@ from pigs.trial.kernels import TrialKernels
 _RNG_OWNERS: weakref.WeakValueDictionary[int, Simulation] = weakref.WeakValueDictionary()
 _RNG_OWNERS_LOCK = threading.Lock()
 
+#: ``equilibrate(tune=True)`` warns about a bisection accepted less often than this (its
+#: scale is not tuned; fewer levels would raise it).
+BISECTION_LOW_ACCEPTANCE = 0.1
+
 
 @dataclass(frozen=True)
 class BlockResult:
@@ -287,21 +291,25 @@ class Simulation:
 
         With ``tune=True`` the sweeps are split into ``R = min(20, n_sweeps)`` rounds of
         consecutive sweeps, as equal as possible (the first ``n_sweeps % R`` rounds have
-        one sweep more). After each round, every move with at least one attempt in that
-        round updates its scale from its acceptance ``a`` in the round (accepted
-        attempts / attempts; for bisection, attempts accepted at every stage)::
+        one sweep more). After each round, every tuned move (``move.tuned``: all but
+        :class:`~pigs.moves.Bisection`) with at least one attempt in that round updates
+        its scale from its acceptance ``a`` in the round (accepted attempts / attempts)::
 
             scale = clip(scale * exp(a - target_acceptance), lo, hi)
 
-        with ``lo = max(move.min_scale, s0 / 100)`` and ``hi = 100 * s0``, ``s0`` being
-        the move's scale when ``equilibrate`` was called. A wider proposal is accepted
-        less often for every move, so this moves the acceptance towards the target. The
-        scales are then frozen: only another ``equilibrate(tune=True)`` changes them
-        (adapting during production would break detailed balance). For every move whose
-        final scale is at ``lo`` with its last-round acceptance below the target, or at
-        ``hi`` with it above, a ``UserWarning`` names the move, the acceptance and the
-        bound (for a :class:`~pigs.moves.Bisection` at its floor of 1, suggest fewer
-        ``levels``).
+        with ``lo = s0 / 100`` and ``hi = 100 * s0``, ``s0`` being the move's scale when
+        ``equilibrate`` was called. A wider proposal is accepted less often for every
+        move, so this moves the acceptance towards the target. The scales are then
+        frozen: only another ``equilibrate(tune=True)`` changes them (adapting during
+        production would break detailed balance). For every tuned move whose final scale
+        is at ``lo`` with its last-round acceptance below the target, or at ``hi`` with it
+        above, a ``UserWarning`` names the move, the acceptance and the bound.
+
+        A bisection keeps its scale (its natural widths are the efficient choice; the
+        move size is set by ``levels``). If its acceptance over all the sweeps of this
+        call (attempts accepted at every stage) is below
+        :data:`BISECTION_LOW_ACCEPTANCE`, a ``UserWarning`` names it and suggests fewer
+        ``levels``.
 
         Raises
         ------
@@ -315,9 +323,10 @@ class Simulation:
         if not 0.0 < target_acceptance < 1.0:
             raise ValueError(f"target_acceptance must be in (0, 1), got {target_acceptance}")
         moves = self.schedule.moves
+        tuned = np.array([m.tuned for m in moves], dtype=bool)
         s0 = self._scales.copy()
-        lo = np.array([max(m.min_scale, s / 100.0) for m, s in zip(moves, s0, strict=True)])
-        hi = 100.0 * s0
+        lo, hi = s0 / 100.0, 100.0 * s0
+        start = self._counts[:, [ATTEMPTS, ACCEPTS]].copy()
         # Without tuning, all sweeps form one round and nothing is updated.
         n_rounds = min(20, n_sweeps) if tune else min(1, n_sweeps)
         last = np.full(len(moves), np.nan)  # acceptance in the last round with attempts
@@ -327,7 +336,7 @@ class Simulation:
                 self.sweep()
             if tune:
                 attempts, accepts = (self._counts[:, [ATTEMPTS, ACCEPTS]] - before).T
-                seen = attempts > 0
+                seen = (attempts > 0) & tuned
                 last[seen] = accepts[seen] / attempts[seen]
                 self._scales[seen] = np.clip(
                     self._scales[seen] * np.exp(last[seen] - target_acceptance),
@@ -335,15 +344,32 @@ class Simulation:
                     hi[seen],
                 )
         if tune:
-            self._warn_at_tuning_bounds(last, lo, hi, target_acceptance)
+            attempts, accepts = (self._counts[:, [ATTEMPTS, ACCEPTS]] - start).T
+            self._warn_after_tuning(last, lo, hi, target_acceptance, attempts, accepts)
         self._counts[...] = 0
 
-    def _warn_at_tuning_bounds(
-        self, last: np.ndarray, lo: np.ndarray, hi: np.ndarray, target: float
+    def _warn_after_tuning(
+        self,
+        last: np.ndarray,
+        lo: np.ndarray,
+        hi: np.ndarray,
+        target: float,
+        attempts: np.ndarray,
+        accepts: np.ndarray,
     ) -> None:
-        """One ``UserWarning`` per move whose tuned scale is stuck at a bound with its
-        last-round acceptance on the wrong side of the target."""
+        """One ``UserWarning`` per tuned move whose scale is stuck at a bound with its
+        last-round acceptance on the wrong side of the target, and per bisection whose
+        acceptance during tuning was below :data:`BISECTION_LOW_ACCEPTANCE`."""
         for i, move in enumerate(self.schedule.moves):
+            if not move.tuned:
+                a = accepts[i] / attempts[i] if attempts[i] else np.nan
+                if isinstance(move, Bisection) and a < BISECTION_LOW_ACCEPTANCE:
+                    warnings.warn(
+                        f"{move.name}: acceptance {a:.3f} during tuning. Use fewer levels.",
+                        UserWarning,
+                        stacklevel=3,  # the caller of equilibrate
+                    )
+                continue
             a, scale = last[i], self._scales[i]
             if scale <= lo[i] and a < target:
                 bound, kind = lo[i], "lower"
@@ -351,10 +377,9 @@ class Simulation:
                 bound, kind = hi[i], "upper"
             else:
                 continue
-            hint = " Use fewer levels." if isinstance(move, Bisection) and bound == 1.0 else ""
             warnings.warn(
                 f"{move.name}: acceptance {a:.3f} (target {target}) with the scale "
-                f"at its {kind} bound {bound:g}.{hint}",
+                f"at its {kind} bound {bound:g}.",
                 UserWarning,
                 stacklevel=3,  # the caller of equilibrate
             )

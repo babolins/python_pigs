@@ -251,6 +251,10 @@ class TransferMatrix:
     weights don't occur in practice).
     """
 
+    #: Node coordinates of the two rotors, set only by :meth:`rotor_pair_m0`.
+    z1: np.ndarray
+    z2: np.ndarray
+
     def __init__(
         self,
         nodes: np.ndarray,
@@ -372,6 +376,52 @@ class TransferMatrix:
             n_slices=n_slices,
             action=action,
         )
+
+    @classmethod
+    def rotor_pair_m0(
+        cls,
+        *,
+        B: float,
+        potential: Callable[[np.ndarray, np.ndarray], np.ndarray],
+        log_psi: Callable[[np.ndarray, np.ndarray], np.ndarray],
+        local_energy: Callable[[np.ndarray, np.ndarray], np.ndarray],
+        beta: float,
+        n_slices: int,
+        action: ActionBlock,
+        n_nodes: int | None = None,
+    ) -> TransferMatrix:
+        """Two linear rotors whose potential and trial depend only on ``(z1, z2)``.
+
+        Integrating over both azimuths gives the ``m1 = m2 = 0`` sector: the link kernel
+        is the product of two :func:`rotor_kernel_m0`, on the product of two
+        Gauss–Legendre rules. A bead is a node pair, flattened ``z1``-major; the callables
+        receive the flattened ``z1`` and ``z2`` (also kept as the attributes ``z1`` and
+        ``z2``, and ``nodes`` is ``z1``). The kernel is dense, ``n_nodes**4`` entries, so
+        ``n_nodes`` defaults to the smallest accurate value, ``lmax + 16``.
+        """
+        _check_slices(n_slices, action)
+        b_tau = B * beta / (n_slices - 1)
+        lmax = rotor_lmax(b_tau)
+        if n_nodes is None:
+            n_nodes = lmax + 16
+        if n_nodes < lmax + 16:
+            raise ValueError(f"n_nodes must be >= {lmax + 16} to resolve the kernel (lmax={lmax})")
+        z, w = np.polynomial.legendre.leggauss(n_nodes)
+        k1 = rotor_kernel_m0(z, b_tau, lmax)
+        z1, z2 = (a.ravel() for a in np.meshgrid(z, z, indexing="ij"))
+        tm = cls(
+            z1,
+            np.outer(w, w).ravel(),
+            np.kron(k1, k1),
+            potential(z1, z2),
+            log_psi(z1, z2),
+            local_energy(z1, z2),
+            beta=beta,
+            n_slices=n_slices,
+            action=action,
+        )
+        tm.z1, tm.z2 = z1, z2
+        return tm
 
     # ------------------------------------------------------------ sweeps
 
@@ -566,6 +616,66 @@ def coupled_rotors_m0_energies(*, B: float, alpha: float, field: float, lmax: in
         - field * (np.kron(z, one) + np.kron(one, z))
     )
     return linalg.eigh(h, eigvals_only=True)
+
+
+def rotor_vector_matrices(lmax: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(Z, P)``: matrices of ``n_z = cos theta`` and ``n_+ = n_x + i n_y`` in the
+    spherical harmonics ``|l m>`` with ``l <= lmax`` (Condon–Shortley phases), index
+    ``l^2 + l + m``. Both are real, ``n_- = P.T``, and the basis is truncated, so products
+    are exact only on states with ``l <= lmax - 1``."""
+    n = (lmax + 1) ** 2
+
+    def idx(l: int, m: int) -> int:
+        return l * l + l + m
+
+    z = np.zeros((n, n))
+    p = np.zeros((n, n))
+    for l in range(lmax + 1):
+        for m in range(-l, l + 1):
+            if l < lmax:
+                z[idx(l + 1, m), idx(l, m)] = np.sqrt(
+                    ((l + 1) ** 2 - m**2) / ((2 * l + 1) * (2 * l + 3))
+                )
+                p[idx(l + 1, m + 1), idx(l, m)] = -np.sqrt(
+                    (l + m + 1) * (l + m + 2) / ((2 * l + 1) * (2 * l + 3))
+                )
+            if l > 0 and m + 1 <= l - 1:
+                p[idx(l - 1, m + 1), idx(l, m)] = np.sqrt(
+                    (l - m) * (l - m - 1) / ((2 * l - 1) * (2 * l + 1))
+                )
+    return z + z.T, p
+
+
+def dipolar_rotor_pair_energies(
+    *, B: float, D: float, lmax: int, total_m: int = 0, n_levels: int = 1
+) -> np.ndarray:
+    """Lowest ``n_levels`` eigenvalues of ``B (L1^2 + L2^2) + D (n1.n2 - 3 n1z n2z)``,
+    two linear rotors whose separation is along ``z`` (``DipoleDipole`` with
+    ``D = C / (4 pi r^3)``), in the sector of total ``m1 + m2 = total_m`` (conserved:
+    the coupling is symmetric about ``z``), basis ``l1, l2 <= lmax``, ascending.
+
+    Uses ``n1.n2 - 3 n1z n2z = (n1+ n2- + n1- n2+) / 2 - 2 n1z n2z``.
+    """
+    z, p = rotor_vector_matrices(lmax)
+    lm = [(l, m) for l in range(lmax + 1) for m in range(-l, l + 1)]
+    sector = np.array(
+        [
+            (i, j)
+            for i, (_, m1) in enumerate(lm)
+            for j, (_, m2) in enumerate(lm)
+            if m1 + m2 == total_m
+        ]
+    )
+    a, b = sector[:, 0], sector[:, 1]
+
+    def pair(x: np.ndarray, y: np.ndarray) -> np.ndarray:  # (x ⊗ y) restricted to the sector
+        return x[np.ix_(a, a)] * y[np.ix_(b, b)]
+
+    l_sq = np.array([l * (l + 1.0) for l, _ in lm])
+    h = np.diag(B * (l_sq[a] + l_sq[b])) + D * (
+        0.5 * (pair(p, p.T) + pair(p.T, p)) - 2.0 * pair(z, z)
+    )
+    return linalg.eigh(h, eigvals_only=True, subset_by_index=[0, n_levels - 1])
 
 
 # ----------------------------------------------------------------- 1D grids

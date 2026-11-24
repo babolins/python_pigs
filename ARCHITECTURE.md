@@ -566,7 +566,10 @@ rotations.
   histograms are optional.
 - **Step-size tuning** only happens during `equilibrate(tune=True)`. Each move's `scale`
   is adjusted towards a target acceptance and then frozen, because tuning during
-  production would break detailed balance.
+  production would break detailed balance. Bisection is not tuned: its natural widths
+  (scale 1, the exact free bridge) are the efficient choice and wider bridges collapse
+  the acceptance, so its move size is set by `levels`; tuning only warns if its
+  acceptance is very low.
 
 ### 6.5 Potentials: `pigs/potentials/`
 
@@ -729,6 +732,9 @@ sim.set_state(state)  # exact restart (A7)
   configured simulation and lists what differs.
 - `sweep()` and `step(n)` are exposed for custom drivers.
 - Unless `moves` is given, `Simulation` builds a default schedule from the DOFs present.
+  It is a starting point: its bisection uses 3 levels whatever τ is, which is accepted
+  rarely at coarse τ (~15% at τ = 0.125 in 3D), and tuning does not change bisection.
+  Choosing the moves for a production run is up to the user.
 
 ---
 
