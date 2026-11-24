@@ -4,6 +4,8 @@ Units: hbar = 1 and lambda = hbar^2 / 2m, so the harmonic oscillator V = k x^2 /
 omega = sqrt(2 lambda k).
 """
 
+import time
+
 import numpy as np
 import pytest
 
@@ -466,3 +468,210 @@ def test_ar1_series_is_stationary_with_unit_variance(rng):
         assert abs(var - 1.0) < z * np.sqrt(2.0 / x.shape[1])
     lag1 = x[10] * x[11]
     assert abs(lag1.mean() - rho) < z * lag1.std() / np.sqrt(lag1.size)
+
+
+# ------------------------------------------------------ product grids (step 11.1)
+
+
+def oscillator_rotor_tm(
+    beta, n_slices, action, *, k=1.0, g=0.5, u=1.0, alpha=0.4, a=0.5, B=1.0, **grid
+):
+    """One particle with a 1D translation and a rotor: V = k x^2 / 2 - g x z - u z, trial
+    exp(-alpha x^2 + a z) (GaussianTrial times FieldAlignedRotorTrial)."""
+
+    def potential(x, z):
+        return 0.5 * k * x * x - g * x * z - u * z
+
+    def local(x, z):
+        kin_x = LAM * (2 * alpha - 4 * alpha**2 * x * x)
+        kin_z = B * (2 * a * z - a * a * (1 - z * z))
+        return kin_x + kin_z + potential(x, z)
+
+    return TransferMatrix.translation_rotor_m0(
+        lam=LAM,
+        B=B,
+        potential=potential,
+        log_psi=lambda x, z: -alpha * x * x + a * z,
+        local_energy=local,
+        beta=beta,
+        n_slices=n_slices,
+        action=action,
+        **grid,
+    )
+
+
+def rotor_chain_tm(beta, n_slices, action, alpha, *, B=1.0, u=1.0, a=0.5, n_nodes=None):
+    """``len(alpha)`` rotors, V = sum_{i<j} alpha_ij z_i z_j - u sum_i z_i, trial
+    exp(a sum_i z_i)."""
+    alpha = np.triu(np.asarray(alpha, dtype=float), 1)
+
+    def potential(z):
+        return np.einsum("ij,in,jn->n", alpha, z, z) - u * z.sum(0)
+
+    def local(z):
+        return (B * (2 * a * z - a * a * (1 - z * z))).sum(0) + potential(z)
+
+    return TransferMatrix.rotors_m0(
+        len(alpha),
+        B=B,
+        potential=potential,
+        log_psi=lambda z: a * z.sum(0),
+        local_energy=local,
+        beta=beta,
+        n_slices=n_slices,
+        action=action,
+        n_nodes=n_nodes,
+    )
+
+
+def regrouped(tm, kernel):
+    """The same problem as ``tm`` with the link kernel given differently."""
+    return TransferMatrix(
+        tm.weights,
+        kernel,
+        tm.potential,
+        np.log(tm.psi),
+        tm.local_energy,
+        beta=tm.beta,
+        n_slices=tm.n_slices,
+        action=tm.action,
+    )
+
+
+def assert_same_chain(a, b, f, g, rtol=1e-10):
+    np.testing.assert_allclose(a.energy(), b.energy(), rtol=rtol)
+    for s in (0, 1, a.center, a.n_slices - 1):
+        np.testing.assert_allclose(a.marginal(s), b.marginal(s), rtol=rtol, atol=1e-16)
+    assert a.correlation(f, g, 0, a.center) == pytest.approx(
+        b.correlation(f, g, 0, b.center), rel=rtol
+    )
+
+
+@pytest.mark.parametrize("action", [PRIMITIVE, EXTRAPOLATED], ids=lambda a: a.name)
+def test_factored_kernel_matches_dense_kron(action):
+    """Factors of different sizes (x grid, rotor nodes) applied one at a time give the
+    same chain as the dense Kronecker product."""
+    tm = oscillator_rotor_tm(2.0, 9, action, x_max=6.5, n_grid=53)
+    kx, kz = tm.kernel
+    assert kx.shape[0] != kz.shape[0]
+    assert_same_chain(tm, regrouped(tm, np.kron(kx, kz)), tm.x, tm.z)
+
+
+def test_three_factor_kernel_matches_regrouped_factors():
+    """Three rotor factors against the same kernel grouped as (k, k ⊗ k)."""
+    tm = rotor_chain_tm(2.0, 9, EXTRAPOLATED, [[0, 1.0, -0.5], [0, 0, 0.7], [0, 0, 0]])
+    k = tm.kernel[0]
+    assert len(tm.kernel) == 3
+    assert_same_chain(tm, regrouped(tm, (k, np.kron(k, k))), tm.z[0], tm.z[2])
+
+
+def test_product_grid_factorises_without_coupling():
+    """g = 0: translation and rotor are independent, so (primitive action only) the
+    energies add and the marginals are the single-DOF ones on the same grids."""
+    tm = oscillator_rotor_tm(4.0, 33, PRIMITIVE, g=0.0, x_max=6.0)
+    n_x, n_z = tm.shape
+    trans = TransferMatrix.translation_1d(
+        lam=LAM,
+        potential=lambda x: 0.5 * x * x,
+        log_psi=lambda x: -0.4 * x * x,
+        local_energy=lambda x: LAM * (2 * 0.4 - 4 * 0.4**2 * x * x) + 0.5 * x * x,
+        beta=4.0,
+        n_slices=33,
+        action=PRIMITIVE,
+        x_max=6.0,
+        n_grid=n_x,
+    )
+    rotor = dipole_tm(4.0, 33, PRIMITIVE, u=1.0, a=0.5, n_nodes=n_z)
+    np.testing.assert_allclose(
+        tm.energy(), np.add(trans.energy(), rotor.energy()), rtol=1e-10, atol=1e-12
+    )
+    c = tm.center
+    assert tm.expectation(tm.x**2, c) == pytest.approx(trans.expectation(trans.nodes**2, c))
+    assert tm.expectation(tm.z, c) == pytest.approx(rotor.expectation(rotor.nodes, c))
+    assert tm.correlation(tm.x**2, tm.z, 0, c) == pytest.approx(
+        trans.expectation(trans.nodes**2, 0) * rotor.expectation(rotor.nodes, c)
+    )
+
+
+def test_rotor_product_factorises_without_coupling():
+    tm = rotor_chain_tm(2.0, 17, PRIMITIVE, np.zeros((3, 3)))
+    single = dipole_tm(2.0, 17, PRIMITIVE, u=1.0, a=0.5, n_nodes=tm.shape[0])
+    np.testing.assert_allclose(tm.energy(), 3 * np.array(single.energy()), rtol=1e-10)
+    for i in range(3):
+        assert tm.expectation(tm.z[i], tm.center) == pytest.approx(
+            single.expectation(single.nodes, single.center), rel=1e-10
+        )
+
+
+@pytest.mark.parametrize(
+    ("action", "n_slices", "expected"),
+    [
+        # Values from the dense np.kron kernel, before step 11.1.
+        (
+            EXTRAPOLATED,
+            17,
+            (
+                -0.45904644067620015,
+                0.19551047411352623,
+                -0.2635359665626739,
+                0.23886349245846014,
+                0.05317598837524677,
+            ),
+        ),
+        (
+            PRIMITIVE,
+            9,
+            (
+                -0.467665701409162,
+                0.2035539169264663,
+                -0.26411178448269573,
+                0.2421090709212463,
+                0.05424134334449034,
+            ),
+        ),
+    ],
+    ids=["extrapolated", "primitive"],
+)
+def test_rotor_pair_results_unchanged(action, n_slices, expected):
+    tm = coupled_rotors_tm(2.0, n_slices, action)
+    got = [
+        *tm.energy(),
+        tm.expectation(tm.z1, tm.center),
+        tm.correlation(tm.z1, tm.z2, 0, tm.center),
+    ]
+    np.testing.assert_allclose(got, expected, rtol=1e-11)
+
+
+def test_product_grid_is_converged():
+    base = oscillator_rotor_tm(4.0, 33, EXTRAPOLATED)
+    n_x, n_z = base.shape
+    finer = oscillator_rotor_tm(4.0, 33, EXTRAPOLATED, x_max=9.0, n_grid=2 * n_x, n_nodes=2 * n_z)
+    np.testing.assert_allclose(base.energy(), finer.energy(), rtol=1e-9)
+    xz = [tm.expectation(tm.x * tm.z, tm.center) for tm in (base, finer)]
+    assert xz[0] == pytest.approx(xz[1], rel=1e-9)
+    assert abs(xz[0]) > 0.05  # the coupling is visible
+
+
+def test_product_grid_rejects_unconverged_grids():
+    with pytest.raises(ValueError, match="too coarse"):
+        oscillator_rotor_tm(4.0, 33, PRIMITIVE, n_grid=20)
+    with pytest.raises(ValueError, match="too narrow"):
+        oscillator_rotor_tm(4.0, 33, PRIMITIVE, x_max=2.0)
+    with pytest.raises(ValueError, match="n_nodes"):
+        oscillator_rotor_tm(4.0, 33, PRIMITIVE, n_nodes=10)
+    with pytest.raises(ValueError, match="n_nodes"):
+        rotor_chain_tm(4.0, 33, PRIMITIVE, np.zeros((3, 3)), n_nodes=10)
+
+
+def test_four_rotor_reference_is_fast():
+    """The step 11.3 reference size: 4 coupled rotors at B tau = 1/8 (34^4 ≈ 1.3e6 states),
+    energy and the centre marginal within a few seconds."""
+    alpha = [[0, 0.6, -0.4, 0.3], [0, 0, 0.5, -0.2], [0, 0, 0, 0.4], [0, 0, 0, 0]]
+    start = time.perf_counter()
+    tm = rotor_chain_tm(1.0, 9, EXTRAPOLATED, alpha)
+    tm.energy()
+    p = tm.marginal(tm.center)
+    elapsed = time.perf_counter() - start
+    assert tm.shape == (34,) * 4
+    assert p.sum() == pytest.approx(1.0)
+    assert elapsed < 20.0, elapsed  # a few seconds on the dev machine; generous for CI

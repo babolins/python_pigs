@@ -20,9 +20,10 @@ Contents:
 - :class:`GaussianPath`: closed-form precision/covariance of the path for a quadratic
   potential and Gaussian trial with the primitive action (any M, tau, any number of
   coupled coordinates).
-- :class:`TransferMatrix`: 1D translations on a uniform grid, or a linear rotor in the
+- :class:`TransferMatrix`: 1D translations on a uniform grid, linear rotors in the
   ``m = 0`` sector (potential and trial depending only on ``z = cos theta``) on
-  Gauss–Legendre nodes; both actions.
+  Gauss–Legendre nodes, and product grids of these (a translation times a rotor, ``n``
+  rotors), whose link kernel is applied one factor at a time; both actions.
 - :func:`extrapolated_log_weight_exact`: the extrapolated action's ``sum_blocks ln w`` in
   high-precision decimal arithmetic, free of overflow and cancellation.
 - :func:`free_rotor_correlation`: ``<P_l(u_s . u_s')>`` for free rotors.
@@ -234,32 +235,40 @@ class TransferMatrix:
     """Exact finite-tau marginals of the discrete path density on a quadrature grid.
 
     Every action here factorises over beads within a block, so marginals, correlations and
-    ``E_mix`` are matrix products. Build one with :meth:`translation_1d` or
-    :meth:`rotor_m0`; the generic constructor takes the quadrature directly.
+    ``E_mix`` are matrix products. Build one with :meth:`translation_1d`, :meth:`rotor_m0`,
+    :meth:`translation_rotor_m0` or :meth:`rotors_m0`; the generic constructor takes the
+    quadrature directly.
 
     Parameters
     ----------
-    nodes, weights
-        Quadrature nodes and weights for one bead.
+    weights
+        Quadrature weight of each bead state.
     kernel
-        Symmetric free link ``rho(x_i, x_j; tau)`` (any constant factor).
+        Symmetric free link ``rho(x_i, x_j; tau)`` (any constant factor): a dense matrix, or
+        a tuple of symmetric factor matrices ``(K_1, ..., K_d)`` for a product grid. Then
+        the link is ``K_1 ⊗ ... ⊗ K_d``, applied one factor at a time, and a bead state
+        is the C-order flattening of the grid shape ``(n_1, ..., n_d)``.
     potential, log_psi, local_energy
-        ``V``, ``ln Psi_T`` and ``E_L`` evaluated at the nodes.
+        ``V``, ``ln Psi_T`` and ``E_L`` at each bead state.
 
     With the extrapolated action the block weight can be negative for some configurations;
     the reference uses the signed weight (which is what ``pigs`` samples whenever negative
     weights don't occur in practice).
     """
 
-    #: Node coordinates of the two rotors, set only by :meth:`rotor_pair_m0`.
+    #: Coordinate of each bead state, set by the builders: ``nodes`` (one DOF), ``x`` and
+    #: ``z`` (:meth:`translation_rotor_m0`), ``z`` of shape ``(n_rotors, n_states)``
+    #: (:meth:`rotors_m0`), ``z1`` and ``z2`` (:meth:`rotor_pair_m0`).
+    nodes: np.ndarray
+    x: np.ndarray
+    z: np.ndarray
     z1: np.ndarray
     z2: np.ndarray
 
     def __init__(
         self,
-        nodes: np.ndarray,
         weights: np.ndarray,
-        kernel: np.ndarray,
+        kernel: np.ndarray | tuple[np.ndarray, ...],
         potential: np.ndarray,
         log_psi: np.ndarray,
         local_energy: np.ndarray,
@@ -269,24 +278,35 @@ class TransferMatrix:
         action: ActionBlock,
     ) -> None:
         _check_slices(n_slices, action)
-        self.nodes = np.asarray(nodes, dtype=float)
+        factors = (kernel,) if isinstance(kernel, np.ndarray) else kernel
+        self.kernel = tuple(np.asarray(k, dtype=float) for k in factors)
+        self.shape = tuple(k.shape[0] for k in self.kernel)
         self.weights = np.asarray(weights, dtype=float)
-        self.kernel = np.asarray(kernel, dtype=float)
         self.potential = np.asarray(potential, dtype=float)
         self.local_energy = np.asarray(local_energy, dtype=float)
         log_psi = np.asarray(log_psi, dtype=float)
         self.psi = np.exp(log_psi - log_psi.max())
+        if self.weights.shape != (int(np.prod(self.shape)),):
+            raise ValueError(f"weights must have one entry per state of the grid {self.shape}")
         self.beta = float(beta)
         self.n_slices = n_slices
         self.tau = self.beta / (n_slices - 1)
         self.center = (n_slices - 1) // 2
         self.action = action
         self.n_blocks = (n_slices - 1) // action.links
-        # diag[k][j] = exp(-tau a_kj V) for term k at block position j.
+        # diag[k][j] = exp(-tau a_kj V) for term k at block position j (shared between
+        # equal a_kj: product grids are large).
         self._coef = np.array([c for c, _ in action.terms])
-        self._diag = np.array(
-            [[np.exp(-self.tau * aj * self.potential) for aj in a] for _, a in action.terms]
-        )
+        exp = {aj: np.exp(-self.tau * aj * self.potential) for _, a in action.terms for aj in a}
+        self._diag = [[exp[aj] for aj in a] for _, a in action.terms]
+
+    def _link(self, vec: np.ndarray) -> np.ndarray:
+        """``vec`` times the (symmetric) link kernel, one factor at a time: each step
+        contracts the leading grid axis and moves it to the end, so after all factors
+        the axes are back in order."""
+        for k in self.kernel:
+            vec = (k @ vec.reshape(k.shape[0], -1)).T.reshape(-1)
+        return vec
 
     # ----------------------------------------------------------- builders
 
@@ -312,21 +332,9 @@ class TransferMatrix:
         1e-12 of its peak at any slice).
         """
         _check_slices(n_slices, action)
-        tau = beta / (n_slices - 1)
-        width = np.sqrt(2.0 * lam * tau)
-        if n_grid is None:
-            n_grid = int(np.ceil(2 * x_max / (width / 3))) + 1
-        x = np.linspace(-x_max, x_max, n_grid)
-        h = x[1] - x[0]
-        if h > _SPACING_PER_WIDTH * width:
-            raise ValueError(
-                f"grid spacing {h:.3g} too coarse for the link width {width:.3g}: use "
-                f"n_grid >= {int(np.ceil(2 * x_max / (_SPACING_PER_WIDTH * width))) + 1}"
-            )
-        kernel = np.exp(-((x[:, None] - x[None, :]) ** 2) / (4.0 * lam * tau))
+        x, h, kernel = _translation_grid(lam, beta / (n_slices - 1), x_max, n_grid)
         tm = cls(
-            x,
-            np.full(n_grid, h),
+            np.full(x.size, h),
             kernel,
             potential(x),
             log_psi(x),
@@ -335,7 +343,8 @@ class TransferMatrix:
             n_slices=n_slices,
             action=action,
         )
-        tm._check_range()
+        tm.nodes = x
+        tm._check_range(x)
         return tm
 
     @classmethod
@@ -354,21 +363,17 @@ class TransferMatrix:
         """One linear rotor whose potential and trial depend only on ``z = cos theta``.
 
         Integrating each link over the relative azimuth gives the ``m = 0`` kernel
-        (:func:`rotor_kernel_m0`) on the measure ``dz``, evaluated on Gauss–Legendre nodes.
-        The callables receive ``z``.
+        (:func:`rotor_kernel_m0`) on the measure ``dz``, evaluated on Gauss–Legendre nodes
+        (``n_nodes`` defaults to ``2 lmax + 32``). The callables receive ``z``.
         """
         _check_slices(n_slices, action)
         b_tau = B * beta / (n_slices - 1)
-        lmax = rotor_lmax(b_tau)
         if n_nodes is None:
-            n_nodes = 2 * lmax + 32
-        if n_nodes < lmax + 16:
-            raise ValueError(f"n_nodes must be >= {lmax + 16} to resolve the kernel (lmax={lmax})")
-        z, w = np.polynomial.legendre.leggauss(n_nodes)
-        return cls(
-            z,
+            n_nodes = 2 * rotor_lmax(b_tau) + 32
+        z, w, kernel = _rotor_grid(b_tau, n_nodes)
+        tm = cls(
             w,
-            rotor_kernel_m0(z, b_tau, lmax),
+            kernel,
             potential(z),
             log_psi(z),
             local_energy(z),
@@ -376,6 +381,91 @@ class TransferMatrix:
             n_slices=n_slices,
             action=action,
         )
+        tm.nodes = z
+        return tm
+
+    @classmethod
+    def translation_rotor_m0(
+        cls,
+        *,
+        lam: float,
+        B: float,
+        potential: Callable[[np.ndarray, np.ndarray], np.ndarray],
+        log_psi: Callable[[np.ndarray, np.ndarray], np.ndarray],
+        local_energy: Callable[[np.ndarray, np.ndarray], np.ndarray],
+        beta: float,
+        n_slices: int,
+        action: ActionBlock,
+        x_max: float = 8.0,
+        n_grid: int | None = None,
+        n_nodes: int | None = None,
+    ) -> TransferMatrix:
+        """One particle with a 1D translation ``x`` and a linear rotor, the potential and
+        trial depending only on ``(x, z = cos theta)``.
+
+        The product of the :meth:`translation_1d` grid and the :meth:`rotor_m0` nodes
+        (``n_nodes`` defaults to ``lmax + 16``), flattened ``x``-major; the callables
+        receive the flattened ``x`` and ``z``, which are kept as the attributes ``x`` and
+        ``z``. Raises ``ValueError`` for grids that are too coarse or narrow, as
+        :meth:`translation_1d`.
+        """
+        _check_slices(n_slices, action)
+        tau = beta / (n_slices - 1)
+        x1, h, kx = _translation_grid(lam, tau, x_max, n_grid)
+        z1, w, kz = _rotor_grid(B * tau, n_nodes)
+        x, z = (a.ravel() for a in np.meshgrid(x1, z1, indexing="ij"))
+        tm = cls(
+            h * np.tile(w, x1.size),
+            (kx, kz),
+            potential(x, z),
+            log_psi(x, z),
+            local_energy(x, z),
+            beta=beta,
+            n_slices=n_slices,
+            action=action,
+        )
+        tm.x, tm.z = x, z
+        tm._check_range(x1)
+        return tm
+
+    @classmethod
+    def rotors_m0(
+        cls,
+        n_rotors: int,
+        *,
+        B: float,
+        potential: Callable[[np.ndarray], np.ndarray],
+        log_psi: Callable[[np.ndarray], np.ndarray],
+        local_energy: Callable[[np.ndarray], np.ndarray],
+        beta: float,
+        n_slices: int,
+        action: ActionBlock,
+        n_nodes: int | None = None,
+    ) -> TransferMatrix:
+        """``n_rotors`` linear rotors whose potential and trial depend only on their
+        ``z_i = cos theta_i``: the ``m_1 = ... = m_n = 0`` sector.
+
+        The link is the product of ``n_rotors`` :func:`rotor_kernel_m0` factors on the
+        product of Gauss–Legendre rules (``n_nodes`` per rotor, default ``lmax + 16``, the
+        smallest accurate value: there are ``n_nodes ** n_rotors`` states). The callables
+        receive ``z`` of shape ``(n_rotors, n_states)``, also kept as the attribute ``z``.
+        """
+        _check_slices(n_slices, action)
+        z1, w1, k1 = _rotor_grid(B * beta / (n_slices - 1), n_nodes)
+        z = np.stack([a.ravel() for a in np.meshgrid(*[z1] * n_rotors, indexing="ij")])
+        w = np.prod(np.meshgrid(*[w1] * n_rotors, indexing="ij"), axis=0).ravel()
+        tm = cls(
+            w,
+            (k1,) * n_rotors,
+            potential(z),
+            log_psi(z),
+            local_energy(z),
+            beta=beta,
+            n_slices=n_slices,
+            action=action,
+        )
+        tm.z = z
+        return tm
 
     @classmethod
     def rotor_pair_m0(
@@ -390,37 +480,20 @@ class TransferMatrix:
         action: ActionBlock,
         n_nodes: int | None = None,
     ) -> TransferMatrix:
-        """Two linear rotors whose potential and trial depend only on ``(z1, z2)``.
-
-        Integrating over both azimuths gives the ``m1 = m2 = 0`` sector: the link kernel
-        is the product of two :func:`rotor_kernel_m0`, on the product of two
-        Gauss–Legendre rules. A bead is a node pair, flattened ``z1``-major; the callables
-        receive the flattened ``z1`` and ``z2`` (also kept as the attributes ``z1`` and
-        ``z2``, and ``nodes`` is ``z1``). The kernel is dense, ``n_nodes**4`` entries, so
-        ``n_nodes`` defaults to the smallest accurate value, ``lmax + 16``.
-        """
-        _check_slices(n_slices, action)
-        b_tau = B * beta / (n_slices - 1)
-        lmax = rotor_lmax(b_tau)
-        if n_nodes is None:
-            n_nodes = lmax + 16
-        if n_nodes < lmax + 16:
-            raise ValueError(f"n_nodes must be >= {lmax + 16} to resolve the kernel (lmax={lmax})")
-        z, w = np.polynomial.legendre.leggauss(n_nodes)
-        k1 = rotor_kernel_m0(z, b_tau, lmax)
-        z1, z2 = (a.ravel() for a in np.meshgrid(z, z, indexing="ij"))
-        tm = cls(
-            z1,
-            np.outer(w, w).ravel(),
-            np.kron(k1, k1),
-            potential(z1, z2),
-            log_psi(z1, z2),
-            local_energy(z1, z2),
+        """:meth:`rotors_m0` for two rotors, with callables of ``(z1, z2)`` (kept as the
+        attributes ``z1`` and ``z2``)."""
+        tm = cls.rotors_m0(
+            2,
+            B=B,
+            potential=lambda z: potential(z[0], z[1]),
+            log_psi=lambda z: log_psi(z[0], z[1]),
+            local_energy=lambda z: local_energy(z[0], z[1]),
             beta=beta,
             n_slices=n_slices,
             action=action,
+            n_nodes=n_nodes,
         )
-        tm.z1, tm.z2 = z1, z2
+        tm.z1, tm.z2 = tm.z
         return tm
 
     # ------------------------------------------------------------ sweeps
@@ -429,13 +502,13 @@ class TransferMatrix:
         """Apply term k of a block from position 0 through ``upto`` (diag at ``upto``
         included, its weight not)."""
         for j in range(upto):
-            vec = (vec * self._diag[k, j] * self.weights) @ self.kernel
-        return vec * self._diag[k, upto]
+            vec = self._link(vec * self._diag[k][j] * self.weights)
+        return vec * self._diag[k][upto]
 
     def _block_right(self, vec: np.ndarray, k: int, after: int) -> np.ndarray:
         """Apply term k of a block from the end back to just after position ``after``."""
         for j in range(self.action.links, after, -1):
-            vec = self.kernel @ (vec * self._diag[k, j] * self.weights)
+            vec = self._link(vec * self._diag[k][j] * self.weights)
         return vec
 
     @cached_property
@@ -458,7 +531,7 @@ class TransferMatrix:
         out = [self.psi]
         for _ in range(self.n_blocks):
             v = sum(
-                c * self._diag[k, 0] * self._block_right(out[-1], k, 0)
+                c * self._diag[k][0] * self._block_right(out[-1], k, 0)
                 for k, c in enumerate(self._coef)
             )
             out.append(v / np.abs(v).max())
@@ -494,7 +567,7 @@ class TransferMatrix:
 
     def _chain_product(self, insert: dict[int, np.ndarray]) -> float:
         """Path integral with diagonal insertions, up to a factor common to all calls."""
-        ones = np.ones_like(self.nodes)
+        ones = np.ones_like(self.weights)
         vec = self.psi
         log_scale = 0.0
         for b in range(self.n_blocks):
@@ -503,10 +576,8 @@ class TransferMatrix:
             for k, c in enumerate(self._coef):
                 v = vec
                 for j in range(self.action.links):
-                    v = (
-                        v * self._diag[k, j] * self.weights * insert.get(s0 + j, ones)
-                    ) @ self.kernel
-                total = total + c * v * self._diag[k, -1]
+                    v = self._link(v * self._diag[k][j] * self.weights * insert.get(s0 + j, ones))
+                total = total + c * v * self._diag[k][-1]
             scale = np.abs(total).max()
             vec = total / scale
             log_scale += np.log(scale)
@@ -534,15 +605,49 @@ class TransferMatrix:
         v_c = self.expectation(self.potential, self.center)
         return v_c, e_mix - v_c, e_mix
 
-    def _check_range(self) -> None:
+    def _check_range(self, x: np.ndarray) -> None:
+        """Raise if the marginal along the leading grid axis, the uniform translation grid
+        ``x``, is not negligible at its edges at every slice."""
         for s in range(self.n_slices):
-            p = self.marginal(s) / self.weights
+            p = self.marginal(s).reshape(x.size, -1).sum(axis=1)
             edge = max(abs(p[0]), abs(p[-1])) / np.abs(p).max()
             if edge > _EDGE_TOLERANCE:
                 raise ValueError(
-                    f"grid range [{self.nodes[0]:g}, {self.nodes[-1]:g}] too narrow: the "
+                    f"grid range [{x[0]:g}, {x[-1]:g}] too narrow: the "
                     f"marginal at slice {s} is {edge:.2g} of its peak at the edge"
                 )
+
+
+def _translation_grid(
+    lam: float, tau: float, x_max: float, n_grid: int | None
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Uniform grid on ``[-x_max, x_max]``, its spacing and the free link
+    ``exp(-(x - y)^2 / (4 lam tau))``; ``n_grid`` defaults to a spacing of
+    ``sqrt(2 lam tau) / 3``. Raises ``ValueError`` if the spacing is too coarse."""
+    width = np.sqrt(2.0 * lam * tau)
+    if n_grid is None:
+        n_grid = int(np.ceil(2 * x_max / (width / 3))) + 1
+    x = np.linspace(-x_max, x_max, n_grid)
+    h = x[1] - x[0]
+    if h > _SPACING_PER_WIDTH * width:
+        raise ValueError(
+            f"grid spacing {h:.3g} too coarse for the link width {width:.3g}: use "
+            f"n_grid >= {int(np.ceil(2 * x_max / (_SPACING_PER_WIDTH * width))) + 1}"
+        )
+    return x, h, np.exp(-((x[:, None] - x[None, :]) ** 2) / (4.0 * lam * tau))
+
+
+def _rotor_grid(b_tau: float, n_nodes: int | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gauss–Legendre nodes and weights and the ``m = 0`` link kernel for one rotor.
+    ``n_nodes`` defaults to ``lmax + 16``, the smallest value that resolves the kernel;
+    raises ``ValueError`` below it."""
+    lmax = rotor_lmax(b_tau)
+    if n_nodes is None:
+        n_nodes = lmax + 16
+    if n_nodes < lmax + 16:
+        raise ValueError(f"n_nodes must be >= {lmax + 16} to resolve the kernel (lmax={lmax})")
+    z, w = np.polynomial.legendre.leggauss(n_nodes)
+    return z, w, rotor_kernel_m0(z, b_tau, lmax)
 
 
 # --------------------------------------------------------------------- rotors

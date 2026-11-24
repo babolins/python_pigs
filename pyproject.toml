@@ -24,11 +24,6 @@ dev = [
     "scipy>=1.11",  # reference solutions (exact diagonalisation) in physics tests
     "scipy-stubs>=1.15.3.0",
 ]
-# Reads legacy Fortran output for cross-validation (validation/legacy). The library never
-# imports it. Install with `uv sync --group validation`.
-validation = [
-    "h5py>=3.9",
-]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pigs"]
@@ -39,7 +34,6 @@ pythonpath = ["tests"]  # makes the shared test helpers importable as `helpers`
 addopts = "-ra --strict-markers"
 markers = [
     "slow: long-running physics regression tests",
-    "legacy: cross-validation against the legacy Fortran code; needs --run-legacy",
 ]
 
 [tool.ruff]

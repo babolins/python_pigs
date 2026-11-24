@@ -711,12 +711,10 @@ uv run pytest -m "not slow"   # skip the physics regression tests
 uv run pytest tests/unit/test_actions.py -k extrapolated
 ```
 
-Many tests are currently placeholders, marked as skipped. Each one's docstring states what
-it must check.
-
-Cross-validation against the legacy Fortran code (marker `legacy`) is skipped by default.
-It needs `uv sync --group validation` (for `h5py`), the reference data in
-`validation/legacy/reference/`, and `uv run pytest --run-legacy`.
+The physics tests (marker `slow`) compare complete simulations with exact references
+(`tests/helpers/reference.py`). There is no comparison with the legacy Fortran code: the
+library deliberately differs from it, and anyone who wants to reproduce its results should
+run it.
 
 ### Checks
 

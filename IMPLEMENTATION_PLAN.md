@@ -123,8 +123,8 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | Done (2026-11-24) |
 | **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | Done (2026-11-24) |
 | **M6** | Phase 10 | Physics validation against exact results | Done (2026-11-24) |
-| **M7** | Phase 11 | Remaining exact tests: position–orientation coupling and many-partner rotors (replaces the legacy cross-validation, §11.0) | |
-| **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass | |
+| **M7** | Phase 11 | Remaining exact tests: position–orientation coupling and many-partner rotors (replaces the legacy cross-validation, §11.0) | Done (2026-11-24) |
+| **v0.1** | Phase 12 | Examples run, documentation is accurate, all tests pass | |
 
 ---
 
@@ -1444,6 +1444,69 @@ from replicas, and at most 4 processes run at once.
 - Remove the `validation` dependency group (`h5py`) if nothing else uses it.
 - **Test:** the four CI checks pass, and `uv run pytest --run-legacy` is now an unknown
   option.
+
+### Phase 11 outcome (2026-11-24)
+
+- **No sampling bug found.** Two new slow files compare the full driver with exact
+  finite-τ transfer matrices.
+  - `test_coupled_dofs.py` (11.2): one particle, with its translation and rotation coupled
+    through `−g x cos θ`. It runs two configurations: the default schedule with the
+    extrapolated action, and `SingleBead` for both DOFs with the primitive action. Each
+    compares `(V_c, T, E_mix, ⟨x⟩, ⟨cos θ⟩, ⟨x cos θ⟩)` (max |z| 2.4). The same samples
+    reject `g × 1.05` at |z| 7.6 and 6.5.
+  - `test_rotor_cluster.py` (11.3): 4 rotors, with all six pairs coupled and the one-body
+    blocks of `CouplingTensor` in use. Each of its four builds covers more than one item:
+    - main: default schedule, extrapolated action, `"particle"` cache;
+    - `"pair"` cache with the primitive action;
+    - the smallest M of each action, M = 3 (`"pair"` cache) and M = 9 (`"particle"`
+      cache).
+
+    Each build compares the energies, every `⟨z_i⟩` and every `⟨z_i z_j⟩` (13 components,
+    max |z| 3.1, Holm). The main samples reject *each* `α_ij × 1.1`, at |z| 4.7–13.2.
+- **Reference** (11.1): `TransferMatrix` takes the kernel as a tuple of factors and applies
+  them one at a time, contracting the leading grid axis and moving it to the end. The
+  diagonal factors are shared between equal action coefficients, which keeps memory down.
+  The new builders are `translation_rotor_m0` and `rotors_m0(n)`; `rotor_pair_m0` is now a
+  wrapper around `rotors_m0(2)`, and its values are unchanged to 1e-11. Building the
+  4-rotor reference (34⁴ ≈ 1.3·10⁶ states) and computing its energy and centre marginal
+  takes 1.4 s.
+- **Precision against the 10⁻³ |E₀| target:** missed by about 8× in both files. The SE of
+  E_mix is 1.9·10⁻³ against E_mix ≈ 0.25 (11.2), and 1.0·10⁻² against −1.26 (11.3).
+  E_mix ≈ 0.25 in 11.2 comes from cancellation between T and V. The comparisons are exact
+  at finite τ, so the target only sets sensitivity, and every sensitivity assertion passes
+  with margin.
+- **Parameters** were chosen for power, not to fit the exact comparison. In 11.3 the first
+  choice (u = 1, a = 0.5) left the potential so weak that the rigid move hit the tuner's
+  upper bound and warned. This is the documented caveat. The couplings were then roughly
+  doubled so that a 10% change in each `α_ij` is detectable.
+- **Legacy scaffolding removed** (11.4): the marker, `--run-legacy`, the fixture and
+  `tests/test_conftest.py`, and the `validation` dependency group. `h5py` is gone from the
+  lock file; only `legacy/polarpigs_analysis.py` imported it. The README paragraphs on
+  legacy cross-validation and placeholder tests are updated.
+- **Run time** (quiet machine): 73 s for 11.2 and 63 s for 11.3, so the slow suite is about
+  12 min. The fast suite has 1493 tests (283 s, machine not strictly quiet). A fast-suite
+  run that overlapped two agents building 4-rotor references died without a summary,
+  probably from memory pressure (the machine has 7 GB). The rerun passed.
+- Numba against C: no hot path changed, so the driver was not re-run.
+- **Deep check of 11.2** (one-off, outside CI). In 11.2 the two configurations' E_mix z
+  were +1.87 and +2.08, the same sign twice, so both were rerun with fresh seeds: one 16×
+  run each, then three 32× runs of the default configuration (112× the test's sweeps). The
+  pooled bias of E_mix is −2·10⁻⁴ of its value (z = −0.3), and every component has
+  |z| < 1, so 11.2 is verified to about 6·10⁻⁴ |E|. The script,
+  `validation/phase11/long_dofs.py`, overrides the test module's `SEEDS` and
+  `SWEEPS_PER_BLOCK`; the same approach serves the other files.
+- **Open: deep validation of the files below target** (10.2, 10.5, 10.6, 10.7, 11.3).
+  - Why: at their current precision a bias of about 1–3% of E could pass (the threshold is
+    about 4 SE). A rare-event detailed-balance error or an O(τ²) action error would fall
+    in that window. In 10.5 and 11.3 even the difference between the two actions is
+    below resolution (z ≈ 2.5).
+  - What: rerun each file's exact comparisons with fresh seeds at about 64× the sweeps and
+    pool the results, until the 10⁻³ |E| target is met and the other action is rejected.
+  - When: deferred by the user to a bigger machine. Not part of CI.
+- **Memory:** two slow-suite runs died from SIGKILL, probably memory pressure on this 7 GB
+  machine (the IDE alone takes about 3.6 GB). Each time, other heavy processes were
+  running: agents building 4-rotor references, and the 11.2 deep-check runs. The killed
+  slow run had 74 passes and no failures.
 
 ---
 
