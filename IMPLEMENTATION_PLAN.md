@@ -1483,8 +1483,8 @@ from replicas, and at most 4 processes run at once.
   `tests/test_conftest.py`, and the `validation` dependency group. `h5py` is gone from the
   lock file; only `legacy/polarpigs_analysis.py` imported it. The README paragraphs on
   legacy cross-validation and placeholder tests are updated.
-- **Run time** (quiet machine): 73 s for 11.2 and 63 s for 11.3, so the slow suite is about
-  12 min. The fast suite has 1493 tests (283 s, machine not strictly quiet). A fast-suite
+- **Run time** (quiet machine): 73 s for 11.2 and 63 s for 11.3, so the slow suite takes about
+  11 min. The fast suite has 1493 tests (283 s, machine not strictly quiet). A fast-suite
   run that overlapped two agents building 4-rotor references died without a summary,
   probably from memory pressure (the machine has 7 GB). The rerun passed.
 - Numba against C: no hot path changed, so the driver was not re-run.
@@ -1503,10 +1503,15 @@ from replicas, and at most 4 processes run at once.
   - What: rerun each file's exact comparisons with fresh seeds at about 64× the sweeps and
     pool the results, until the 10⁻³ |E| target is met and the other action is rejected.
   - When: deferred by the user to a bigger machine. Not part of CI.
-- **Memory:** two slow-suite runs died from SIGKILL, probably memory pressure on this 7 GB
-  machine (the IDE alone takes about 3.6 GB). Each time, other heavy processes were
-  running: agents building 4-rotor references, and the 11.2 deep-check runs. The killed
-  slow run had 74 passes and no failures.
+- **Memory:** two slow-suite runs died from SIGKILL, both at the same test,
+  `test_lattice_sums.py::test_triangular_self_sum_matches_direct_sum_to_r1500` (Phase 3).
+  Its reference sum over about 8·10⁶ lattice points was built as dense, sorted, cumulative
+  (n, 3, 3) arrays, 2.2 GB at peak. By then the slow-suite process had already grown to
+  3.4 GB, because the physics modules cache their runs. Together they exceed this 7 GB
+  machine, of which the IDE takes about 3.6 GB. CI runs only the fast suite and was not
+  affected. Fixed: the lattice points are generated one slab at a time, and the 2D sum
+  only totals them, so the whole file now peaks at 207 MB. With the fix the slow suite
+  passes on its own: 76 tests, 11 min 15 s, peak 3.4 GB.
 
 ---
 

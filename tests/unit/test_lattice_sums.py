@@ -54,8 +54,9 @@ def dipole_tensor(v: np.ndarray) -> np.ndarray:
     ]
 
 
-def sorted_partial_sums(r, lattice_vectors, rmax):
-    """Radii ``|r + R| <= rmax`` in increasing order and the running sum of ``T(r + R)``."""
+def lattice_points(r, lattice_vectors, rmax):
+    """The vectors ``r + R`` with ``0 < |r + R| <= rmax``, as 3-vectors, one slab of the
+    first lattice index at a time (a dense grid at ``rmax = 1500`` takes gigabytes)."""
     a = np.asarray(lattice_vectors, dtype=float)
     r3 = np.zeros(3)
     r3[: len(r)] = r
@@ -64,12 +65,18 @@ def sorted_partial_sums(r, lattice_vectors, rmax):
     dual = np.linalg.pinv(a).T  # a_i . dual_j = delta_ij (no 2 pi)
     reach = rmax + np.linalg.norm(r3)
     limits = np.ceil(reach * np.linalg.norm(dual, axis=1)).astype(int)
-    axes = [np.arange(-m, m + 1) for m in limits]
-    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, a.shape[0])
-    v = r3 + grid @ a
+    rest = [np.arange(-m, m + 1) for m in limits[1:]]
+    grid = np.stack(np.meshgrid(*rest, indexing="ij"), axis=-1).reshape(-1, a.shape[0] - 1)
+    for n in range(-limits[0], limits[0] + 1):
+        v = r3 + n * a[0] + grid @ a[1:]
+        d2 = np.sum(v * v, axis=1)
+        yield v[(d2 > 1e-20) & (d2 <= rmax**2)]
+
+
+def sorted_partial_sums(r, lattice_vectors, rmax):
+    """Radii ``|r + R| <= rmax`` in increasing order and the running sum of ``T(r + R)``."""
+    v = np.concatenate(list(lattice_points(r, lattice_vectors, rmax)))
     d2 = np.sum(v * v, axis=1)
-    keep = (d2 > 1e-20) & (d2 <= rmax**2)
-    v, d2 = v[keep], d2[keep]
     order = np.argsort(d2)
     return np.sqrt(d2[order]), np.cumsum(dipole_tensor(v[order]), axis=0)
 
@@ -82,9 +89,9 @@ def direct_sum_2d_with_tail(r, lattice_vectors, rmax):
     ``1 - 3 cos^2`` is -1/2).
     """
     area = abs(np.linalg.det(np.asarray(lattice_vectors, dtype=float)))
-    _, partial = sorted_partial_sums(r, lattice_vectors, rmax)
+    total = sum(dipole_tensor(v).sum(axis=0) for v in lattice_points(r, lattice_vectors, rmax))
     tail = 2.0 * math.pi / (area * rmax)
-    return partial[-1] + tail * np.diag([-0.5, -0.5, 1.0])
+    return total + tail * np.diag([-0.5, -0.5, 1.0])
 
 
 def direct_sum_3d_spherical(r, lattice_vectors, rmax):
