@@ -120,7 +120,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 | **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | Done (2026-11-22) |
 | **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | Done (2026-11-23) |
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | Done (2026-11-24) |
-| **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | Phase 8 done (2026-11-24) |
+| **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | Done (2026-11-24) |
 | **M6** | Phase 10 | Physics validation against exact results | |
 | **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** | |
 | **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass | |
@@ -1232,6 +1232,33 @@ rule; extend that test as they are written.
   - **Edge cases:** series shorter than `min_bins`; constant series (error 0); NaN input
     raises; multi-dimensional observables along axis 0.
 
+### Phase 9 outcome (2026-11-24)
+
+- Behaviour is fixed by the docstrings in `pigs/analysis/statistics.py`. All four functions
+  take samples along axis 0 (lists accepted, `ArrayLike`), reject non-finite input, and
+  treat further axes as independent components.
+- `binning_analysis` returns the whole curve (bin sizes 1, 2, 4, ... while at least
+  `min_bins` bins remain); it does not pick the plateau. The automated choice (Jonsson's
+  rule) stays in `tests/helpers/stats.py`, which tests keep independent of the library.
+- `integrated_autocorrelation_time` uses the `1/2 + sum rho` convention (so
+  `error = sqrt(2 tau var / n)`), an FFT autocorrelation and Sokal's window (`c = 5`); a
+  constant component gives exactly 1/2.
+- `jackknife` returns the bias-corrected estimate; `n_blocks` blocks of `n // n_blocks`
+  samples, the remainder unused.
+- `combine_replicas` treats a zero error as an infinite weight (the zero-variance case of
+  step 10.3).
+- Tests are exact where possible: AR(1) references in `tests/helpers/reference.py` give
+  the exact expected binning error at every bin size, τ_int is checked against an O(n²)
+  brute force, and the jackknife against the identity `x̄² − s²/n`. Team B's tests are in
+  `tests/unit/test_analysis_estimators.py`.
+- End-to-end check (`MixedEnergy` of a two-particle trap, 8 replicas of 4096 sweeps): the
+  τ_int error agrees with the replica scatter (ratio 1.06).
+- Numba against C: no hot path changed, driver not re-run.
+- End-of-phase review: `validation/phase7/bisection_efficiency.py` uses
+  `integrated_autocorrelation_time(window_c=6)` (identical to its old routine), and
+  `tests/helpers/test_stats.py` uses the shared `ar1_series`.
+- Fast suite: 263 s, 1481 tests (261 s after Phase 8; the analysis tests take ~2 s).
+
 ---
 
 ## Phase 10: Physics validation against exact results (milestone M6)
@@ -1610,6 +1637,6 @@ Beyond the `CustomPotential` escape hatch.
 | `tests/unit/test_accumulators.py` | 8.2 |
 | `tests/unit/test_state.py` | 8.6 |
 | `tests/unit/test_concurrency.py` | 8.7 |
-| `tests/unit/test_analysis.py` | 9.1 |
+| `tests/unit/test_analysis.py`, `test_analysis_estimators.py` (new) | 9.1 |
 | `tests/physics/*` | 10.1–10.9 |
 | `tests/legacy/*` (new) | 11.1–11.6, including 11.4a (`test_ported_problems.py`) |

@@ -28,6 +28,8 @@ Contents:
 - :func:`free_rotor_correlation`: ``<P_l(u_s . u_s')>`` for free rotors.
 - Exact diagonalisation: :func:`grid_1d_energies` (sinc-DVR), :func:`rotor_m0_energies`
   (single dipole), :func:`coupled_rotors_m0_energies` (two coupled rotors).
+- AR(1) series (:func:`ar1_series`) with their exact ``tau_int``, variance of the mean and
+  expected binning error, for the analysis tools.
 """
 
 from __future__ import annotations
@@ -587,3 +589,47 @@ def grid_1d_energies(
         t = np.where(d == 0, np.pi**2 / 3, 2.0 * (-1.0) ** d / d.astype(float) ** 2)
     hamiltonian = lam / h**2 * t + np.diag(potential(x))
     return linalg.eigh(hamiltonian, eigvals_only=True, subset_by_index=[0, n_levels - 1])
+
+
+# ----------------------------------------------------------------- AR(1) series
+
+
+def ar1_series(
+    rng: np.random.Generator, n: int, rho: float, size: tuple[int, ...] = ()
+) -> np.ndarray:
+    """Stationary AR(1) series ``x_t = rho x_{t-1} + sqrt(1 - rho^2) e_t`` with zero mean
+    and unit marginal variance, shape ``(n,) + size``; the components along ``size`` are
+    independent series."""
+    from scipy.signal import lfilter
+
+    e = rng.standard_normal((n, *size))
+    e[1:] *= np.sqrt(1.0 - rho**2)
+    return lfilter([1.0], [1.0, -rho], e, axis=0)
+
+
+def ar1_tau_int(rho: float) -> float:
+    """Integrated autocorrelation time ``1/2 + sum_{t>=1} rho^t`` of an AR(1) series."""
+    return (1.0 + rho) / (2.0 * (1.0 - rho))
+
+
+def ar1_mean_variance(n: int, rho: float) -> float:
+    """Exact variance of the mean of ``n`` consecutive samples of :func:`ar1_series`,
+    ``(1/n^2) sum_{i,j} rho^|i-j|``."""
+    if rho == 0.0:
+        return 1.0 / n
+    return ((1.0 + rho) / (1.0 - rho) - 2.0 * rho * (1.0 - rho**n) / (n * (1.0 - rho) ** 2)) / n
+
+
+def ar1_binning_expectation(n: int, rho: float, bin_size: int) -> float:
+    """Exact expectation of the squared binning error ``var(bin means, ddof=1) / m`` for
+    an AR(1) series of length ``n`` cut into ``m = n // bin_size`` consecutive bins (the
+    trailing ``n - m bin_size`` samples unused).
+
+    The bins are a stationary sequence, so ``E[sum_j (Y_j - Ybar)^2] = m (Var Y - Var
+    Ybar)``. This differs from the true squared error ``ar1_mean_variance(m bin_size,
+    rho)`` by the familiar bias of bins that are not much longer than ``tau_int``.
+    """
+    m = n // bin_size
+    var_bin = ar1_mean_variance(bin_size, rho)
+    var_all = ar1_mean_variance(m * bin_size, rho)
+    return (var_bin - var_all) / (m - 1)

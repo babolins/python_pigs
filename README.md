@@ -548,12 +548,29 @@ with open("checkpoint.pkl", "rb") as f:
 **Error analysis.** Block means are still correlated in time. Estimate errors with:
 
 ```python
-from pigs.analysis import binning_analysis, integrated_autocorrelation_time, combine_replicas
+from pigs.analysis import (
+    binning_analysis,
+    combine_replicas,
+    integrated_autocorrelation_time,
+    jackknife,
+)
 
 e = np.array([b.means["energy"][2] for b in blocks])
 sizes, errors = binning_analysis(e)  # the error estimate is where this plateaus
-tau_int = integrated_autocorrelation_time(e)
+tau_int = integrated_autocorrelation_time(e)  # error = sqrt(2 tau_int var(e) / len(e))
+
+# A nonlinear function of means (here a ratio), from 50 blocks much longer than tau_int:
+v_t = np.array([b.means["energy"][:2] for b in blocks])  # (V_c, T) per block
+ratio, ratio_err = jackknife(lambda s: s[:, 0].mean() / s[:, 1].mean(), v_t, n_blocks=50)
+
+# Independent replicas, each with its own error:
+mean, err = combine_replicas(replica_means, replica_errors)
 ```
+
+All four work along axis 0, so a multi-component observable (such as
+`RadialDensity`) is analysed per component in one call. If the binning errors are still
+rising at the largest bin sizes, the run is too short for a reliable error. Run longer,
+or use independent replicas.
 
 Always check convergence in both $\beta$ and $\tau$. With `PrimitiveAction` the time-step
 error scales as $\tau^2$, and with `ExtrapolatedAction` as $\tau^6$ or better.

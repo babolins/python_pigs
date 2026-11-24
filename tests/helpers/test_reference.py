@@ -12,12 +12,17 @@ from helpers.reference import (
     PRIMITIVE,
     GaussianPath,
     TransferMatrix,
+    ar1_binning_expectation,
+    ar1_mean_variance,
+    ar1_series,
+    ar1_tau_int,
     coupled_rotors_m0_energies,
     free_rotor_correlation,
     grid_1d_energies,
     rotor_kernel_m0,
     rotor_m0_energies,
 )
+from helpers.stats import z_critical
 
 LAM = 0.5  # m = 1
 
@@ -349,3 +354,40 @@ def test_coupled_rotors_diagonalisation():
     # Weak coupling: first order is alpha <z>_0^2 > 0 for aligned rotors.
     weak = coupled_rotors_m0_energies(B=1.0, alpha=1e-4, field=1.0, lmax=20)[0]
     assert weak > uncoupled
+
+
+# ------------------------------------------------------------------- AR(1)
+
+
+def test_ar1_mean_variance_matches_double_sum():
+    for rho in (0.0, 0.5, 0.9, -0.3):
+        for n in (1, 2, 7, 50):
+            lag = np.abs(np.arange(n)[:, None] - np.arange(n)[None, :])
+            assert ar1_mean_variance(n, rho) == pytest.approx(np.sum(rho**lag) / n**2, rel=1e-12)
+    # Long series: n Var(mean) -> 2 tau_int.
+    assert 1e6 * ar1_mean_variance(10**6, 0.9) == pytest.approx(2 * ar1_tau_int(0.9), rel=1e-4)
+
+
+def test_ar1_binning_expectation_matches_brute_force():
+    """Against the exact covariance of the bin means, by direct quadratic forms."""
+    n, rho, b = 37, 0.7, 4
+    m = n // b
+    idx = np.arange(m * b)
+    cov = rho ** np.abs(idx[:, None] - idx[None, :])
+    avg = np.kron(np.eye(m), np.full((1, b), 1.0 / b))  # bin means = avg @ x
+    centre = np.eye(m) - 1.0 / m  # deviations from the mean of bins
+    q = avg.T @ centre @ avg
+    expected = np.trace(q @ cov) / (m - 1) / m
+    assert ar1_binning_expectation(n, rho, b) == pytest.approx(expected, rel=1e-12)
+
+
+def test_ar1_series_is_stationary_with_unit_variance(rng):
+    rho = 0.8
+    x = ar1_series(rng, 64, rho, size=(20_000,))
+    # Independent columns: z-tests across them at three times and on the lag-1 covariance.
+    z = z_critical(1e-4 / 4)
+    for t in (0, 1, 63):
+        var = x[t].var()
+        assert abs(var - 1.0) < z * np.sqrt(2.0 / x.shape[1])
+    lag1 = x[10] * x[11]
+    assert abs(lag1.mean() - rho) < z * lag1.std() / np.sqrt(lag1.size)

@@ -19,25 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 
 import pigs
 from helpers.harness import move_sampler, move_setup  # pyright: ignore[reportMissingImports]  # tests/ is put on sys.path above
+from pigs.analysis import integrated_autocorrelation_time
 from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS, STAGES
 
 LEVELS_USED = 3
 N_SLICES = 17
 N_BURN = 20_000
 N_SAMPLES = 400_000
-
-
-def integrated_autocorrelation_time(x: np.ndarray) -> float:
-    """``1/2 + sum_k rho_k`` with Sokal's automatic window (first ``k > 6 tau``)."""
-    d = x - x.mean()
-    n = d.size
-    f = np.fft.rfft(d, 2 * n)
-    acf = np.fft.irfft(f * np.conj(f))[:n]
-    acf /= acf[0]
-    tau = np.cumsum(acf) - 0.5
-    window = np.arange(n) >= 6 * tau
-    k = int(np.argmax(window)) if window.any() else n - 1
-    return float(tau[k])
 
 
 def stage_acceptances(counts: np.ndarray, n_stages: int) -> list[tuple[int, int, float]]:
@@ -57,7 +45,7 @@ def measure(name: str, setup, bead, seed: int) -> None:
     series = run(rng, 1.0, N_SAMPLES, 1)  # one attempt per sample
     counts = setup.counts
     end = bead(series)
-    tau = integrated_autocorrelation_time(end)
+    tau = float(integrated_autocorrelation_time(end, window_c=6.0))  # window: first W > 6 tau
     print(f"{name}")
     print(
         f"  attempts {counts[ATTEMPTS]}, accepted {counts[ACCEPTS] / counts[ATTEMPTS]:.3f}, "

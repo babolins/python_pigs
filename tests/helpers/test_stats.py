@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from scipy import stats
 
+from helpers.reference import ar1_series
 from helpers.stats import (
     assert_counts_match,
     assert_hist_matches,
@@ -34,16 +35,6 @@ DISTRIBUTIONS = {
 @pytest.fixture(params=list(DISTRIBUTIONS))
 def dist(request):
     return DISTRIBUTIONS[request.param]
-
-
-def ar1(rng, n, rho, mean=0.0):
-    """Stationary AR(1) series with unit marginal variance."""
-    noise = rng.standard_normal(n) * np.sqrt(1 - rho**2)
-    x = np.empty(n)
-    x[0] = rng.standard_normal()
-    for i in range(1, n):
-        x[i] = rho * x[i - 1] + noise[i]
-    return x + mean
 
 
 # --------------------------------------------------------------------------- holm
@@ -80,7 +71,7 @@ def test_binning_error_ar1(rng):
     """For AR(1) with rho = 0.9 the variance of the mean is (1+rho)/(1-rho) = 19 times the
     naive one, so the binning error is ~4.4 times the naive standard error."""
     rho = 0.9
-    x = ar1(rng, 2**17, rho)
+    x = ar1_series(rng, 2**17, rho)
     naive = x.std() / np.sqrt(len(x))
     assert binning_error(x) / naive == pytest.approx(np.sqrt((1 + rho) / (1 - rho)), rel=0.2)
 
@@ -98,7 +89,7 @@ def test_binning_refuses_series_too_short_for_its_correlation_time(rng):
     """rho = 0.99 over 4096 steps is only ~20 independent samples: blocking cannot reach a
     plateau, so it must refuse rather than return an error that is far too small."""
     with pytest.raises(ValueError, match="too short"):
-        binning_error(ar1(rng, 2**12, 0.99))
+        binning_error(ar1_series(rng, 2**12, 0.99))
 
 
 # ---------------------------------------------------------------- assert_mean_close
@@ -130,7 +121,7 @@ def test_mean_of_shifted_distribution_fails(rng):
 def test_mean_close_uses_binning_error_on_ar1(rng):
     """With rho = 0.9 a shift of 10 naive standard errors is only ~2.3 binned ones, so the
     test must pass; it would fail if the naive error were used."""
-    x = ar1(rng, 2**17, 0.9)
+    x = ar1_series(rng, 2**17, 0.9)
     naive = x.std() / np.sqrt(len(x))
     x = x - x.mean() + 10 * naive
     result = assert_mean_close(x, 0.0)
