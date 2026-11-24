@@ -596,7 +596,7 @@ pot = pigs.ExternalField(...) + pigs.DipoleDipole(...)  # composition
   argument that LLVM cannot remove. The kernels a move calls per bead (`particle_energy`,
   `delta`, `commit`, the translation DOF's `sample_bridge`, `log_bridge_density` and
   `log_link`) are therefore `inline="always"`; all other kernels are plain `@njit` (step 7.6,
-  validation/BENCHMARKS.md).
+  where the measurements are recorded).
 - `Potential.validate(system)` runs once at setup: under periodic boundaries a
   minimum-image pair term needs `cutoff <= L_min/2`, and each built-in checks the DOFs it
   needs. `images="included"` is accepted under any boundary (with open boundaries there are

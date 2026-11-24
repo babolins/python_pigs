@@ -120,11 +120,12 @@ class Bisection(Move):
     nearly cancel.
 
     Each bridge stage is an independence proposal given its neighbours. With ``scale < 1``
-    it is narrower than its target, and such a chain is not geometrically ergodic: a bead
-    far out in the tail is almost never moved again, so runs get stuck for long, irregular
-    stretches that binning errors do not reveal (validation/BENCHMARKS.md, step 7.2). Wider
-    proposals (``scale >= 1``) do not have this problem; to raise the acceptance, use fewer
-    ``levels`` instead.
+    it is narrower than its target, so the target-to-proposal density ratio is unbounded in
+    the tails and the chain is not geometrically ergodic (Mengersen and Tweedie, Ann. Stat.
+    24, 101, 1996): a bead far out in the tail is almost never moved again, so runs get
+    stuck for long, irregular stretches that binning errors do not reveal (measured on the
+    harmonic oscillator in step 7.2). Wider proposals (``scale >= 1``) do not have this
+    problem; to raise the acceptance, use fewer ``levels`` instead.
 
     Counters (``n_stages = L + 1``; column layout at :data:`~pigs.moves.base.ATTEMPTS`):
     stage ``l`` counts its attempts and acceptances. Stage 0 counts only the attempts
