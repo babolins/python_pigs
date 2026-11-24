@@ -56,7 +56,7 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 | Reference | Exact for | Used in |
 |---|---|---|
 | **Gaussian path covariance.** For a harmonic potential, a Gaussian Ψ_T and the primitive action, the discrete path density is a multivariate Gaussian whose $M\times M$ precision matrix is known in closed form. | Translations, primitive action, any $M$ and τ | Steps 6.4, 7.2, 7.3, 7.4 |
-| **1D transfer matrix on a grid.** Every action in this library factorises over beads: the extrapolated block weight is $\sum_k c_k\prod_s e^{-\tau a_{k,s}V_s}$, a sum of 3 products. Marginals and $E_\text{mix}$ are therefore matrix products. | 1D translations; rotors in the $m=0$ sector after integrating over azimuths | Steps 6.4, 7.x, 10.x, 11 (arbitration) |
+| **1D transfer matrix on a grid.** Every action in this library factorises over beads: the extrapolated block weight is $\sum_k c_k\prod_s e^{-\tau a_{k,s}V_s}$, a sum of 3 products. Marginals and $E_\text{mix}$ are therefore matrix products. | 1D translations; rotors in the $m=0$ sector after integrating over azimuths | Steps 6.4, 7.x, 10.x, 11.x (product grids, step 11.1) |
 | **Free-rotor correlations.** The exact free propagator composes, so $\langle P_l(u_s\cdot u_{s'})\rangle=e^{-Bl(l+1)\tau\lvert s-s'\rvert}$. | Free rotors, any action | Steps 2.3, 7.2 |
 | **Exact diagonalisation** in a Legendre ($m=0$) basis or a 1D grid basis | Continuum ground states (β → ∞, τ → 0) | Step 10 |
 
@@ -77,11 +77,12 @@ discrepancy is then statistical, so sampling bugs cannot hide behind time-step e
 
 ### 0.5 Legacy behaviour that is wrong, or merely different, stays out of the library
 
-Phase 11 compares against the legacy code, and some comparisons need legacy behaviour
-that is physically incorrect (the truncated dipolar lattice sums and their doubled
-self term, step 3.4 and LR B16; the B15 kinetic formulas) or only less efficient (the half-normal rotor proposal and random-walk
-path-end move, steps 2.3 and 7.2). None of it is ever in `pigs`: not as an option, not
-behind a flag, not with a default that is off. A user cannot turn on what does not exist.
+Some legacy behaviour is physically incorrect (the truncated dipolar lattice sums and
+their doubled self term, step 3.4 and LR B16; the B15 kinetic formulas) or only less
+efficient (the half-normal rotor proposal and random-walk path-end move, steps 2.3 and
+7.2). None of it is ever in `pigs`: not as an option, not behind a flag, not with a
+default that is off. A user cannot turn on what does not exist. (The legacy comparison
+that would have needed it was dropped, see §11.0.)
 
 - Legacy-mimic code lives only in `validation/legacy/`, for example as subclasses of the
   library's DOF and move classes, or as precomputed inputs (such as a legacy `smat`
@@ -89,8 +90,8 @@ behind a flag, not with a default that is off. A user cannot turn on what does n
 - Its names say what it is (`legacy_truncated_smat`, `LegacyHalfNormalRotor`), its
   docstrings start with a warning that it is physically incorrect or legacy-only, and it
   emits a `UserWarning` when constructed.
-- Where a published result depends on incorrect behaviour, Phase 11 also runs the correct
-  version and reports the size of the difference (step 11.4).
+- Where a published result depends on incorrect behaviour, the size of the difference
+  is a separate question, outside v0.1 (§11.0).
 
 ### 0.6 Test-suite run time
 
@@ -122,7 +123,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | Done (2026-11-24) |
 | **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | Done (2026-11-24) |
 | **M6** | Phase 10 | Physics validation against exact results | Done (2026-11-24) |
-| **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** | |
+| **M7** | Phase 11 | Remaining exact tests: position–orientation coupling and many-partner rotors (replaces the legacy cross-validation, §11.0) | |
 | **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass | |
 
 ---
@@ -380,7 +381,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
   plane (a Rayleigh angle, `sample_truncated_rayleigh`), not the legacy half-normal angle.
   This is the small-τ free propagator, so the free part of a bridge's acceptance rises from
   about 0.57 to 0.98 or more for $Bt\le0.1$, and the density is smooth at θ = 0. The
-  legacy shape is needed only for step 11.6 and lives in the validation code (§0.5).
+  legacy shape is not in `pigs` (§0.5).
 - **Fortran replaced:**
   - `greens_function.f90:28-45` (`gfn_free_rot`);
   - `sampling.f90:1707-1723` (`transition_rot`);
@@ -500,7 +501,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
     - `ExternalField` with a non-unit axis, which is normalised or rejected (pick one
       and test it);
     - `CouplingTensor` with the wrong shape.
-- **Note:** the legacy cross-checks (Phase 11) need couplings equivalent to
+- **Note:** the legacy cross-checks (Phase 11, later dropped) needed couplings equivalent to
   `int_rigid_rotors` (α cos θ₁ cos θ₂) and `int_1d_harmonic_oscillators`
   (mγ²(x₁ − x₂)²/2). Either add them as built-ins or define them in the test cases.
   *Decided (Phase 3):* no new built-ins. The rotor coupling is a `CouplingTensor` with
@@ -1345,224 +1346,104 @@ the exact per-species E).
 
 ---
 
-## Phase 11: Cross-validation against the legacy Fortran code (milestone M7)
+## Phase 11: Remaining exact tests (milestone M7)
 
-### 11.0 Principle
+### 11.0 Why this replaces the legacy comparison (decided 2026-11-24)
 
-The new and legacy codes sample the **same discrete distribution** when they share β, M,
-the action, the potential and Ψ_T:
+The original Phase 11 cross-validated `pigs` against the legacy Fortran code: a build
+harness, a replica runner, ported problem files, Tier 1 (expectation values) and Tier 2
+(acceptance ratios with matched proposals). It is dropped, for four reasons:
 
-- the trapezoid weights are identical: `greens_function.f90:110-143`;
-- the 6th-order blocks are aligned the same way: blocks start at Fortran slice 1, which
-  is `pigs` slice 0 (`greens_function.f90:162-174`).
+- **Correctness matters, not agreement with the old code.** `pigs` deliberately differs
+  from it (proposals, the B15 kinetic formulas, the lattice sums). Anyone who wants to
+  reproduce old results should run the old code, which is available elsewhere.
+- **A disagreement could not be attributed.** Exact arbitration was possible only for
+  cases L1, L3 and L5 (the single dipole, the coupled 1D oscillators and the quartic
+  oscillator), which Phase 10 already covers exactly. For the interacting cases L7–L9 a
+  disagreement could come from either code.
+- **Cost.** It needed porting `polarized_trapped_dipoles` and `triangular_lattice`, a
+  Fortran checking driver, and at least 32 replicas per case and build. This machine has 4
+  performance cores and no batch system.
+- **Published results are a separate question.** Whether published legacy results need
+  correcting (truncated `smat`, N6; the missing ½ on the self image, B16; B15) can be
+  answered with `pigs` alone once it is confirmed to work. It is not part of v0.1.
 
-Their expectation values must therefore agree **exactly at finite τ**, not just in the
-limit τ → 0. The comparison is purely statistical, and any significant difference is a
-bug in one of the codes.
+So nothing in the tests or CI depends on the legacy code. The legacy cases would have added
+three things beyond Phase 10, and this phase covers them with exact references instead:
 
-The move schedules don't need to match. Only the stationary distribution is compared, in
-Tier 1 below. Tier 2 matches the proposals too, and compares acceptance ratios as a
-stricter diagnostic.
-
-### Step 11.1: Legacy build harness (`validation/legacy/build.sh`)
-
-- **Refs:** LR T7. The CMake build fails on Debian-named HDF5 libraries, so the script
-  compiles directly with `h5fc`, as was done for the legacy review.
-- **Do:**
-  - Compile the core with each of the 6 problems used below, in two variants: default
-    (6th order) and `-DSECOND_ORDER`.
-  - Record the `gfortran` and HDF5 versions and the legacy source checksum in
-    `validation/legacy/build/BUILD_INFO.json`.
-- **Test** (`tests/legacy/test_build.py`, marked `legacy`): every binary exists and runs
-  a tiny input, writing an `.h5` file with `energy_per_particle`.
-
-### Step 11.2: Case definitions as the single source of truth (`validation/legacy/cases/*.toml`)
-
-Each case file holds the physical parameters, which both codes read, plus
-legacy-specific and new-specific settings. The case-file loader translates parameters
-between the two codes:
-
-| Legacy namelist key (`main.f90:48-50`) | `pigs` equivalent |
-|---|---|
-| `beta`, `nslice` | `TimeGrid(beta, n_slices)` |
-| `lambda`, `brot` | `Translation(lam=…)`, `LinearRotor(B=…)` |
-| `np`, `ndims`, `periodic`, `side` | `System`, `PeriodicBox(side)` |
-| `bilevel` | `Bisection(levels=…)` |
-| `t_fac`, `r_fac` | `Bisection(scale=…)` |
-| rigid widths `t_fac·√(λτ)`, `r_fac·√(Bτ)` | `RigidMove(scale=…)`, absolute |
-| `prot_move`, `times/(times+1)` (`main.f90:182`) | `MoveSchedule` weights (Tier 2 only) |
-| `r_only` / `t_only` | DOF frozen (no moves) |
-| `-DSECOND_ORDER` build | `PrimitiveAction()` |
-| `&PROBVARS` | potential and trial `params` |
-
-### Step 11.3: Legacy runner (`validation/legacy/run_legacy.py`)
-
-- **Replaces:** `pptypes.py` and `polarpigs_sub.py.in`, which require Python 2 and SGE
-  (LR T3, T4).
-- **Do:**
-  - Write the namelist file.
-  - Run R replicas, R ≥ 32, as parallel subprocesses using
-    `polarpigs <input> <outdir> <index>` (`main.f90:58-100`).
-  - **Give every replica an explicit, distinct, non-zero seed.** This avoids the shared
-    seed in LR B1 and the weak automatic seed in LR B2, including the `rank + pid = 83`
-    collision.
-  - Read `energy_per_particle` and the problem datasets with `h5py`. Fortran is
-    column-major, so the axes come back reversed (LR §3.4).
-  - Drop the blocks before convergence, average each replica, and write
-    `validation/legacy/reference/<case>.json`. It records, per observable, the
-    per-replica means, the overall mean, its standard error and R, together with the
-    case parameters and `BUILD_INFO`.
-- **Test:**
-  - The runner refuses to reuse seeds.
-  - It detects identical replicas (a regression guard for LR B1).
-  - Its JSON matches a schema.
-- **Commit** the reference JSON files, which are small. Raw output goes in
-  `validation/legacy/output/`, which is gitignored.
-
-### Step 11.4: Comparison cases
-
-L1–L6 are legacy problems that compile with the current core (LR §2). They exercise the
-core well, but their interactions are weak tests. Only L3 and L4 interact, and both have
-N = 2, so each particle has one partner. In both, the interaction depends on a single DOF:
-L3 is quadratic in $x$, and L4 is a product of $n_z$ components.
-
-No compiling legacy problem covers:
-
-- interactions with many partners;
-- an anisotropic interaction that couples positions and orientations, which is the
-  research use case;
-- both DOFs moving under an interaction;
-- interactions under periodic boundaries.
-
-L7–L9 add these. They need legacy problem files ported or written first (step 11.4a).
-
-Everything else in the case files follows the default parameters.
-
-| Case | Legacy problem | Settings | Builds | Observables compared |
-|---|---|---|---|---|
-| L1 | `single_dipole` | `r_only`, u_mf = 2, a_wf = 1, B = 1, β = 8, M = 257, bilevel = 3 | 6th and 2nd order | (V_c, T, E); polarisation z; cos θ histogram (legacy is normalised per particle and per bin count: `single_dipole.f90:38-53`; renormalise before comparing) |
-| L2 | `iso_harmonic_oscillator` | `t_only`, N = 4, mass = 1, ω = 1, λ = 0.5, a_wf = 1, β = 6, M = 129 | 6th and 2nd order | (V_c, T, E); radial density (the legacy writes it unnormalised, LR B13: normalise in the runner) |
-| L3 | `int_1d_harmonic_oscillators` | `t_only`, N = 2, d = 1, mass = 1, λ = 0.5, γ = 0.5, β = 6, M = 65 | 6th order | E. Ψ_T is exact only for mass = 1 (`int_1d_harmonic_oscillators.f90:173-198` against `:72-79`), so both codes must show zero variance |
-| L4 | `int_rigid_rotors` | `r_only`, N = 2, α = 1, u_mf = 1, γ_wf = 1, B = 1, β = 8, M = 129 | 6th and 2nd order | (V_c, T, E) |
-| L5 | `quartic_oscillator` | `t_only`, N = 1, d = 3 (hard-coded by the legacy: `quartic_oscillator.f90:78`), k = 1, a_wf = 0.5, λ = 0.5, β = 6, M = 65 and M = 129 | 6th and 2nd order | (V_c, T, E); radial density. The two M values let Tier 1 confirm that both codes have the same τ error |
-| L6 | `free_rotors` | Both DOFs, periodic, N = 4, side = 5, B = 1, β = 4, M = 65 | 6th order | Tier 2 only; E = 0 trivially |
-| L7 | `polarized_trapped_dipoles` (ported, step 11.4a) | **Interacting, both DOFs:** 2D trap, N = 7 (the smallest filled shell its `calculate_sites` accepts; then 19), dipolar coupling of positions and orientations, field $u_\text{mf}$ | 6th and 2nd order | (V_c, T, E); $g(r)$; polarisation |
-| L8 | `triangular_lattice` (ported, step 11.4a) | **Interacting, many partners, periodic lattice sums:** N = 12 (nmax = 2), rotations only, positions pinned, coupling tensor `smat` (`triangular_lattice.f90:159-249`) | 6th and 2nd order | (V_c, T, E); polarisation (4 components) |
-| L9 | `periodic_gaussian_core` (new, step 11.4a) | **Interacting under periodic boundaries:** 3D box, N = 8, Gaussian-core repulsion $\varepsilon e^{-r^2/2\sigma^2}$ with $\sigma$ small enough that $V(L/2)<10^{-8}\varepsilon$, translations only, Ψ_T = 1 | 6th and 2nd order | (V_c, T, E); $g(r)$ up to L/2 |
-
-**L8 and the legacy lattice sums.** The legacy `smat` has two errors that published
-results share: it is truncated, which makes it 0.66% too weak (N6, step 3.4), and its
-diagonal blocks lack the ½ of the self-image energy, which makes the energy of polarised
-states 2.4% too high at N = 12 (B16). `CouplingTensor` uses the same energy formula as
-the legacy `vext` + `vint`, so passing it the legacy tensor unchanged reproduces both
-errors. The Tier 1 comparison must compare like with like, so L8 passes the legacy tensor,
-read from the step 11.4a driver output, to `CouplingTensor` through `validation/legacy/`
-(`legacy_truncated_smat`, which warns on use; §0.5). L8 then also runs `pigs` twice more
-and reports each shift in (V_c, T, E) and the polarisation, with error bars, in
-`REPORT.md`: once with the Ewald tensor with its diagonal blocks doubled (isolating N6),
-and once with `dipolar_coupling_tensor` as it is (the correct result). Those numbers tell
-whether published results need correcting. `deformed_square_lattice` has the same flaw but is out of scope (LR B14).
-
-Together, the cases cover these combinations:
-
-| | N = 1 | N = 2 | N ≥ 7 |
+| Legacy case | What it would add | Phase 10 | Covered by |
 |---|---|---|---|
-| No interaction | L1, L5 | | L2 (4), L6 (4) |
-| Interaction depends on one DOF | | L3 (x), L4 ($n_z$) | L8 (all of $\hat n$), L9 (x, periodic) |
-| Interaction couples x and $\hat n$ | | | L7 |
+| L9, Gaussian-core gas in a box | Interaction under periodic boundaries | Spring-bound pair in a box and in a slab, exact (10.7) | Already covered |
+| L8, triangular lattice | Many interaction partners for rotors | Many partners for translations only (10.8) | Step 11.3 |
+| L7, trapped dipoles | Positions and orientations coupled, both moving | Each DOF tested on its own | Step 11.2 |
 
-**Legacy quirks to control for:**
+The rules of §0.2 and §0.6 apply, as in Phase 10 (the Phase 10 spec carries over): tests
+are slow-marked, compared exactly at finite τ for both actions, and include a sensitivity
+check. Each file stays within 150 s. Errors come from one long chain with binning, not
+from replicas, and at most 4 processes run at once.
 
-- **LR B6:** in `r_only` runs, rare translation moves happen. Set `lambda` to a small
-  positive value so they are harmless. Positions don't enter the potential in L1 or L4.
-- **LR B5:** NaN rejections. They are negligible, but a significant disagreement in a
-  rotor case should first be re-run with the new code's `angle_between` (atan2) replaced
-  by a plain `acos` to rule this out.
-- **LR N1:** the rotor table's precision floor in the tails. Choose Bτ ≥ 0.01, so the
-  legacy table build is fast (LR P2) and the tails don't matter.
-- **LR B4:** acceptance counters overflow. Keep legacy runs below 2³¹ attempts per
-  replica, or compute acceptance ratios from shorter runs.
+### Step 11.1: Product-grid transfer matrix (`tests/helpers/reference.py`)
 
-### Step 11.4a: Porting and writing the interacting legacy problems
-
-The goal is to put interacting physics through the **unchanged legacy core**, so that L7–L9
-test the core rather than new code.
-
-- **Location.** Ported and new problem files live in `validation/legacy/problems/`.
-  Nothing under `legacy/` is modified.
-- **Porting rules** for `polarized_trapped_dipoles` and `triangular_lattice`:
-  1. Change only the interface: the current signatures (`problem_template.f90`), and
-     `ln_trial_wf` returning a *ratio* computed from `sim%xt*` and `sim%x*` (LR B14).
-     Keep `vext`, `vint` and `init_problem` byte-for-byte where possible. Review the
-     diff against the original, and commit it as `*.port.diff`.
-  2. Replace `kin()` with the correct local kinetic energy (LR B15). The ported files
-     therefore differ deliberately from the originals in this one place. Record that in
-     each file's header.
-  3. `triangular_lattice` needs only steps 1 and 2 (it fails to compile only in
-     `ln_trial_wf`). `polarized_trapped_dipoles` needs the full interface change.
-- **New problem.** Write `periodic_gaussian_core.f90` directly against
-  `problem_template.f90`.
-- **Tests first** (`tests/legacy/test_ported_problems.py`, marked `legacy`):
-  - A small Fortran driver, `validation/legacy/problems/check_energy.f90`, links a
-    problem module. It reads configurations from a text file and prints `vtot`, the
-    pair terms and `kin` for each.
-  - On 100 random configurations, the results match `pigs`'s `slice_energy` and
-    `kinetic_local` for the equivalent potential and trial, to 1e−12 relative.
-  - For L8, the `smat` tensor printed by the driver matches the tensor passed to
-    `pigs.CouplingTensor`.
-  - These tests separate porting mistakes from core disagreements: once they pass, a
-    Tier 1 failure on L7–L9 points to a sampling bug, not a potential bug.
-- **Edge cases:**
-  - L7 rejects N not in {7, 19, 37, …} (`polarized_trapped_dipoles.f90:226-230`);
-  - L8 requires an even nmax (`triangular_lattice.f90:194-197`);
-  - L9 rejects any σ for which $V(L/2)$ exceeds the tolerance.
-
-### Step 11.5: Tier 1, expectation values (`tests/legacy/test_legacy_agreement.py`)
-
-- **Markers:** `legacy` and `slow`. The test runs only with `--run-legacy` when the
-  reference JSON is present.
-- **For each case and build:**
-  1. Run R new-code replicas with matched physics, using the default schedule and the
-     seeds from `spawn_rngs`.
-  2. Per observable component, compute $z=(\mu_\text{new}-\mu_\text{legacy})/\sqrt{\text{SE}_\text{new}^2+\text{SE}_\text{legacy}^2}$
-     from per-replica means; use Welch's t-test if R is small.
-  3. Apply Holm–Bonferroni across all components and cases, at a family-wise α = 0.01.
-- **Positive controls**, which must *fail* the comparison and so prove the test has power:
-  - the new code at M = 65 compared with the legacy at M = 129 for L5 with the primitive
-    action, where the τ² bias is several standard errors;
-  - the new code with u_mf changed by 2% for L1;
-  - the new code with the dipole strength `c_dd` changed by 2% for L7. This shows that
-    the comparison can detect a wrong interaction, not just a wrong one-body term.
-- **Arbitration:** if a case disagrees, compare both codes with the exact finite-τ
-  transfer-matrix reference (§0.3) for L1, L3 and the 1D slices of L5. The code that
-  misses the exact value is the one with the bug.
-- **Report:** write a summary table (case, observable, legacy, new, z, p) to
-  `validation/legacy/REPORT.md`.
-
-### Step 11.6: Tier 2, acceptance ratios with matched proposals
-
-- **Goal:** with identical proposal kernels, the acceptance ratio of each move type is a
-  property of the stationary distribution, so the two codes must agree.
+- **Why:** both new tests need exact references on product grids too large for a dense
+  link kernel. One 1D translation (~200 grid points) times one rotor (~40 nodes) gives
+  8000 states, and four rotors give 34⁴ ≈ 1.3·10⁶. The link kernel is a Kronecker product
+  of single-DOF kernels, so it can be applied one factor at a time on the reshaped vector.
+  The action's diagonal factors `exp(-τ a V)` stay elementwise on the full grid.
 - **Do:**
-  - Configure a "legacy-mimic" schedule:
-    - the legacy proposal shapes, which `pigs` deliberately does not have (§0.5): a
-      half-normal rotor angle and a level-0 random walk around the old end bead. Write
-      them in `validation/legacy/mimic.py` as subclasses of `LinearRotor` and
-      `Bisection` (`LegacyHalfNormalRotor`, `LegacyBisection`). They are not physically
-      wrong, only slower, but follow §0.5 anyway;
-    - bisection with `levels = bilevel` and `scale = r_fac`/`t_fac`;
-    - rigid moves with absolute widths `r_fac·√(Bτ)` and `t_fac·√(λτ)`
-      (`sampling.f90:1345`, `:1514`);
-    - weights `times : 1` (`main.f90:182`) and `prot_move`.
-  - Parse the legacy `*.accr.txt` (`data_structures.f90:115-181`): per-type and
-    per-stage acceptance.
-- **Test:**
-  - Per-level bisection acceptance and rigid acceptance agree within combined binomial
-    standard errors (Holm-corrected).
-  - The legacy stage indexing matches: stage 0 is the endpoint move and stage L the
-    final one (`sampling.f90:394-505`).
-- **Interpretation:** a Tier 2 failure with a Tier 1 pass points to a proposal-width or
-  stage-structure mismatch, not to a physics bug.
+  - Let `TransferMatrix` take the kernel as a tuple of factor matrices, together with the
+    grid shape, and apply it factor by factor.
+  - Add builders for a 1D translation times an `m = 0` rotor, and for `n` rotors in the
+    `m = 0` sector.
+  - `rotor_pair_m0` becomes the 2-rotor case of the second builder.
+- **Tests first** (fast, `tests/helpers/test_reference.py`):
+  - on small grids, the factored kernel gives the same results as the dense `np.kron`;
+  - without coupling, the product system factorises into its single-DOF transfer
+    matrices (primitive action only: the extrapolated block weight does not factorise);
+  - the existing rotor-pair results are unchanged;
+  - results converge in the grid sizes;
+  - the 4-rotor builder stays within a few seconds.
+
+### Step 11.2: Position–orientation coupling (`tests/physics/test_coupled_dofs.py`, new)
+
+- **System:** one particle with a 1D translation (`lam`) and a linear rotor (`B`):
+  `V = k x²/2 − g x cos θ − u cos θ`, as a user one-body potential. The field `u` breaks
+  the `x → −x, θ → π − θ` symmetry, so `⟨x⟩` and `⟨cos θ⟩` are not zero. Trial:
+  `GaussianTrial(α) * FieldAlignedRotorTrial(a)`.
+- **Reference:** the step 11.1 translation × rotor transfer matrix, exact at finite τ for
+  both actions.
+- **Checks:**
+  - `(V_c, T, E_mix)`, centre `⟨x⟩`, `⟨cos θ⟩` and `⟨x cos θ⟩`;
+  - with translation and rotation moves both active: one configuration with the default
+    schedule (bisection and rigid moves for each DOF) and one with `SingleBead` for both;
+  - both actions.
+- **Sensitivity:** the same samples reject `g` off by 5%. A coupling that one DOF's moves
+  ignored would show up here.
+
+### Step 11.3: Many-partner rotors (`tests/physics/test_rotor_cluster.py`, new)
+
+- **System:** 4 rotors, no translation, `CouplingTensor` with `S_ij = α_ij ẑẑᵀ`. All six
+  pairs are coupled, with distinct `α_ij` so that each partner matters. The diagonal
+  blocks `S_ii = β_i ẑẑᵀ` exercise the tensor's one-body term. Plus `ExternalField(u)`
+  and `FieldAlignedRotorTrial(a)`.
+- **Reference:** the step 11.1 4-rotor `m = 0` transfer matrix, exact at finite τ for both
+  actions.
+- **Checks:**
+  - `(V_c, T, E_mix)`, the centre `⟨z_i⟩` per rotor, and `⟨z_i z_j⟩` per pair;
+  - the default schedule, and two cache strategies (`"particle"` and `"pair"`);
+  - one configuration at the smallest valid M of each action.
+- **Sensitivity:** the same samples reject one `α_ij` off by 10%.
+
+### Step 11.4: Remove the legacy-test scaffolding
+
+- Delete:
+  - the `legacy` pytest marker and the `--run-legacy` option;
+  - `pytest_collection_modifyitems`, the `legacy_reference` fixture and
+    `LEGACY_REFERENCE_DIR` in `tests/conftest.py`;
+  - their tests in `tests/test_conftest.py`.
+- Update the README paragraph on legacy cross-validation.
+- Remove the `validation` dependency group (`h5py`) if nothing else uses it.
+- **Test:** the four CI checks pass, and `uv run pytest --run-legacy` is now an unknown
+  option.
 
 ---
 
@@ -1594,13 +1475,10 @@ run on every push; record the suite time before and after.
 
 ### Step 12.4: Release checklist for v0.1
 
-- [ ] All non-legacy tests pass: `uv run pytest`, including the slow tests.
-- [ ] Tier 1 legacy agreement passes for L1–L5 and L7–L9, and all three positive
-      controls fail as expected.
-- [ ] Tier 2 has been run, with any discrepancies explained in `validation/legacy/REPORT.md`.
-- [ ] Performance baseline recorded: sweeps per second for L1, L2 and a 64-particle
-      dipolar system, for both codes. This is informational only, with no pass/fail
-      threshold.
+- [ ] All tests pass: `uv run pytest`, including the slow tests.
+- [ ] Performance baseline recorded: sweeps per second for a single dipole, the
+      4-particle oscillator of step 10.1 and a 64-particle dipolar system. This is
+      informational only, with no pass/fail threshold.
 - [ ] No mutable module-level state (`grep` audit, plus `test_concurrency.py`).
 - [ ] Test-suite review (step 12.3) done; fast-suite time recorded.
 
@@ -1609,9 +1487,8 @@ run on every push; record the suite time before and after.
 ## Out of scope for v0.1
 
 - Everything on the roadmap below.
-- Cross-validation for the remaining stale legacy problems (`deformed_square_lattice`,
-  `periodic_potential`, `lattice_model_1d`; LR B14). `polarized_trapped_dipoles` and
-  `triangular_lattice` are ported in step 11.4a.
+- Cross-validation against the legacy Fortran code (§11.0), and the question of whether
+  published legacy results need correcting.
 - The `feynman_spectrum` post-processor (LR T1).
 
 ---
@@ -1677,7 +1554,7 @@ Beyond the `CustomPotential` escape hatch.
 |---|---|
 | `tests/unit/test_rng.py` | 0.2, 1.1 |
 | `tests/unit/test_numba_patterns.py` (new) | 0.2 (closure-factory pattern) |
-| `tests/test_conftest.py` (new) | 0.1 (`--run-legacy` gate) |
+| `tests/test_conftest.py` (new) | 0.1 (`--run-legacy` gate, removed in 11.4) |
 | `tests/helpers/test_stats.py`, `test_reference.py` (new) | 0.3, 0.4 |
 | `tests/unit/test_geometry.py` | 1.2 |
 | `tests/unit/test_boundary.py` | 1.3, 8.3 (cutoff and link warnings), 1.6 (`unwrapped`) |
@@ -1700,4 +1577,4 @@ Beyond the `CustomPotential` escape hatch.
 | `tests/unit/test_concurrency.py` | 8.7 |
 | `tests/unit/test_analysis.py`, `test_analysis_estimators.py` (new) | 9.1 |
 | `tests/physics/*` | 10.1–10.9 |
-| `tests/legacy/*` (new) | 11.1–11.6, including 11.4a (`test_ported_problems.py`) |
+| `tests/physics/test_coupled_dofs.py`, `test_rotor_cluster.py` (new) | 11.2, 11.3 |
