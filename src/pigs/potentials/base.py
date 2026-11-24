@@ -69,8 +69,8 @@ def _one_body_term(f: Callable, index: int | None) -> Callable:
     return one_body
 
 
-def _pair_term(f: Callable, cutoff: float, index: int | None) -> Callable:
-    select = _select(index)
+def _pair_term(f: Callable, cutoff: float) -> Callable:
+    """A pair term as a kernel taking the term's own ``params``."""
     cutoff_sq = cutoff * cutoff
     bounded = math.isfinite(cutoff)
 
@@ -84,7 +84,7 @@ def _pair_term(f: Callable, cutoff: float, index: int | None) -> Callable:
                 r_sq += dr[a] * dr[a]
             if r_sq > cutoff_sq:
                 return 0.0
-        return f(dr, ui, uj, i, j, species_i, species_j, select(params))
+        return f(dr, ui, uj, i, j, species_i, species_j, params)
 
     return pair
 
@@ -109,6 +109,24 @@ def _sum_pair(a: Callable, b: Callable) -> Callable:
     return pair
 
 
+def _sum_pair_split(a: Callable, b: Callable) -> Callable:
+    """Sum of two pair kernels; their ``params`` come as a 2-tuple ``(pa, pb)``."""
+
+    @njit(nogil=True)
+    def pair(
+        dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
+    ) -> float:
+        return a(dr, ui, uj, i, j, species_i, species_j, params[0]) + b(
+            dr, ui, uj, i, j, species_i, species_j, params[1]
+        )
+
+    return pair
+
+
+def _sum_select(a: Callable, b: Callable) -> Callable:
+    return njit(nogil=True)(lambda params: (a(params), b(params)))
+
+
 @njit(nogil=True)
 def _zero_one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
     return 0.0
@@ -121,34 +139,56 @@ def _zero_pair(
     return 0.0
 
 
-def _combine(terms: tuple[PotentialTerm, ...]) -> tuple[Dispatcher, Dispatcher]:
-    """Combined ``(one_body, pair)`` kernels of a flat tuple of terms.
+class _Combined(NamedTuple):
+    """The compiled kernels of a flat tuple of terms (:func:`_combine`)."""
+
+    one_body: Dispatcher
+    pair: Dispatcher
+    pair_split: Dispatcher
+    pair_params: Dispatcher
+
+
+def _combine(terms: tuple[PotentialTerm, ...]) -> _Combined:
+    """Combined kernels of a flat tuple of terms.
 
     Term ``k`` of a sum receives ``params[k]``. Each term gets its own small kernel, and
     the kernels are chained pairwise: Numba compiles that without its experimental
     first-class-function support, which a tuple of dispatchers would need.
+
+    The pair kernel is built in two parts: ``pair_split`` takes the parameters that
+    ``pair_params(params)`` selects (the pair terms' own, as nested 2-tuples for a sum),
+    and ``pair`` is their composition. A caller looping over pairs selects once, outside
+    the loop: indexing a tuple of arrays inside the per-pair kernel costs atomic reference
+    counting on every pair (ARCHITECTURE.md §6.5).
     """
 
     def index(k: int) -> int | None:
         return None if len(terms) == 1 else k
 
-    one_bodies = [
-        _one_body_term(t.one_body, index(k)) for k, t in enumerate(terms) if t.one_body is not None
-    ]
-    pairs = [
-        _pair_term(t.pair, t.cutoff, index(k)) for k, t in enumerate(terms) if t.pair is not None
-    ]
     one_body = _zero_one_body
-    pair = _zero_pair
-    if one_bodies:
-        one_body = one_bodies[0]
-        for f in one_bodies[1:]:
-            one_body = _sum_one_body(one_body, f)
-    if pairs:
-        pair = pairs[0]
-        for f in pairs[1:]:
-            pair = _sum_pair(pair, f)
-    return cast(Dispatcher, one_body), cast(Dispatcher, pair)
+    for k, t in enumerate(terms):
+        if t.one_body is not None:
+            term = _one_body_term(t.one_body, index(k))
+            one_body = term if one_body is _zero_one_body else _sum_one_body(one_body, term)
+    pair_split, pair_params = _zero_pair, _select(None)
+    for k, t in enumerate(terms):
+        if t.pair is not None:
+            term, select = _pair_term(t.pair, t.cutoff), _select(index(k))
+            if pair_split is _zero_pair:
+                pair_split, pair_params = term, select
+            else:
+                pair_split, pair_params = (
+                    _sum_pair_split(pair_split, term),
+                    _sum_select(pair_params, select),
+                )
+
+    @njit(nogil=True)
+    def pair(
+        dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
+    ) -> float:
+        return pair_split(dr, ui, uj, i, j, species_i, species_j, pair_params(params))
+
+    return _Combined(*(cast(Dispatcher, f) for f in (one_body, pair, pair_split, pair_params)))
 
 
 class Potential:
@@ -200,6 +240,10 @@ class Potential:
     one_body, pair
         Combined compiled kernels with the user signatures, taking the combined
         :attr:`params`. They return ``0.0`` if no term has such a function.
+    pair_params, pair_split
+        ``pair(..., params)`` is ``pair_split(..., pair_params(params))``. The energy
+        kernels select once per particle and loop with ``pair_split``, which avoids
+        indexing the ``params`` tuple for every pair.
     """
 
     def __init__(
@@ -237,7 +281,7 @@ class Potential:
         self.name = name
         self.has_one_body = any(t.one_body is not None for t in terms)
         self.has_pair = any(t.pair is not None for t in terms)
-        self.one_body, self.pair = _combine(terms)
+        self.one_body, self.pair, self.pair_split, self.pair_params = _combine(terms)
 
     def _term_params(self) -> tuple[Any, ...]:
         """Current ``params`` of each term."""

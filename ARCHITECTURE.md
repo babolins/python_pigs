@@ -73,6 +73,21 @@ Two consequences need managing:
   wavefunctions must be `@njit`-compilable. Observables, which run once per sweep (§7.5),
   may be plain Python.
 
+**Under review: is Numba fast enough?** The choice rested on two expectations: that Numba
+code would run close to ahead-of-time compiled code, and that the closure pattern would
+let LLVM inline the kernel chain. Step 7.5 measured a translation bisection at 2.7–9.9×
+slower than the same move written by hand in C, because calls between compiled closures
+were not inlined and paid reference counting on every array argument. After targeted
+fixes (step 7.6: parameters selected once per particle, `inline="always"` on the hot
+energy and DOF kernels) it is 1.4–1.75×. That gap is acceptable for now, but it took
+manual tuning that a C/C++ core would not have needed, and inlining stays fragile
+(it depends on code size). Re-measure against C whenever a hot path changes (new moves,
+the rotor DOF, pair trial terms, many-body potentials). If the gap grows or the tuning
+becomes a maintenance burden, revisit the architecture: for example a C++ core for the
+move/energy loop, with user potentials still written in Python and compiled in through
+Numba `cfunc`s or generated code. That would cost an indirect call per pair term (the
+option rejected in the table) unless the potential is generated as C++.
+
 ---
 
 ## 3. Layered structure
@@ -110,7 +125,7 @@ dispatch (around 1 µs each) is not acceptable.
 
 ### 4.1 Imaginary-time grid: `TimeGrid` (`pigs/path.py`)
 
-- `beta`, `n_slices` ($M$), `tau` $=\beta/(M-1)$, and `center` $=(M-1)/2$ (0-based).
+- `beta`, `n_slices` ($M$), `tau` $=\beta/(M-1)$, and `center_slice` $=(M-1)/2$ (0-based).
 - Validates $M$ against the requirements of the chosen action and move set (table in
   §6.2). The primitive action needs only an odd $M$, while the extrapolated action needs
   $(M-1)\equiv0 \pmod 8$. Bisection needs $M-1\ge2^L$.
@@ -263,9 +278,10 @@ Two alternatives were rejected:
 3. **Action kernels.** Built from the energy cache and the time grid (§6.2).
 4. **Move kernels.** Each move factory combines a DOF, the action and the trial
    wavefunction.
-5. **Schedule kernel.** Combines all moves into one `sweep(state, rng, n_steps, stats)`
-   function. Moves are selected by cumulative weight, and dispatch is a generated `if/elif`
-   chain over the compiled moves.
+5. **Schedule kernel.** Combines all moves into one compiled
+   `run_steps(state, scratch, rng, scales, n_steps, counts)`, which makes `n_steps` move
+   attempts; `Simulation.sweep()` runs `steps_per_sweep` of them. Moves are selected by
+   cumulative weight, and dispatch is a generated `if/elif` chain over the compiled moves.
 
 ### 5.3 Energy cache and ΔV (`pigs/potentials/kernels.py`)
 
@@ -416,8 +432,8 @@ read, so the move need not keep them in sync.
 
 | Kernel | Meaning |
 |---|---|
-| `delta_coarse(v_old, v_new, s0, s1, k)` | Primitive trapezoid at spacing $2^k$ over `s0, s0 + 2^k, …, s1`, with weight ½ at the path ends. Used at every intermediate bisection level, whatever the final action. |
-| `delta_full(v_old, v_new, s0, s1) -> (dlogw, ok)` | The final action. `ok = False` when the extrapolated weight is negative. |
+| `log_ratio_coarse(v_old, v_new, s0, s1, k)` | Primitive trapezoid at spacing $2^k$ over `s0, s0 + 2^k, …, s1`, with weight ½ at the path ends. Used at every intermediate bisection level, whatever the final action. |
+| `log_ratio_full(v_old, v_new, s0, s1) -> (dlogw, ok)` | The final action. `ok = False` when the extrapolated weight is negative. |
 | `validate(grid)` | Checks the grid constraints |
 
 - **`PrimitiveAction`** is the 2nd-order trapezoid, kept as a first-class option. It is
@@ -538,7 +554,7 @@ rotations.
 
 | Move | Parameters | Notes |
 |---|---|---|
-| `Bisection(dof, levels, scale)` | $L$ and the width multiplier | Ceperley multilevel bisection with early rejection. Level 0 moves an endpoint when the segment touches $s=0$ or $s=M-1$: it is drawn with `sample_near` around the bead at the other end of the segment, of width `scale · link_sigma(p, L)`, so the coarse free link cancels exactly for translations and nearly for rotors. |
+| `Bisection(dof, levels, scale)` | $L$ and the width multiplier | Ceperley multilevel bisection with early rejection. Stage 0 moves an endpoint when the segment touches $s=0$ or $s=M-1$: it is drawn with `sample_near` around the bead at the other end of the segment, of width `scale · link_sigma(p, L)`, so the coarse free link cancels exactly for translations and nearly for rotors. |
 | `SingleBead(dof, scale)` | | Local update. Mainly for testing. |
 | `RigidMove(dof, scale)` | Width as an absolute value, not tied to $\tau$ (N4) | Moves a whole worldline. Only the potential and the $\Psi_T$ ratio enter. |
 
@@ -546,7 +562,7 @@ rotations.
 - By default, `steps_per_sweep` is set so that every (particle, DOF, bead) is proposed
   about once per sweep.
 - All counters are `int64` (B4). For each move they cover attempts and acceptances in
-  total, per bisection level, and for negative weights. Per-slice and per-particle
+  total, per bisection stage, and for negative weights. Per-slice and per-particle
   histograms are optional.
 - **Step-size tuning** only happens during `equilibrate(tune=True)`. Each move's `scale`
   is adjusted towards a target acceptance and then frozen, because tuning during
@@ -570,6 +586,17 @@ pot = pigs.ExternalField(...) + pigs.DipoleDipole(...)  # composition
   compose as a flat tuple: term $k$ of `A + B + C` receives `params[k]`. Each term keeps
   its own `cutoff` and `images`, and a finite cutoff is applied inside the summed kernel
   (the term contributes exactly 0 beyond it).
+- The combined pair kernel exists in two forms: `pair(..., params)` takes the full `params`;
+  `pair_split(..., pair_params(params))` takes the pair terms' own parameters, selected
+  once by `pair_params` (a nested 2-tuple for a sum). The energy kernels loop over pairs
+  with the second form: selecting `params[k]` of a tuple of arrays inside a per-pair kernel
+  costs atomic reference counting (incref/decref of every array) on every pair, which was
+  70 % of a 64-particle open-boundary move (step 7.6).
+- **Inlining.** A compiled call that is not inlined pays an atomic incref/decref per array
+  argument that LLVM cannot remove. The kernels a move calls per bead (`particle_energy`,
+  `delta`, `commit`, the translation DOF's `sample_bridge`, `log_bridge_density` and
+  `log_link`) are therefore `inline="always"`; all other kernels are plain `@njit` (step 7.6,
+  validation/BENCHMARKS.md).
 - `Potential.validate(system)` runs once at setup: under periodic boundaries a
   minimum-image pair term needs `cutoff <= L_min/2`, and each built-in checks the DOFs it
   needs. `images="included"` is accepted under any boundary (with open boundaries there are
@@ -644,7 +671,7 @@ class BlockResult:
     index: int
     n_sweeps: int
     means: dict[str, np.ndarray]  # observable name → block mean
-    move_stats: dict[str, dict]  # per move: attempts, accepts, per-level, negative weights
+    move_stats: dict[str, dict]  # per move: attempts, accepts, per-stage, negative weights
     energy_drift: float
     wall_time: float
 ```

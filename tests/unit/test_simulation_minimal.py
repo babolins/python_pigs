@@ -16,6 +16,7 @@ from numba import njit
 import pigs
 from helpers.reference import GaussianPath, extrapolated_log_weight_exact
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
+from pigs.moves import default_schedule
 
 BETA = 2.0
 M = 9
@@ -135,7 +136,7 @@ def test_measure_returns_per_particle_energy_triple():
     v_c, t, e_mix = out["energy"]
     assert out["energy"].shape == (3,)
     assert t == pytest.approx(e_mix - v_c, abs=1e-12)
-    assert v_c == pytest.approx(sim.path.v_slice[sim.grid.center] / sim.system.n_particles)
+    assert v_c == pytest.approx(sim.path.v_slice[sim.grid.center_slice] / sim.system.n_particles)
 
 
 def test_measure_two_particles_with_different_masses():
@@ -151,11 +152,11 @@ def test_measure_two_particles_with_different_masses():
     v = 0.5 * np.sum(x**2, axis=1)
     e_local = lambda s: np.sum(lams * (2 * alpha - 4 * alpha**2 * x[s] ** 2)) + v[s]  # noqa: E731
     e_mix = 0.5 * (e_local(0) + e_local(M - 1))
-    v_c = v[sim.grid.center]
+    v_c = v[sim.grid.center_slice]
     expected = np.array([v_c, e_mix - v_c, e_mix]) / 2
     np.testing.assert_allclose(sim.measure()["energy"], expected, rtol=1e-10, atol=1e-12)
     # The simulation's own cache agrees with the direct evaluation.
-    assert sim.path.v_slice[sim.grid.center] == pytest.approx(v_c, rel=1e-10)
+    assert sim.path.v_slice[sim.grid.center_slice] == pytest.approx(v_c, rel=1e-10)
 
 
 # ---------------------------------------------------------------------- physics
@@ -235,9 +236,21 @@ def test_negative_initial_extrapolated_weight_names_the_block():
         )
 
 
-def test_default_schedule_is_not_available_yet():
-    with pytest.raises(NotImplementedError):
-        make_sim(moves=None)
+def test_moves_none_uses_the_default_schedule():
+    sim = make_sim(moves=None, seed=21)
+    grid = pigs.TimeGrid(BETA, M)
+    expected = default_schedule(sim.system, grid)  # M = 9: L = 3, rigid weight 7/81
+    assert (
+        sim.schedule.names == expected.names == ("Bisection(translation)", "RigidMove(translation)")
+    )
+    assert sim.schedule.weights.tolist() == pytest.approx(expected.weights.tolist())
+    assert sim.schedule.steps_per_sweep is None
+    # Hints for N = 1: Bisection M / 7 = 9/7, RigidMove 1; W = 88/81, sum(w/h) = 7/9 + 7/81 =
+    # 70/81; W / sum = 88/70 = 1.257 -> 2 (the Phase 6 sum of hints would give 3).
+    assert sim.steps_per_sweep == 2
+    sim.sweep()
+    stats = sim.move_stats
+    assert sum(stats[name]["attempts"] for name in expected.names) == 2
 
 
 # ---------------------------------------------------------------- other behaviour

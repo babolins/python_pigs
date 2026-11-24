@@ -17,15 +17,15 @@ if TYPE_CHECKING:
     from pigs.path import TimeGrid
 
 
-def make_delta_coarse(tau: float, n_slices: int) -> Callable:
-    """Compile ``delta_coarse(v_old, v_new, s0, s1, k) -> float`` (see
+def make_log_ratio_coarse(tau: float, n_slices: int) -> Callable:
+    """Compile ``log_ratio_coarse(v_old, v_new, s0, s1, k) -> float`` (see
     :class:`~pigs.action.base.ActionKernels`) for a grid of ``n_slices`` slices with time
     step ``tau``. Shared by every action: intermediate bisection levels always use the
     primitive action."""
     last = n_slices - 1
 
     @njit(nogil=True)
-    def delta_coarse(
+    def log_ratio_coarse(
         v_old: NDArray[np.float64],
         v_new: NDArray[np.float64],
         s0: int,
@@ -33,10 +33,10 @@ def make_delta_coarse(tau: float, n_slices: int) -> Callable:
         k: int,
     ) -> float:
         if k < 0 or s0 < 0 or s1 > last or s0 > s1:
-            raise ValueError("delta_coarse: bad range or level", s0, s1, k)
+            raise ValueError("log_ratio_coarse: bad range or level", s0, s1, k)
         h = 1 << k
         if (s1 - s0) % h != 0:
-            raise ValueError("delta_coarse: range not aligned to spacing", s0, s1, k)
+            raise ValueError("log_ratio_coarse: range not aligned to spacing", s0, s1, k)
         total = 0.0
         for s in range(s0, s1 + 1, h):
             d = v_new[s] - v_old[s]
@@ -45,7 +45,7 @@ def make_delta_coarse(tau: float, n_slices: int) -> Callable:
             total += d
         return -(h * tau) * total
 
-    return delta_coarse
+    return log_ratio_coarse
 
 
 class PrimitiveAction(Action):
@@ -57,12 +57,12 @@ class PrimitiveAction(Action):
 
     def build_kernels(self, grid: TimeGrid) -> ActionKernels:
         self.validate(grid)
-        delta_coarse = make_delta_coarse(grid.tau, grid.n_slices)
+        log_ratio_coarse = make_log_ratio_coarse(grid.tau, grid.n_slices)
 
         @njit(nogil=True)
-        def delta_full(
+        def log_ratio_full(
             v_old: NDArray[np.float64], v_new: NDArray[np.float64], s0: int, s1: int
         ) -> tuple[float, bool]:
-            return delta_coarse(v_old, v_new, s0, s1, 0), True
+            return log_ratio_coarse(v_old, v_new, s0, s1, 0), True
 
-        return ActionKernels(delta_coarse, delta_full)
+        return ActionKernels(log_ratio_coarse, log_ratio_full)

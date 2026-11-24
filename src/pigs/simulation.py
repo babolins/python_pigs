@@ -17,7 +17,7 @@ from pigs.action import ExtrapolatedAction
 from pigs.action.base import Action
 from pigs.boundary import OpenBoundary
 from pigs.moves.base import DOF_INDEX, MoveContext, MoveState, allocate_scratch
-from pigs.moves.schedule import MoveSchedule
+from pigs.moves.schedule import MoveSchedule, default_schedule
 from pigs.observables.base import Observable
 from pigs.path import InitialCondition, Path, PathView, TimeGrid
 from pigs.potentials.base import CustomPotential, Potential
@@ -125,7 +125,8 @@ class Simulation:
         (ARCHITECTURE.md §5.2).
 
         In order: ``potential.validate(system)``, ``trial.validate(system)``,
-        ``action.validate(grid)`` and ``moves.validate(grid, system)``; observable names
+        ``action.validate(grid)`` and ``moves.validate(grid, system)`` (``moves=None`` is
+        :func:`~pigs.moves.default_schedule` for the system and grid); observable names
         must be unique. The path comes from ``initial`` (``None``: every position at the
         origin and every orientation along ``+z``) and its energy cache is filled. The
         initial slice energies must be finite, and the initial path must have a positive
@@ -137,15 +138,13 @@ class Simulation:
         ValueError
             For any failed validation, a duplicate observable name, a non-finite initial
             energy (naming the slice) or a negative initial weight (naming the block).
-        NotImplementedError
-            If ``moves`` is ``None`` (the default schedule arrives in Phase 7).
         """
         potential.validate(system)
         trial.validate(system)
         action = ExtrapolatedAction() if action is None else action
         action.validate(grid)
         if moves is None:
-            raise NotImplementedError("the default move schedule arrives in Phase 7")
+            moves = default_schedule(system, grid)
         moves.validate(grid, system)
         names = [obs.name for obs in observables]
         if len(set(names)) != len(names):
@@ -180,7 +179,7 @@ class Simulation:
         action_kernels = action.build_kernels(grid)
         v = self.path.v_slice
         try:
-            action_kernels.delta_full(v, v, 0, grid.n_slices - 1)
+            action_kernels.log_ratio_full(v, v, 0, grid.n_slices - 1)
         except RuntimeError as err:
             # The action's message names the block; Numba keeps its parts as separate args.
             raise ValueError("initial path: " + " ".join(map(str, err.args))) from err
@@ -198,7 +197,7 @@ class Simulation:
                     self.energy_kernels,
                     self.trial_kernels,
                 )
-        self._sweep = moves.build_sweep(contexts)
+        self._run_steps = moves.build_runner(contexts)
         self._counts, self._stats = moves.new_stats()
         self._scales = np.array([m.scale for m in moves.moves], dtype=np.float64)
         self.steps_per_sweep = moves.resolve_steps_per_sweep(system.n_particles, grid)
@@ -220,7 +219,7 @@ class Simulation:
 
     def step(self, n: int) -> None:
         """Run ``n`` move attempts (for custom drivers)."""
-        self._sweep(self._state, self._scratch, self.rng, self._scales, n, self._counts)
+        self._run_steps(self._state, self._scratch, self.rng, self._scales, n, self._counts)
 
     def equilibrate(
         self, n_sweeps: int, *, tune: bool = False, target_acceptance: float = 0.5

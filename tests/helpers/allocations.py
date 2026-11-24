@@ -8,8 +8,8 @@ imported, so this runs as a separate process (see tests/unit/test_allocations.py
 It prints a JSON object ``{"<case>.<kernel>": allocations per call}``, with the DOF cases
 one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``), and the
 ``log_ratio`` kernel of the built-in and a one- plus two-body trial, and the
-``delta_coarse`` and ``delta_full`` kernels of both actions, and the SingleBead move
-kernel (translation and rotation, primitive and extrapolated action). Each kernel is
+``log_ratio_coarse`` and ``log_ratio_full`` kernels of both actions, and the move kernels
+(SingleBead, Bisection and RigidMove; see :func:`move_cases`). Each kernel is
 called in a compiled loop of two different lengths; the difference in allocation counts,
 divided by the difference in length, cancels any one-off allocations in the loop itself.
 """
@@ -29,7 +29,7 @@ from helpers.sphere import random_unit
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import DOFKernels, LinearRotor, Translation
-from pigs.moves import SingleBead
+from pigs.moves import Bisection, RigidMove, SingleBead
 from pigs.path import TimeGrid
 from pigs.potentials.base import Potential
 from pigs.potentials.library import (
@@ -304,7 +304,7 @@ def trial_cases() -> dict:
 
 
 def action_cases() -> dict:
-    """Allocations per call of ``delta_coarse`` and ``delta_full`` of both actions, on an
+    """Allocations per call of ``log_ratio_coarse`` and ``log_ratio_full`` of both actions, on an
     action grid with M = 17 (valid for both)."""
     grid = TimeGrid(1.0, 17)
     rng = np.random.default_rng(3)
@@ -312,53 +312,56 @@ def action_cases() -> dict:
     result = {}
     for label, action in [("primitive", PrimitiveAction()), ("extrapolated", ExtrapolatedAction())]:
         kernels = action.build_kernels(grid)
-        delta_coarse, delta_full = kernels.delta_coarse, kernels.delta_full
+        log_ratio_coarse, log_ratio_full = kernels.log_ratio_coarse, kernels.log_ratio_full
 
         @njit(nogil=True)
-        def coarse(v_old, v_new, count, delta_coarse=delta_coarse):
+        def coarse(v_old, v_new, count, log_ratio_coarse=log_ratio_coarse):
             total = 0.0
             for _ in range(count):
-                total += delta_coarse(v_old, v_new, 2, 10, 1)
+                total += log_ratio_coarse(v_old, v_new, 2, 10, 1)
             return total
 
         @njit(nogil=True)
-        def full(v_old, v_new, count, delta_full=delta_full):
+        def full(v_old, v_new, count, log_ratio_full=log_ratio_full):
             total = 0.0
             for _ in range(count):
-                ratio, ok = delta_full(v_old, v_new, 3, 11)
+                ratio, ok = log_ratio_full(v_old, v_new, 3, 11)
                 if ok:
                     total += ratio
             return total
 
-        result[f"action-{label}.delta_coarse"] = count_per_call(coarse, v_old, v_new)
-        result[f"action-{label}.delta_full"] = count_per_call(full, v_old, v_new)
+        result[f"action-{label}.log_ratio_coarse"] = count_per_call(coarse, v_old, v_new)
+        result[f"action-{label}.log_ratio_full"] = count_per_call(full, v_old, v_new)
     return result
 
 
 def move_cases() -> dict:
-    """Allocations per call of the SingleBead kernel (translation and rotation, both
-    actions) on 3 interacting particles with translation and rotation, M = 9."""
+    """Allocations per call of the move kernels on 3 interacting particles with
+    translation and rotation, M = 9: SingleBead for 2 DOFs x 2 actions, and Bisection
+    (levels 2) and RigidMove for 2 DOFs with the extrapolated action."""
     system = System(3, translation=Translation(3, 0.5), rotation=LinearRotor(1.0))
     potential = HarmonicTrap(1.0) + DipoleDipole(1.0)
     trial = GaussianTrial(0.3) * FieldAlignedRotorTrial(0.5)
     rng = np.random.Generator(np.random.PCG64DXSM(4))
-    result = {}
+    cases = []
     for dof in ("translation", "rotation"):
-        for label, action in [
-            ("primitive", PrimitiveAction()),
-            ("extrapolated", ExtrapolatedAction()),
-        ]:
-            st = move_setup(system, TimeGrid(1.0, 9), potential, trial, action, SingleBead(dof))
-            kernel = st.kernel
+        cases.append((f"singlebead-{dof}-primitive", PrimitiveAction(), SingleBead(dof)))
+        cases.append((f"singlebead-{dof}-extrapolated", ExtrapolatedAction(), SingleBead(dof)))
+        cases.append((f"bisection-{dof}-extrapolated", ExtrapolatedAction(), Bisection(dof, 2)))
+        cases.append((f"rigid-{dof}-extrapolated", ExtrapolatedAction(), RigidMove(dof, 0.1)))
+    result = {}
+    for label, action, move in cases:
+        st = move_setup(system, TimeGrid(1.0, 9), potential, trial, action, move)
+        kernel = st.kernel
 
-            @njit(nogil=True)
-            def run(state, scratch, rng, scale, counts, count, kernel=kernel):
-                for _ in range(count):
-                    kernel(state, scratch, rng, scale, counts)
+        @njit(nogil=True)
+        def run(state, scratch, rng, scale, counts, count, kernel=kernel):
+            for _ in range(count):
+                kernel(state, scratch, rng, scale, counts)
 
-            result[f"move-singlebead-{dof}-{label}.kernel"] = count_per_call(
-                run, st.state, st.scratch, rng, 1.0, st.counts
-            )
+        result[f"move-{label}.kernel"] = count_per_call(
+            run, st.state, st.scratch, rng, move.scale, st.counts
+        )
     return result
 
 

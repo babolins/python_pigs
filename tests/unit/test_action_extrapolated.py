@@ -1,8 +1,8 @@
 """Tests for pigs.action.extrapolated.ExtrapolatedAction (constructor, validation and the
-kernels ``delta_coarse`` / ``delta_full``).
+kernels ``log_ratio_coarse`` / ``log_ratio_full``).
 
 Block-level numerics of ``log_shape`` and ``block_log_weight`` are tested in
-``test_action_blocks.py``; here they are exercised only through ``delta_full``. For moderate
+``test_action_blocks.py``; here they are exercised only through ``log_ratio_full``. For moderate
 energies the reference is a plain NumPy evaluation of the defining formula written below
 (not pigs code); where that would overflow, underflow or cancel, the decimal reference
 ``extrapolated_log_weight_exact`` is used, subtracting as Decimals before converting.
@@ -135,7 +135,7 @@ def test_default_policy_is_reject():
     v_old = np.ones(17)
     v_new = np.full(17, np.nan)
     v_new[0:5] = negative_block()
-    assert k.delta_full(v_old, v_new, 0, 4) == (-np.inf, False)
+    assert k.log_ratio_full(v_old, v_new, 0, 4) == (-np.inf, False)
 
 
 def test_policy_raise_accepted():
@@ -145,7 +145,7 @@ def test_policy_raise_accepted():
     v_new = np.full(17, np.nan)
     v_new[0:5] = negative_block()
     with pytest.raises(RuntimeError):
-        k.delta_full(np.ones(17), v_new, 0, 4)
+        k.log_ratio_full(np.ones(17), v_new, 0, 4)
 
 
 @pytest.mark.parametrize("bad", ["Reject", "accept", "", "raise ", None, 0, True])
@@ -190,12 +190,12 @@ def test_validate_accepts_valid(m):
     )
 
 
-# ---------------------------------------------------------------- delta_coarse
+# ---------------------------------------------------------------- log_ratio_coarse
 
 
 @pytest.mark.parametrize("m", GRIDS)
-def test_delta_coarse_equals_primitive(m):
-    """delta_coarse is the primitive kernel: same values as PrimitiveAction's."""
+def test_log_ratio_coarse_equals_primitive(m):
+    """log_ratio_coarse is the primitive kernel: same values as PrimitiveAction's."""
     rng = np.random.default_rng(100 + m)
     prim = PrimitiveAction().build_kernels(TimeGrid(BETA, m))
     ext = kernels(m)
@@ -206,8 +206,8 @@ def test_delta_coarse_equals_primitive(m):
             s0 = int(rng.integers(0, m))
             s1 = s0 + h * int(rng.integers(0, (m - 1 - s0) // h + 1))
             v_old, v_new = moderate(rng, m), moderate(rng, m)
-            got = ext.delta_coarse(v_old, v_new, s0, s1, k)
-            assert got == prim.delta_coarse(v_old, v_new, s0, s1, k)
+            got = ext.log_ratio_coarse(v_old, v_new, s0, s1, k)
+            assert got == prim.log_ratio_coarse(v_old, v_new, s0, s1, k)
             # from-scratch trapezoid at spacing h (1/2 at the path ends); rounding only
             want = 0.0
             for s in range(s0, s1 + 1, h):
@@ -216,16 +216,16 @@ def test_delta_coarse_equals_primitive(m):
             assert abs(got - want) <= 32 * EPS * (h * tau * np.abs(v_new - v_old).sum() + 1)
 
 
-def test_delta_coarse_validates_range():
-    """delta_coarse raises ValueError for misaligned or out-of-range arguments."""
+def test_log_ratio_coarse_validates_range():
+    """log_ratio_coarse raises ValueError for misaligned or out-of-range arguments."""
     ext = kernels(17)
     v = np.ones(17)
     for args in [(0, 3, 1), (4, 2, 0), (-1, 4, 0), (0, 17, 0), (0, 8, -1)]:
         with pytest.raises(ValueError):
-            ext.delta_coarse(v, v, *args)
+            ext.log_ratio_coarse(v, v, *args)
 
 
-# ------------------------------------------------------------------ delta_full
+# ------------------------------------------------------------------ log_ratio_full
 
 
 @pytest.mark.parametrize("m", GRIDS)
@@ -234,7 +234,7 @@ def test_constant_potential_shift_whole_path(m):
     tau = tau_of(m)
     n_blocks = (m - 1) // 4
     for v, vp in [(0.0, 1.0), (2.0, -1.5), (1e3, 1e3 + 1), (-1e3, 5.0), (1e8, -1e8)]:
-        d, ok = kernels(m).delta_full(np.full(m, v), np.full(m, vp), 0, m - 1)
+        d, ok = kernels(m).log_ratio_full(np.full(m, v), np.full(m, vp), 0, m - 1)
         assert ok is True
         want = -4 * tau * (vp - v) * n_blocks
         # rounding of ln f (~eps) per block plus the exact ΔV sum
@@ -243,13 +243,13 @@ def test_constant_potential_shift_whole_path(m):
 
 @pytest.mark.parametrize("m", GRIDS)
 def test_matches_from_scratch_random_ranges(m):
-    """delta_full equals the from-scratch difference of sum_blocks ln w for random ranges."""
+    """log_ratio_full equals the from-scratch difference of sum_blocks ln w for random ranges."""
     rng = np.random.default_rng(200 + m)
     tau = tau_of(m)
     ranges = all_ranges(m) if m == 9 else random_ranges(rng, m, 60)
     for s0, s1 in ranges:
         v_old, v_new = moderate(rng, m), moderate(rng, m)  # v_new differs everywhere
-        d, ok = kernels(m).delta_full(v_old, v_new, s0, s1)
+        d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True
         assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
 
@@ -284,7 +284,7 @@ def test_edge_ranges(m, s0, s1):
     rng = np.random.default_rng(300 + 31 * s0 + s1)
     tau = tau_of(m)
     v_old, v_new = moderate(rng, m), moderate(rng, m)
-    d, ok = kernels(m).delta_full(v_old, v_new, s0, s1)
+    d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
     assert ok is True
     assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
 
@@ -296,7 +296,7 @@ def test_single_slice_at_boundary_touches_two_blocks():
     v_old = moderate(rng, m)
     v_new = v_old.copy()
     v_new[4] += 0.7
-    d, _ = kernels(m).delta_full(v_old, v_new, 4, 4)
+    d, _ = kernels(m).log_ratio_full(v_old, v_new, 4, 4)
     both = numpy_delta(v_old, v_new, 4, 4, tau)
     one = numpy_block_logs(v_new[0:5], tau)[0] - numpy_block_logs(v_old[0:5], tau)[0]  # type: ignore[operator]  # positive blocks
     assert abs(d - both) <= tol(v_old, v_new, 4, 4, tau)
@@ -313,7 +313,7 @@ def test_poison_only_touched_blocks_evaluated(m):
     for s0, s1 in ranges:
         v_old, v_new = moderate(rng, m), moderate(rng, m)
         po, pn = poisoned(v_old, v_new, s0, s1)
-        d, ok = kernels(m).delta_full(po, pn, s0, s1)
+        d, ok = kernels(m).log_ratio_full(po, pn, s0, s1)
         assert ok is True
         assert np.isfinite(d), (s0, s1)
         assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
@@ -331,7 +331,7 @@ def test_poison_negative_policies():
     # The untouched block cancels in the difference, so the reference uses the clean path.
     want = exact_delta(v_clean, v_new, 5, 6, tau)
     for policy in ("reject", "raise"):
-        d, ok = kernels(17, BETA, policy).delta_full(po, pn, 5, 6)
+        d, ok = kernels(17, BETA, policy).log_ratio_full(po, pn, 5, 6)
         assert ok is True
         assert want is not None
         assert abs(d - want) <= tol(v_old, v_new, 5, 6, tau)
@@ -347,11 +347,11 @@ def test_negative_proposal_reject():
     v_old = moderate(rng, m)
     v_new = np.full(m, np.nan)
     v_new[0:5] = negative_block()
-    assert kernels(m).delta_full(v_old, v_new, 0, 4) == (-np.inf, False)
+    assert kernels(m).log_ratio_full(v_old, v_new, 0, 4) == (-np.inf, False)
     # in the second of two touched blocks, with the first one fine
     v_new = v_old.copy()
     v_new[4:9] = negative_block()
-    d, ok = kernels(m).delta_full(v_old, v_new, 2, 8)
+    d, ok = kernels(m).log_ratio_full(v_old, v_new, 2, 8)
     assert d == -np.inf
     assert ok is False
 
@@ -364,7 +364,7 @@ def test_negative_proposal_raise():
     v_new = np.full(m, np.nan)
     v_new[8:13] = negative_block()
     with pytest.raises(RuntimeError, match="negative_policy='raise'"):
-        kernels(m, BETA, "raise").delta_full(v_old, v_new, 8, 12)
+        kernels(m, BETA, "raise").log_ratio_full(v_old, v_new, 8, 12)
 
 
 @pytest.mark.parametrize("policy", ["reject", "raise"])
@@ -377,7 +377,7 @@ def test_negative_current_raises_with_slices(policy):
     v_old[8:13] = negative_block()  # block 2: slices 8..12
     v_new = moderate(rng, m)
     with pytest.raises(RuntimeError, match="current configuration") as info:
-        kernels(m, BETA, policy).delta_full(v_old, v_new, 10, 10)
+        kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 10, 10)
     msg = str(info.value)
     assert re.search(r"\b8\b", msg) and re.search(r"\b12\b", msg)
 
@@ -393,7 +393,7 @@ def test_negative_current_raises_even_if_proposal_negative_or_fixed(policy):
         v_new = np.full(m, np.nan)
         v_new[0:5] = new_block
         with pytest.raises(RuntimeError, match="current configuration"):
-            kernels(m, BETA, policy).delta_full(v_old, v_new, 0, 4)
+            kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 0, 4)
 
 
 def test_negative_current_in_untouched_block_is_ignored():
@@ -404,7 +404,7 @@ def test_negative_current_in_untouched_block_is_ignored():
     v_old[8:13] = negative_block()
     v_new = moderate(rng, m)
     for policy in ("reject", "raise"):
-        d, ok = kernels(m, BETA, policy).delta_full(v_old, v_new, 0, 3)
+        d, ok = kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 0, 3)
         assert ok is True
         # block 0 only: compare with the numpy block logs directly
         p = proposed_path(v_old, v_new, 0, 3)
@@ -423,7 +423,7 @@ def test_first_negative_block_in_order_raises_under_raise():
     v_new[0:13] = moderate(rng, 13)
     v_new[0:5] = negative_block()
     with pytest.raises(RuntimeError, match="negative_policy='raise'") as info:
-        kernels(m, BETA, "raise").delta_full(v_old, v_new, 0, 12)
+        kernels(m, BETA, "raise").log_ratio_full(v_old, v_new, 0, 12)
     assert "current configuration" not in str(info.value)
 
 
@@ -433,8 +433,8 @@ def test_positive_proposals_do_not_raise(policy):
     rng = np.random.default_rng(17)
     m = 17
     v_old, v_new = moderate(rng, m), moderate(rng, m)
-    a = kernels(m, BETA, policy).delta_full(v_old, v_new, 3, 9)
-    b = kernels(m).delta_full(v_old, v_new, 3, 9)
+    a = kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 3, 9)
+    b = kernels(m).log_ratio_full(v_old, v_new, 3, 9)
     assert a == b
     assert a[1] is True
 
@@ -444,14 +444,14 @@ def test_positive_proposals_do_not_raise(policy):
 
 @pytest.mark.parametrize("c", [1.0, -7.0, 1e3, 1e6, 1e8, -1e8])
 def test_shift_invariance(c):
-    """Adding C to every slice of both arrays leaves delta_full unchanged (to rounding)."""
+    """Adding C to every slice of both arrays leaves log_ratio_full unchanged (to rounding)."""
     rng = np.random.default_rng(500)
     m, tau = 17, tau_of(17)
     for s0, s1 in [(0, 16), (3, 9), (4, 4), (16, 16)]:
         v_old, v_new = moderate(rng, m), moderate(rng, m)
         base = exact_delta(v_old, v_new, s0, s1, tau)
         assert base is not None
-        d, ok = kernels(m).delta_full(v_old + c, v_new + c, s0, s1)
+        d, ok = kernels(m).log_ratio_full(v_old + c, v_new + c, s0, s1)
         assert ok is True
         # input rounding eps*|C| per slice enters through tau and the block differences
         assert abs(d - base) <= 32 * EPS * (tau * 2 * m * (abs(c) + 2) + 1)
@@ -467,7 +467,7 @@ def test_large_offsets_match_decimal_reference(offset):
         v_new = offset + rng.random(m)
         want = exact_delta(v_old, v_new, s0, s1, tau)
         assert want is not None
-        d, ok = kernels(m).delta_full(v_old, v_new, s0, s1)
+        d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True and np.isfinite(d)
         assert abs(d - want) <= tol(v_old, v_new, s0, s1, tau)
 
@@ -482,7 +482,7 @@ def test_very_large_tau_v_where_legacy_underflows():
         v_new = 50.0 + 0.03 * rng.random(m)
         want = exact_delta(v_old, v_new, s0, s1, tau)
         assert want is not None
-        d, ok = kernels(m, beta).delta_full(v_old, v_new, s0, s1)
+        d, ok = kernels(m, beta).log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True and np.isfinite(d)
         assert abs(d - want) <= tol(v_old, v_new, s0, s1, tau)
 
@@ -496,7 +496,7 @@ def test_hard_core_bead(s):
     v_old = moderate(rng, m)
     v_new = v_old.copy()
     v_new[s] += 1e8
-    d, ok = kernels(m).delta_full(v_old, v_new, s, s)
+    d, ok = kernels(m).log_ratio_full(v_old, v_new, s, s)
     assert not np.isnan(d)
     want = exact_delta(v_old, v_new, s, s, tau)
     if s % 4 in (1, 3):
@@ -519,7 +519,7 @@ def test_hard_core_bead_with_range_and_poison():
     v_new = moderate(rng, m)
     v_new[6] += 1e8  # middle of block 1
     po, pn = poisoned(v_old, v_new, 3, 10)
-    d, ok = kernels(m).delta_full(po, pn, 3, 10)
+    d, ok = kernels(m).log_ratio_full(po, pn, 3, 10)
     want = exact_delta(v_old, v_new, 3, 10, tau)
     assert want is not None and ok is True
     assert abs(d - want) <= 2 * tol(v_old, v_new, 3, 10, tau) + 32 * EPS * tau * 1e8
@@ -534,7 +534,7 @@ def test_null_proposal_is_exactly_zero(offset):
     for s0, s1 in [(0, 16), (4, 4), (3, 9), (0, 0), (16, 16), (5, 6)]:
         v_new = np.full(m, np.nan)
         v_new[s0 : s1 + 1] = v_old[s0 : s1 + 1]
-        d, ok = kernels(m).delta_full(v_old, v_new, s0, s1)
+        d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
         assert d == 0.0 and ok is True
         assert str(d) == "0.0"  # +0.0 not -0.0
 
@@ -546,7 +546,7 @@ def test_null_proposal_with_negative_current_still_raises():
     v_old = moderate(rng, m)
     v_old[0:5] = negative_block()
     with pytest.raises(RuntimeError, match="current configuration"):
-        kernels(m).delta_full(v_old, v_old.copy(), 1, 1)
+        kernels(m).log_ratio_full(v_old, v_old.copy(), 1, 1)
 
 
 # ------------------------------------------------------------- smallest grid, M = 9
@@ -559,7 +559,7 @@ def test_smallest_grid_two_blocks():
     k = kernels(9)
     v_old, v_new = moderate(rng, m), moderate(rng, m)
     for s0, s1 in [(0, 3), (4, 4), (5, 8), (0, 8)]:
-        d, ok = k.delta_full(v_old, v_new, s0, s1)
+        d, ok = k.log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True
         assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
     # the shared slice changes both blocks; slice 3 changes block 0 only
@@ -567,13 +567,13 @@ def test_smallest_grid_two_blocks():
     pn[3] = v_old[3] + 0.5
     po = v_old.copy()
     po[5:9] = np.nan
-    d, _ = k.delta_full(po, pn, 3, 3)
+    d, _ = k.log_ratio_full(po, pn, 3, 3)
     assert np.isfinite(d)
 
 
 @pytest.mark.parametrize("args", [(3, 2), (-1, 2), (0, 17), (0, 20), (-3, -1), (17, 17)])
-def test_delta_full_validates_range(args):
-    """delta_full raises ValueError unless 0 <= s0 <= s1 <= M - 1."""
+def test_log_ratio_full_validates_range(args):
+    """log_ratio_full raises ValueError unless 0 <= s0 <= s1 <= M - 1."""
     v = np.ones(17)
     with pytest.raises(ValueError):
-        kernels(17).delta_full(v, v, *args)
+        kernels(17).log_ratio_full(v, v, *args)

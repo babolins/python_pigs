@@ -38,7 +38,7 @@ class MixedEnergy(ObservableBase):
             system.B_array(),
             system.species_array(),
             system.n_particles,
-            grid.center,
+            grid.center_slice,
         )
 
     def measure(self, view: PathView) -> np.ndarray:

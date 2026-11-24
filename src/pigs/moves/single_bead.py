@@ -36,7 +36,7 @@ class SingleBead(Move):
        - the change of ``log_link(·, ·, p, 0)`` over the links ``(s-1, s)`` and
          ``(s, s+1)`` that exist;
        - the action term: ``dv = energy.delta(...)``, ``v_new[s] = v_slice[s] + dv`` and
-         ``(dlogw, ok) = action.delta_full(v_slice, v_new, s, s)``;
+         ``(dlogw, ok) = action.log_ratio_full(v_slice, v_new, s, s)``;
        - at ``s == 0`` or ``s == M - 1``, the trial ratio ``trial.log_ratio`` on that
          slice.
     4. If ``ok`` is ``False``, count a negative weight and reject without drawing.
@@ -49,7 +49,7 @@ class SingleBead(Move):
         dof, energy, trial = context.dof, context.energy, context.trial
         sample_near, bridge_sigma, log_link = dof.sample_near, dof.bridge_sigma, dof.log_link
         delta, commit = energy.delta, energy.commit
-        delta_full, log_ratio = context.action.delta_full, trial.log_ratio
+        log_ratio_full, log_ratio = context.action.log_ratio_full, trial.log_ratio
         dof_index = context.dof_index
         n_slices = context.grid.n_slices
 
@@ -81,7 +81,7 @@ class SingleBead(Move):
                 cache, scratch.pair_out, scratch.work,
             )  # fmt: skip
             scratch.v_new[s] = cache.v_slice[s] + dv
-            dlogw, ok = delta_full(cache.v_slice, scratch.v_new, s, s)
+            dlogw, ok = log_ratio_full(cache.v_slice, scratch.v_new, s, s)
             if not ok:
                 counts[NEGATIVE_WEIGHTS] += 1
                 return

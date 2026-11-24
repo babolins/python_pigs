@@ -438,9 +438,9 @@ class TransferMatrix:
 
     def correlation(self, f: np.ndarray, g: np.ndarray, s: int, t: int) -> float:
         """``<f(x_s) g(x_t)>`` for functions given at the nodes."""
-        return self._sweep({s: f, t: g} if s != t else {s: f * g}) / self._sweep({})
+        return self._chain_product({s: f, t: g} if s != t else {s: f * g}) / self._chain_product({})
 
-    def _sweep(self, insert: dict[int, np.ndarray]) -> float:
+    def _chain_product(self, insert: dict[int, np.ndarray]) -> float:
         """Path integral with diagonal insertions, up to a factor common to all calls."""
         ones = np.ones_like(self.nodes)
         vec = self.psi
@@ -463,7 +463,7 @@ class TransferMatrix:
 
     @cached_property
     def _log_norm(self) -> float:
-        # Fixed reference scale so that _sweep values stay O(1); computed with no insertions.
+        # Fixed reference scale so that _chain_product values stay O(1) (no insertions).
         vec, log_scale = self.psi, 0.0
         for _ in range(self.n_blocks):
             v = sum(

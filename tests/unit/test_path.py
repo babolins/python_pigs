@@ -261,7 +261,7 @@ def test_center_ends_and_slices(rng):
     x = rng.standard_normal((M, 3, 2))
     u = rng.standard_normal((M, 3, 3))
     view = Path.from_initial(GRID, system, (x, u), rng).view()
-    c = GRID.center
+    c = GRID.center_slice
 
     xc, uc = view.center()
     np.testing.assert_array_equal(xc, x[c])
@@ -282,7 +282,7 @@ def test_center_ends_and_slices(rng):
 
 
 @pytest.mark.parametrize(
-    ("window", "error"), [(GRID.center + 1, ValueError), (-1, ValueError), (1.0, TypeError)]
+    ("window", "error"), [(GRID.center_slice + 1, ValueError), (-1, ValueError), (1.0, TypeError)]
 )
 def test_slices_window_too_large_raises(window, error):
     """Edge case: slices(w) with 2w + 1 > M raises."""
@@ -341,7 +341,7 @@ def test_unwrapped_worldlines_are_continuous(lengths, rng):
 
     y = view.unwrapped()
     assert y.shape == view.x.shape and y.flags.writeable
-    c = grid.center
+    c = grid.center_slice
     np.testing.assert_array_equal(y[c], view.x[c])
     links = np.diff(y, axis=0)
     np.testing.assert_allclose(links, box.displacement(view.x[1:], view.x[:-1]), rtol=0, atol=1e-13)

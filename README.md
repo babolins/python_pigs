@@ -513,7 +513,7 @@ sim.equilibrate(n_sweeps=2000, tune=True)
 for block in sim.run(n_blocks=500, sweeps_per_block=50):
     block.index  # block number
     block.means  # {"energy": array(3), "g_r": array(100), ...}
-    block.move_stats  # per move: attempts, accepts, per-level acceptance, negative weights
+    block.move_stats  # per move: attempts, accepts, per-stage acceptance, negative weights
     block.energy_drift  # largest drift found by the periodic energy recomputation
     block.wall_time
 ```

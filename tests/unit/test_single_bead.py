@@ -5,6 +5,7 @@ test_single_bead_systems.py. Here every attempt is made from Python, one at a ti
 that the state before and after can be compared bit for bit.
 """
 
+import functools
 from typing import Literal
 
 import numpy as np
@@ -12,7 +13,7 @@ import pytest
 from numba import njit
 
 import pigs
-from helpers.harness import MoveSetup, move_setup
+from helpers.harness import MoveSetup, move_setup, reset_path
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 from pigs.potentials.kernels import allocate_cache
@@ -64,7 +65,8 @@ def assert_cache_consistent(setup: MoveSetup, strategy: str) -> None:
         np.testing.assert_allclose(cache.pair, fresh.pair, rtol=1e-9, atol=1e-10)
 
 
-def interacting_setup(dof: str, strategy: str, *, translation_only: bool = False) -> MoveSetup:
+@functools.cache
+def _interacting_setup(dof: str, strategy: str, translation_only: bool) -> MoveSetup:
     """3 particles in 3D, trap + dipole-dipole, a one-body trial on the moved DOF."""
     translation = pigs.Translation(3, 0.5)
     if translation_only:
@@ -84,6 +86,11 @@ def interacting_setup(dof: str, strategy: str, *, translation_only: bool = False
         pigs.SingleBead(dof),
         strategy=strategy,  # type: ignore[arg-type]  # parametrised over valid strategies
     )
+
+
+def interacting_setup(dof: str, strategy: str, *, translation_only: bool = False) -> MoveSetup:
+    """The shared compiled setup (one per configuration) started from a fresh path."""
+    return reset_path(_interacting_setup(dof, strategy, translation_only))  # type: ignore[return-value]  # a MoveSetup in, a MoveSetup out
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -241,6 +248,7 @@ def test_periodic_box_keeps_positions_wrapped_and_cache_consistent():
 def test_same_seeds_give_identical_paths():
     paths = []
     for _ in range(2):
+        # Same compiled setup as the accept/reject test; reset_path restarts the chain.
         setup = interacting_setup("rotation", "particle")
         rng = make_rng(21)
         for _ in range(200):

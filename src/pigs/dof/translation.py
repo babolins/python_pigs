@@ -115,7 +115,10 @@ class Translation(DegreeOfFreedom):
                 out[i] = old[i] + sigma * rng.standard_normal()
             wrap(out)
 
-        @njit(nogil=True)
+        # ``sample_bridge``, ``log_bridge_density`` and ``log_link`` are ``inline="always"``:
+        # a bisection move calls them for every midpoint, and a call that is not inlined
+        # pays an atomic incref/decref per array argument (step 7.6: 2.5x -> 1.8x of C).
+        @njit(nogil=True, inline="always")
         def sample_bridge(
             a: np.ndarray, b: np.ndarray, sigma: float, rng: np.random.Generator, out: np.ndarray
         ) -> None:
@@ -155,7 +158,7 @@ class Translation(DegreeOfFreedom):
                 total += log_gaussian_component(min_image(x[i] - centre[i], i), i, inv)
             return total
 
-        @njit(nogil=True)
+        @njit(nogil=True, inline="always")
         def log_bridge_density(x: np.ndarray, a: np.ndarray, b: np.ndarray, sigma: float) -> float:
             if sigma == 0.0:
                 return 0.0
@@ -174,7 +177,7 @@ class Translation(DegreeOfFreedom):
         def link_sigma(p: int, k: int) -> float:
             return link_sigma_table[p, k]
 
-        @njit(nogil=True)
+        @njit(nogil=True, inline="always")
         def log_link(a: np.ndarray, b: np.ndarray, p: int, k: int) -> float:
             coef = link_coef[p, k]
             if coef == 0.0:

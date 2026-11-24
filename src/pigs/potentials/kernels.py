@@ -136,6 +136,10 @@ def make_energy_kernels(
     """
     _check_strategy(strategy)
     displacement = boundary.displacement
+    # ``particle_energy``, ``delta`` and ``commit`` are ``inline="always"``: called as
+    # separate functions, each array argument costs an atomic incref/decref pair on every
+    # call, which LLVM does not remove. Inlined, a move's energy evaluations compile into
+    # the move (step 7.6: open boundary 4.5x -> 1.7x of hand-written C at N = 8).
     tracks_particle = strategy != "none"
     uses_pair_cache = strategy == "pair"
 
@@ -143,7 +147,7 @@ def make_energy_kernels(
         has_pair = True
         user_particle_energy, user_slice_energy = potential.particle_energy, potential.slice_energy
 
-        @njit(nogil=True)
+        @njit(nogil=True, inline="always")
         def particle_energy(
             x_s: np.ndarray,
             u_s: np.ndarray,
@@ -170,9 +174,10 @@ def make_energy_kernels(
 
     else:
         has_pair = potential.has_pair
-        one_body, pair = potential.one_body, potential.pair
+        one_body = potential.one_body
+        pair, pair_params = potential.pair_split, potential.pair_params
 
-        @njit(nogil=True)
+        @njit(nogil=True, inline="always")
         def particle_energy(
             x_s: np.ndarray,
             u_s: np.ndarray,
@@ -186,10 +191,11 @@ def make_energy_kernels(
         ) -> float:
             e = one_body(xp, up, p, species[p], params)
             if has_pair:
+                pp = pair_params(params)
                 for j in range(x_s.shape[0]):
                     if j != p:
                         displacement(xp, x_s[j], work)
-                        v = pair(work, up, u_s[j], p, j, species[p], species[j], params)
+                        v = pair(work, up, u_s[j], p, j, species[p], species[j], pp)
                         pair_out[j] = v
                         e += v
             return e
@@ -209,16 +215,17 @@ def make_energy_kernels(
                 e_out[p] = one_body(x_s[p], u_s[p], p, species[p], params)
                 total += e_out[p]
             if has_pair:
+                pp = pair_params(params)
                 for i in range(n):
                     for j in range(i):
                         displacement(x_s[i], x_s[j], work)
-                        v = pair(work, u_s[i], u_s[j], i, j, species[i], species[j], params)
+                        v = pair(work, u_s[i], u_s[j], i, j, species[i], species[j], pp)
                         e_out[i] += v
                         e_out[j] += v
                         total += v
             return total
 
-    @njit(nogil=True)
+    @njit(nogil=True, inline="always")
     def delta(
         x_s: np.ndarray,
         u_s: np.ndarray,
@@ -240,7 +247,7 @@ def make_energy_kernels(
         new = particle_energy(x_s, u_s, p, xp, up, species, params, pair_out, work)
         return new - old
 
-    @njit(nogil=True)
+    @njit(nogil=True, inline="always")
     def commit(
         x_s: np.ndarray,
         u_s: np.ndarray,

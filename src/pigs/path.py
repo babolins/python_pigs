@@ -72,7 +72,7 @@ class TimeGrid:
         return self.beta / (self.n_slices - 1)
 
     @property
-    def center(self) -> int:
+    def center_slice(self) -> int:
         """0-based index of the centre slice, ``(n_slices - 1) // 2``."""
         return (self.n_slices - 1) // 2
 
@@ -284,7 +284,7 @@ class PathView:
 
     def center(self) -> tuple[np.ndarray, np.ndarray]:
         """``(x, u)`` at the centre slice, shapes ``(N, d)`` and ``(N, 3)``."""
-        c = self.grid.center
+        c = self.grid.center_slice
         return self.x[c], self.u[c]
 
     def ends(self) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
@@ -312,7 +312,7 @@ class PathView:
         # Rebuild only the periodic dimensions; open ones are copied exactly.
         xp = x[..., periodic]
         links = self._boundary.displacement(x[1:], x[:-1])[..., periodic]
-        c = self.grid.center
+        c = self.grid.center_slice
         yp = np.empty_like(xp)
         yp[c] = xp[c]
         yp[c + 1 :] = xp[c] + np.cumsum(links[c:], axis=0)
@@ -325,7 +325,7 @@ class PathView:
         diagonal observables over central slices). Raises ``ValueError`` if
         ``2 * window + 1`` exceeds the number of slices."""
         window = as_int(window, "window")
-        c = self.grid.center
+        c = self.grid.center_slice
         if not 0 <= window <= c:
             raise ValueError(
                 f"window must be in [0, {c}] for {self.grid.n_slices} slices, got {window}"

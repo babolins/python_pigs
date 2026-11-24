@@ -142,7 +142,7 @@ TM_2 = _quartic_reference()
 # - potential dropped from the action: 81 sigma;
 # - primitive instead of extrapolated action: only 1.7 sigma. This test therefore does not
 #   discriminate the two actions; the action's per-block weights are covered by
-#   test_action_extrapolated and the move-level wiring (delta_full with v_new) by the
+#   test_action_extrapolated and the move-level wiring (log_ratio_full with v_new) by the
 #   first two bugs. Larger tau makes it more sensitive but risks negative weights.
 assert (
     max(

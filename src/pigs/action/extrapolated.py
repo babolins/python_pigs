@@ -29,7 +29,7 @@ import numpy as np
 from numba import njit
 
 from pigs.action.base import Action, ActionKernels
-from pigs.action.primitive import make_delta_coarse
+from pigs.action.primitive import make_log_ratio_coarse
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -92,7 +92,7 @@ class ExtrapolatedAction(Action):
     ----------
     negative_policy
         What to do when a proposed configuration has a negative weight. ``"reject"`` (the
-        default) rejects the move: ``delta_full`` returns ``ok = False``. ``"raise"``
+        default) rejects the move: ``log_ratio_full`` returns ``ok = False``. ``"raise"``
         raises ``RuntimeError``. A negative weight for the *current* configuration always
         raises ``RuntimeError``, with the block's slices in the message (legacy B7).
 
@@ -126,11 +126,11 @@ class ExtrapolatedAction(Action):
         raise_on_negative = self.negative_policy == "raise"
 
         @njit(nogil=True)
-        def delta_full(
+        def log_ratio_full(
             v_old: NDArray[np.float64], v_new: NDArray[np.float64], s0: int, s1: int
         ) -> tuple[float, bool]:
             if s0 < 0 or s1 > last or s0 > s1:
-                raise ValueError("delta_full: need 0 <= s0 <= s1 <= M - 1", s0, s1)
+                raise ValueError("log_ratio_full: need 0 <= s0 <= s1 <= M - 1", s0, s1)
             total = 0.0
             for b in range(max(0, (s0 - 1) // 4), min(n_blocks - 1, s1 // 4) + 1):
                 i = 4 * b
@@ -175,4 +175,4 @@ class ExtrapolatedAction(Action):
                 total += -tau * da + (ln_new - ln_old)
             return total, True
 
-        return ActionKernels(make_delta_coarse(grid.tau, grid.n_slices), delta_full)
+        return ActionKernels(make_log_ratio_coarse(grid.tau, grid.n_slices), log_ratio_full)

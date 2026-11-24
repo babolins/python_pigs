@@ -84,7 +84,7 @@ RANGES = {
 @pytest.mark.parametrize("name", ACTIONS)
 @pytest.mark.parametrize("label", RANGES)
 def test_ratio_with_energy_cache_matches_action_difference(name, label):
-    """delta_full on cache-derived v_new equals the from-scratch action difference."""
+    """log_ratio_full on cache-derived v_new equals the from-scratch action difference."""
     s0, s1 = RANGES[label]
     st = energy_setup(SYSTEM, GRID, POTENTIAL, "particle", kernels=energy_kernels(), seed=5)
     params = POTENTIAL.params
@@ -106,7 +106,7 @@ def test_ratio_with_energy_cache_matches_action_difference(name, label):
         v_new[s] = st.cache.v_slice[s] + dv
     assert np.isfinite(v_new[s0 : s1 + 1]).all()
 
-    ratio, ok = action_kernels(name).delta_full(st.cache.v_slice, v_new, s0, s1)
+    ratio, ok = action_kernels(name).log_ratio_full(st.cache.v_slice, v_new, s0, s1)
     assert ok
 
     for s, (xp, up, dv) in proposals.items():
@@ -136,8 +136,8 @@ def test_ratio_with_energy_cache_matches_action_difference(name, label):
 
 @pytest.mark.parametrize("name", ACTIONS)
 @pytest.mark.parametrize("n_slices", [9, 17, 33])
-def test_delta_full_agrees_with_reference_blocks(name, n_slices):
-    """delta_full equals the difference of the reference ActionBlock weights, random ranges."""
+def test_log_ratio_full_agrees_with_reference_blocks(name, n_slices):
+    """log_ratio_full equals the difference of the reference ActionBlock weights, random ranges."""
     grid = TimeGrid(1.0, n_slices)
     tau = grid.beta / (n_slices - 1)
     kernels = ACTIONS[name][0]().build_kernels(grid)
@@ -150,7 +150,7 @@ def test_delta_full_agrees_with_reference_blocks(name, n_slices):
         v_new = np.full(n_slices, np.nan)
         v_new[s0 : s1 + 1] = v_old[s0 : s1 + 1] + rng.standard_normal(s1 - s0 + 1)
         expected = reference_delta(v_old, v_new, s0, s1, block, tau)
-        ratio, ok = kernels.delta_full(v_old, v_new, s0, s1)
+        ratio, ok = kernels.log_ratio_full(v_old, v_new, s0, s1)
         # |tau V| <~ 1 here, so ln w is well conditioned: ~1e-12 absolute covers rounding.
         assert ok
         assert ratio == pytest.approx(expected, abs=1e-12)

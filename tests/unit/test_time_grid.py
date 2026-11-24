@@ -9,12 +9,12 @@ import pigs
 from pigs.path import TimeGrid
 
 
-def test_tau_and_center():
-    """tau = beta / (M - 1), and center = (M - 1) // 2."""
+def test_tau_and_center_slice():
+    """tau = beta / (M - 1), and center_slice = (M - 1) // 2."""
     for beta, m in [(1.0, 3), (2.5, 9), (10.0, 101), (0.3, 1025)]:
         grid = TimeGrid(beta, m)
         assert grid.tau == beta / (m - 1)
-        assert grid.center == (m - 1) // 2
+        assert grid.center_slice == (m - 1) // 2
         assert grid.n_slices == m and grid.beta == beta
 
 
@@ -35,7 +35,7 @@ def test_max_level():
 def test_smallest_grid():
     """Edge case: M = 3 is the smallest valid grid (two links, centre slice 1)."""
     grid = TimeGrid(1.0, 3)
-    assert grid.center == 1 and grid.tau == 0.5
+    assert grid.center_slice == 1 and grid.tau == 0.5
     grid.validate()
 
 

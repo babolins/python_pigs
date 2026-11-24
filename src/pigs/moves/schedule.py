@@ -15,6 +15,8 @@ import numpy as np
 from numba import njit
 
 from pigs.moves.base import Move, MoveContext, MoveStats, counter_width
+from pigs.moves.bisection import Bisection
+from pigs.moves.rigid import RigidMove
 
 if TYPE_CHECKING:
     from pigs.path import TimeGrid
@@ -90,28 +92,40 @@ class MoveSchedule:
             move.validate(grid)
 
     def resolve_steps_per_sweep(self, n_particles: int, grid: TimeGrid) -> int:
-        """The explicit ``steps_per_sweep``, or else ``max(1, ceil(sum of steps_hint))``
-        over the moves with a nonzero weight."""
+        """The explicit ``steps_per_sweep``, or else the number of steps that proposes
+        every (particle, DOF, bead) about once.
+
+        A move with hint ``h_i = steps_hint(n_particles, grid)`` and weight ``w_i`` covers
+        a fraction ``(w_i / W) / h_i`` of its DOF's (particle, bead) pairs per step, with
+        ``W`` the sum of all weights. A DOF ``d`` is therefore covered once in
+        ``W / sum_{i on d} (w_i / h_i)`` steps (moves with weight 0 do not count), and the
+        result is ``max(1, ceil(...))`` of the largest of these over the DOFs that have
+        a move with nonzero weight: the least-covered DOF is covered about once, the
+        others at least once. Hints must be positive."""
         if self.steps_per_sweep is not None:
             return self.steps_per_sweep
-        hint = sum(
-            m.steps_hint(n_particles, grid)
-            for m, w in zip(self.moves, self.weights, strict=True)
-            if w > 0
-        )
-        return max(1, math.ceil(hint))
+        total = float(self.weights.sum())
+        coverage: dict[str, float] = {}
+        for m, w in zip(self.moves, self.weights, strict=True):
+            if w > 0:
+                coverage[m.dof] = coverage.get(m.dof, 0.0) + w / m.steps_hint(n_particles, grid)
+        # The relative tolerance keeps a mathematically integer value (4 / (1/6)) that
+        # rounds up in floating point from costing an extra step.
+        steps = max(total / c for c in coverage.values())
+        return max(1, math.ceil(steps * (1 - 1e-12)))
 
     def new_stats(self) -> tuple[np.ndarray, tuple[MoveStats, ...]]:
         """A zero ``int64`` counter array of shape ``(n_moves, width)``, with ``width``
-        the largest ``counter_width(move.n_levels)``, and one :class:`MoveStats` per move
+        the largest ``counter_width(move.n_stages)``, and one :class:`MoveStats` per move
         viewing its row (so the stats show what the sweep counts)."""
-        width = max(counter_width(m.n_levels) for m in self.moves)
+        width = max(counter_width(m.n_stages) for m in self.moves)
         counts = np.zeros((len(self.moves), width), dtype=np.int64)
-        stats = tuple(MoveStats(m.name, m.n_levels, counts[i]) for i, m in enumerate(self.moves))
+        stats = tuple(MoveStats(m.name, m.n_stages, counts[i]) for i, m in enumerate(self.moves))
         return counts, stats
 
-    def build_sweep(self, contexts: dict[str, MoveContext]) -> Callable:
-        """Compile ``sweep(state, scratch, rng, scales, n_steps, counts) -> None``.
+    def build_runner(self, contexts: dict[str, MoveContext]) -> Callable:
+        """Compile ``run_steps(state, scratch, rng, scales, n_steps, counts) -> None``,
+        which makes ``n_steps`` move attempts (a sweep is ``steps_per_sweep`` of them).
 
         ``contexts`` maps a DOF name to its :class:`MoveContext`; each move's kernel is
         built with ``move.build_kernel(contexts[move.dof])``. Each of the ``n_steps``
@@ -127,7 +141,7 @@ class MoveSchedule:
         n_moves = len(kernels)
 
         @njit(nogil=True)
-        def sweep(
+        def run_steps(
             state: Any, scratch: Any, rng: Any, scales: Any, n_steps: int, counts: Any
         ) -> None:
             for _ in range(n_steps):
@@ -137,7 +151,7 @@ class MoveSchedule:
                     i += 1
                 dispatch(i, state, scratch, rng, scales, counts)
 
-        return sweep
+        return run_steps
 
 
 def _dispatch_chain(kernels: list[Callable]) -> Callable:
@@ -167,6 +181,19 @@ def _extend_chain(previous: Callable, kernel: Callable, k: int) -> Callable:
 
 
 def default_schedule(system: System, grid: TimeGrid) -> MoveSchedule:
-    """Default schedule: bisection for each DOF that is present, plus infrequent rigid
-    moves (Phase 7)."""
-    raise NotImplementedError
+    """The default schedule: for each DOF present (translation first), with
+    ``L = min(3, grid.max_level)``,
+
+    - ``(Bisection(dof, levels=L), 1.0)``, and
+    - ``(RigidMove(dof), (2**L - 1) / (9 * M))``: an attempt costs ``M`` bead updates
+      against ``2**L - 1`` for bisection, so rigid moves take about 10% of the work.
+
+    Moves keep their default ``scale`` (tune them with
+    ``Simulation.equilibrate(tune=True)``), and ``steps_per_sweep`` is ``None``."""
+    levels = min(3, grid.max_level)
+    pairs: list[tuple[Move, float]] = []
+    for dof in ("translation", "rotation"):
+        if getattr(system, dof) is not None:
+            pairs.append((Bisection(dof, levels=levels), 1.0))
+            pairs.append((RigidMove(dof), (2**levels - 1) / (9 * grid.n_slices)))
+    return MoveSchedule(pairs)

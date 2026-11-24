@@ -44,13 +44,13 @@ DOF_INDEX = {"translation": 0, "rotation": 1}
 
 #: Column layout of a move's ``int64`` counter row. ``counts[ATTEMPTS]``,
 #: ``counts[ACCEPTS]`` and ``counts[NEGATIVE_WEIGHTS]`` are totals; for a move with
-#: ``n_levels`` levels, ``counts[LEVELS + k]`` counts attempts at level ``k`` and
-#: ``counts[LEVELS + n_levels + k]`` acceptances at level ``k``. A row is at least
+#: ``n_stages`` stages, ``counts[STAGES + k]`` counts attempts at stage ``k`` and
+#: ``counts[STAGES + n_stages + k]`` acceptances at stage ``k``. A row is at least
 #: :func:`counter_width` long; extra columns (in a schedule's shared array) stay zero.
 ATTEMPTS = 0
 ACCEPTS = 1
 NEGATIVE_WEIGHTS = 2
-LEVELS = 3
+STAGES = 3
 
 
 @njit(nogil=True)
@@ -63,9 +63,9 @@ def random_index(rng: Any, n: int) -> int:
     return min(int(rng.random() * n), n - 1)
 
 
-def counter_width(n_levels: int) -> int:
-    """Length of the counter row of a move with ``n_levels`` per-level counters."""
-    return LEVELS + 2 * n_levels
+def counter_width(n_stages: int) -> int:
+    """Length of the counter row of a move with ``n_stages`` per-stage counters."""
+    return STAGES + 2 * n_stages
 
 
 class MoveState(NamedTuple):
@@ -99,17 +99,40 @@ class MoveScratch(NamedTuple):
     x_new: np.ndarray
     #: ``(3,)`` (or ``(0,)`` without rotation): a proposed orientation.
     u_new: np.ndarray
+    # Moves that change several slices of one particle (bisection, rigid) keep one entry
+    # per slice, indexed by the slice itself, because ``commit`` needs the ``dv`` and
+    # ``pair_out`` of its own ``delta`` (ARCHITECTURE.md §5.3).
+    #: ``(M, d)``: proposed positions of the moved particle, row ``s`` for slice ``s``.
+    x_path: np.ndarray
+    #: ``(M, 3)`` (or ``(M, 0)``): proposed orientations of the moved particle.
+    u_path: np.ndarray
+    #: ``(M, N)``: row ``s`` is the ``pair_out`` of the ``delta`` call at slice ``s``.
+    pair_rows: np.ndarray
+    #: ``(M,)``: ``dv[s]`` is the ΔV returned by ``delta`` at slice ``s``.
+    dv: np.ndarray
+    #: ``(rigid_transform_size,)`` of the translation DOF (``(0,)`` if absent).
+    x_transform: np.ndarray
+    #: ``(rigid_transform_size,)`` of the rotation DOF (``(0,)`` if absent).
+    u_transform: np.ndarray
 
 
 def allocate_scratch(system: System, grid: TimeGrid) -> MoveScratch:
     """A :class:`MoveScratch` sized for ``system`` on ``grid``."""
-    d, n = system.ndim, system.n_particles
+    d, n, m = system.ndim, system.n_particles, grid.n_slices
+    w = system.orientation_width
+    translation, rotation = system.translation, system.rotation
     return MoveScratch(
-        v_new=np.zeros(grid.n_slices),
+        v_new=np.zeros(m),
         pair_out=np.zeros(n),
         work=np.zeros(d),
         x_new=np.zeros(d),
-        u_new=np.zeros(system.orientation_width),
+        u_new=np.zeros(w),
+        x_path=np.zeros((m, d)),
+        u_path=np.zeros((m, w)),
+        pair_rows=np.zeros((m, n)),
+        dv=np.zeros(m),
+        x_transform=np.zeros(translation.rigid_transform_size if translation else 0),
+        u_transform=np.zeros(rotation.rigid_transform_size if rotation else 0),
     )
 
 
@@ -131,24 +154,24 @@ class MoveStats:
     ----------
     name
         Label of the move.
-    n_levels
-        Number of per-level counters (``Move.n_levels``; 0 for moves without levels).
+    n_stages
+        Number of per-stage counters (``Move.n_stages``; 0 for moves without stages).
     counts
-        The counter row (``int64``, 1-D, at least ``counter_width(n_levels)`` long, layout
+        The counter row (``int64``, 1-D, at least ``counter_width(n_stages)`` long, layout
         at :data:`ATTEMPTS`). It is used in place, not copied, so this object always shows
         what the compiled kernels have counted. ``None`` allocates a new zero row.
 
     Raises
     ------
     ValueError
-        If ``n_levels < 0``, or ``counts`` is not a 1-D ``int64`` array of sufficient
+        If ``n_stages < 0``, or ``counts`` is not a 1-D ``int64`` array of sufficient
         length.
     """
 
-    def __init__(self, name: str, n_levels: int = 0, counts: np.ndarray | None = None) -> None:
-        if n_levels < 0:
-            raise ValueError(f"n_levels must be >= 0, got {n_levels}")
-        width = counter_width(n_levels)
+    def __init__(self, name: str, n_stages: int = 0, counts: np.ndarray | None = None) -> None:
+        if n_stages < 0:
+            raise ValueError(f"n_stages must be >= 0, got {n_stages}")
+        width = counter_width(n_stages)
         if counts is None:
             counts = np.zeros(width, dtype=np.int64)
         elif counts.dtype != np.int64:
@@ -158,7 +181,7 @@ class MoveStats:
         elif counts.shape[0] < width:
             raise ValueError(f"counts needs at least {width} columns, got {counts.shape[0]}")
         self.name = name
-        self.n_levels = n_levels
+        self.n_stages = n_stages
         self.counts = counts
 
     @property
@@ -177,14 +200,14 @@ class MoveStats:
         return int(self.counts[NEGATIVE_WEIGHTS])
 
     @property
-    def level_attempts(self) -> np.ndarray:
-        """Attempts per level, an ``int64`` view of length ``n_levels``."""
-        return self.counts[LEVELS : LEVELS + self.n_levels]
+    def stage_attempts(self) -> np.ndarray:
+        """Attempts per stage, an ``int64`` view of length ``n_stages``."""
+        return self.counts[STAGES : STAGES + self.n_stages]
 
     @property
-    def level_accepts(self) -> np.ndarray:
-        """Acceptances per level, an ``int64`` view of length ``n_levels``."""
-        return self.counts[LEVELS + self.n_levels : LEVELS + 2 * self.n_levels]
+    def stage_accepts(self) -> np.ndarray:
+        """Acceptances per stage, an ``int64`` view of length ``n_stages``."""
+        return self.counts[STAGES + self.n_stages : STAGES + 2 * self.n_stages]
 
     @property
     def acceptance(self) -> float:
@@ -195,7 +218,7 @@ class MoveStats:
         """Plain data only (``str``, ``int``, ``float``, lists of ``int``)::
 
         {"name", "attempts", "accepts", "negative_weights", "acceptance",
-         "level_attempts", "level_accepts"}
+         "stage_attempts", "stage_accepts"}
         """
         return {
             "name": self.name,
@@ -203,19 +226,19 @@ class MoveStats:
             "accepts": self.accepts,
             "negative_weights": self.negative_weights,
             "acceptance": self.acceptance,
-            "level_attempts": self.level_attempts.tolist(),
-            "level_accepts": self.level_accepts.tolist(),
+            "stage_attempts": self.stage_attempts.tolist(),
+            "stage_accepts": self.stage_accepts.tolist(),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MoveStats:
         """Inverse of :meth:`to_dict` (``acceptance`` is ignored); exact for counts of any
         size that fits in ``int64``."""
-        level_attempts = [int(v) for v in data["level_attempts"]]
-        level_accepts = [int(v) for v in data["level_accepts"]]
-        n = len(level_attempts)
+        stage_attempts = [int(v) for v in data["stage_attempts"]]
+        stage_accepts = [int(v) for v in data["stage_accepts"]]
+        n = len(stage_attempts)
         row = [int(data["attempts"]), int(data["accepts"]), int(data["negative_weights"])]
-        counts = np.array(row + level_attempts + level_accepts, dtype=np.int64)
+        counts = np.array(row + stage_attempts + stage_accepts, dtype=np.int64)
         return cls(data["name"], n, counts)
 
 
@@ -250,8 +273,8 @@ class Move(ABC):
         self.name = f"{type(self).__name__}({dof})" if name is None else name
 
     @property
-    def n_levels(self) -> int:
-        """Number of per-level counters this move records (0 if none)."""
+    def n_stages(self) -> int:
+        """Number of per-stage counters this move records (0 if none)."""
         return 0
 
     def validate(self, grid: TimeGrid) -> None:  # noqa: B027 (default: no constraints)

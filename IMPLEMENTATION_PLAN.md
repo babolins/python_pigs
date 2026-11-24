@@ -119,7 +119,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 | **M1** | Phases 1–2 | RNG, geometry, boundaries, grid, path storage, DOF kernels, rotor propagator | Done (2026-11-22) |
 | **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | Done (2026-11-22) |
 | **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | Done (2026-11-23) |
-| **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | |
+| **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | Done (2026-11-24) |
 | **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | |
 | **M6** | Phase 10 | Physics validation against exact results | |
 | **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** | |
@@ -259,7 +259,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 - **Refs:** ARCH §4.1, and the slice-requirement table in §6.2.
 - **Fortran replaced:** `main.f90:153-179` (slice validation) and `main.f90:200` (τ).
 - **Tests first** (`tests/unit/test_time_grid.py`):
-  - `tau == beta / (M - 1)`, `center == (M - 1) // 2` and `level_tau(k) == 2**k * tau`.
+  - `tau == beta / (M - 1)`, `center_slice == (M - 1) // 2` and `level_tau(k) == 2**k * tau`.
   - `validate(link_multiple=2)` accepts every odd M ≥ 3. `link_multiple=8` accepts
     9, 17, 25, … and rejects 15 and 23.
   - The error message lists *every* violated requirement and suggests the nearest valid M.
@@ -642,9 +642,9 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 - **Fortran replaced:** `greens_function.f90:110-143` (`gfn_pot_2nd`), without the
   cut-path branch at `:131-134`.
 - **Tests first** (`tests/unit/test_action_primitive.py`):
-  - `delta_full(v_old, v_new, s0, s1)` equals $-[S(\text{new})-S(\text{old})]$ computed
+  - `log_ratio_full(v_old, v_new, s0, s1)` equals $-[S(\text{new})-S(\text{old})]$ computed
     from scratch, for random ranges; the ½ weights at slices 0 and M − 1.
-  - `delta_coarse(…, k)` uses step 2^k τ on the coarse beads only, and gives half
+  - `log_ratio_coarse(…, k)` uses step 2^k τ on the coarse beads only, and gives half
     weights at the path ends.
   - Neither kernel reads a slice outside its range (NaN-poisoned slices).
   - `validate` accepts any odd M ≥ 3.
@@ -663,14 +663,14 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 - **Tests first:**
   - For constant V, the block weight is exactly $e^{-4\tau V}$, because the coefficients
     sum to 1.
-  - `delta_full` equals the from-scratch difference of $\sum_\text{blocks}\ln w$ for
+  - `log_ratio_full` equals the from-scratch difference of $\sum_\text{blocks}\ln w$ for
     random ranges. **Edge cases:** ranges starting on and off a block boundary (blocks
     start at 0, 4, 8, …); ranges at 0 and M − 1; a single-slice change at a block
     boundary, which touches two blocks.
   - Only the blocks that overlap the changed range are evaluated, checked by filling
     every other slice with NaN. This also prevents the legacy habit of adding a
     neighbouring block (`greens_function.f90:162-166`).
-  - A configuration with w < 0 makes `delta_full` return `ok = False`.
+  - A configuration with w < 0 makes `log_ratio_full` return `ok = False`.
   - *Decided:* `negative_policy="reject"` stays the default. It avoids defining a
     threshold for "non-negligible", which depends on the observable. The documentation
     (README, ARCH §6.2, docstring) tells users to watch the reported fraction as the sign
@@ -689,20 +689,20 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
   sum to 1, so $e^{-\tau a}$ factors out exactly:
   $\ln w=-\tau a+\ln\big(\tfrac{64}{45}-\tfrac49e^{-\tau(b-a)}+\tfrac1{45}e^{-\tau(c-a)}\big)$.
   The bracket involves only potential *differences* within a block, and its sign alone
-  decides `ok`. In `delta_full`, form $-\tau(a_\text{new}-a_\text{old})$ from the
+  decides `ok`. In `log_ratio_full`, form $-\tau(a_\text{new}-a_\text{old})$ from the
   differences of the per-slice ΔV, not from the totals.
   - **Extra tests:** adding a constant C to every slice energy shifts each $\ln w$ by
-    exactly $-4\tau C$ (to rounding) and leaves `delta_full` unchanged; slice energies of
+    exactly $-4\tau C$ (to rounding) and leaves `log_ratio_full` unchanged; slice energies of
     ±10⁸ give finite results equal to a reference computed in extended precision.
 
 *Decided (Phase 5):*
 - **Kernels return the log weight ratio** $\ln(W_\text{new}/W_\text{old})$. `v_old` is the
   path's `v_slice`; `v_new` holds the proposal on `s0..s1` and is never read elsewhere, so
-  a move need not keep it in sync. The primitive `delta_coarse` is shared by both actions.
+  a move need not keep it in sync. The primitive `log_ratio_coarse` is shared by both actions.
 - **`slice_weights()` was dropped**: nothing used it. **`negative_policy` belongs to
   `ExtrapolatedAction` only**; the primitive action cannot produce negative weights.
   Negative weights raise `RuntimeError`, bad ranges `ValueError`. There is no separate
-  debug mode: `delta_coarse` always checks its range, at the cost of one integer test.
+  debug mode: `log_ratio_coarse` always checks its range, at the cost of one integer test.
 - **The largest exponential is factored out of the bracket**, not only $e^{-\tau a}$. With
   only $e^{-\tau a}$ factored out, a proposed bead in a hard core (one slice ~10⁸ above
   its neighbours) still overflows both bracket terms and gives inf − inf = NaN. Factoring
@@ -713,7 +713,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
   uses 60-digit `decimal` with an unbounded exponent range. float128 is not enough, since
   $e^{10^6}$ overflows it too.
 - `tests/unit/test_action_integration.py` runs the kernels with the energy cache as a
-  Phase 6 move will (per-slice `delta`, `v_new`, `delta_full`, then `commit`), and checks
+  Phase 6 move will (per-slice `delta`, `v_new`, `log_ratio_full`, then `commit`), and checks
   both actions against the `ActionBlock` definitions that the transfer-matrix and
   Gaussian-path references use.
 
@@ -743,8 +743,8 @@ on a harmonic oscillator, compared against the *exact* discrete path distributio
 **Carried over from Phase 5.**
 
 - A move keeps one `v_new` scratch array of length M and writes only the slices it
-  changes, `v_slice[s] + dv`. It then calls `delta_coarse` at each intermediate level and
-  `delta_full` at the end. `ok = False` counts as a rejection and increments
+  changes, `v_slice[s] + dv`. It then calls `log_ratio_coarse` at each intermediate stage and
+  `log_ratio_full` at the end. `ok = False` counts as a rejection and increments
   `MoveStats.negative_weights`.
 - `Simulation.__init__` should check that the initial path has positive extrapolated
   weights (`block_log_weight` over all blocks), so that a bad start fails at setup with a
@@ -764,7 +764,7 @@ rule; extend that test as they are written.
 - **Legacy finding fixed:** LR B4.
 - **Fortran replaced:** `data_structures.f90:13-22` and `:56-97`.
 - **Tests first:**
-  - Counters are int64, and per-level arrays have length `levels + 1`.
+  - Counters are int64, and per-stage arrays have length `levels + 1`.
   - `acceptance` is NaN when there are no attempts.
   - `to_dict()` contains only plain data.
   - **Edge case:** counts above 2³¹ round-trip correctly (the legacy overflowed).
@@ -840,7 +840,7 @@ rule; extend that test as they are written.
   energy cache, potential and trial params), `MoveScratch` (shared by every move of a
   schedule), and the move's `int64` counter row. `MoveStats` is a view of that row, so
   nothing is copied back from compiled code. Layout: `ATTEMPTS`, `ACCEPTS`,
-  `NEGATIVE_WEIGHTS`, then per-level attempts and accepts (`pigs/moves/base.py`).
+  `NEGATIVE_WEIGHTS`, then per-stage attempts and accepts (`pigs/moves/base.py`).
 - **`rng.integers` allocates on every call inside Numba** (measured: one allocation per
   call); `rng.random()` does not. Moves draw indices with `pigs.moves.base.random_index`.
   Phase 7 moves must do the same.
@@ -851,7 +851,7 @@ rule; extend that test as they are written.
   the transfer matrix. A clean statistical test that *separates* the two actions at
   M = 9 does not exist: wherever they differ by ≥ 5σ, the signed reference has ~5e-3
   negative mass that `max(w, 0)` sampling cannot reproduce. That the move calls
-  `delta_full` is covered by the negative-weight counting test instead.
+  `log_ratio_full` is covered by the negative-weight counting test instead.
 - **Compile time:** constructing a `Simulation` and running its first sweep takes 2.9 s in
   a fresh process and 1.4 s for each further `Simulation` in the same process (new
   objects, so new kernels). The budget test allows 30 s.
@@ -889,9 +889,9 @@ rule; extend that test as they are written.
 - **Tests first** (new `tests/unit/test_bisection_mechanics.py`; deterministic, using a
   scripted RNG or instrumented kernels):
   - Segment starts are uniform on [0, M − 1 − 2^L].
-  - The midpoints at level l are exactly the beads at spacing 2^(L−l) inside the segment.
-  - Level 0 runs only when the segment touches slice 0 or slice M − 1.
-  - **Level-0 proposal (Phase 2 review).** The end bead is drawn with `sample_near`
+  - The midpoints at stage l are exactly the beads at spacing 2^(L−l) inside the segment.
+  - Stage 0 runs only when the segment touches slice 0 or slice M − 1.
+  - **Stage-0 proposal (Phase 2 review).** The end bead is drawn with `sample_near`
     around the bead at the other end of the segment (2^L slices away), of width
     `scale · link_sigma(p, L)`, and the acceptance includes
     `log_near_density(old) − log_near_density(new)`. For translations at `scale = 1`
@@ -899,15 +899,15 @@ rule; extend that test as they are written.
     the end bead around its *old* position (`sampling.f90:861-883`). On a 1D oscillator
     end bead the new proposal cut the integrated autocorrelation time from 5.2 moves to
     0.6. For rotors the free-part acceptance is 0.98 at $Bt = 0.125$.
-    - **Test:** for a free particle with Ψ_T = 1 and V = 0, level 0 is always accepted
+    - **Test:** for a free particle with Ψ_T = 1 and V = 0, stage 0 is always accepted
       at `scale = 1`.
-  - A rejection at level l evaluates no later levels and leaves the path and caches
+  - A rejection at stage l evaluates no later stages and leaves the path and caches
     exactly as they were.
-  - The per-level counters are consistent: attempts at level l + 1 equal accepts at
-    level l.
+  - The per-stage counters are consistent: attempts at stage l + 1 equal accepts at
+    stage l.
   - **Edge cases:**
     - M − 1 = 2^L, where the segment touches *both* ends and both endpoints move at
-      level 0;
+      stage 0;
     - L = 1;
     - a segment ending exactly at M − 1;
     - `validate` rejects M − 1 < 2^L.
@@ -928,7 +928,7 @@ rule; extend that test as they are written.
     the distribution still matches.
   - `scale` ∈ {0.5, 1, 2} gives the same distribution with different acceptance.
   - **Efficiency check:** record the end-bead integrated autocorrelation time and the
-    per-level acceptance of the default bisection in `validation/BENCHMARKS.md`
+    per-stage acceptance of the default bisection in `validation/BENCHMARKS.md`
     (informational; compare with step 7.1's numbers).
 
 ### Step 7.3: `RigidMove`
@@ -980,10 +980,70 @@ rule; extend that test as they are written.
 - **Acceptance:** informational; record ns per move for both in
   `validation/BENCHMARKS.md`. A gap above ~1.5× is a finding to investigate (for example
   allocations, missed inlining or bounds checks) before Phase 8 builds on the moves.
+- **Found:** 2.7–9.9× (worst for the composed open-boundary potential); see step 7.6.
+
+### Step 7.6: Close the performance gap (added in Phase 7)
+
+- **Cause:** every pair evaluation re-selected its term's parameters from the `params`
+  tuple inside the per-pair kernel, paying atomic reference counting on an array per pair,
+  and the energy and hot DOF kernels were separate calls with the same per-argument cost.
+- **Done:** `Potential` now exposes `pair_split` and `pair_params`; the energy kernels
+  select parameters once per particle and loop with `pair_split` (`pair` is unchanged for
+  users). `displacement` loops to a compile-time `ndim`. `inline="always"` on
+  `particle_energy`, `delta`, `commit` and the translation `sample_bridge`,
+  `log_bridge_density`, `log_link`; every other inlining tried had no measurable effect
+  and was dropped. No test changed.
+- **Result:** 1.4–1.75× of C (N = 8/64, open/periodic), compile time unchanged, fast
+  suite 428 s → 231 s (the leaner potential path also compiles faster).
+
+### Phase 7 outcome (2026-11-24)
+
+- **Bisection** follows the docstring algorithm: stage 0 moves the path ends that lie in
+  the segment, drawn around the other segment end with `scale * link_sigma(p, L)`; stages
+  1..L bridge the midpoints; per-stage acceptance with the telescoping coarse action; the
+  random-draw order is documented and checked against a Python oracle. Its acceptance
+  steps are called *stages* (counters `stage_attempts`, `n_stages = levels + 1`), so
+  "level k" only means a spacing exponent (TimeGrid, DOF and action kernels).
+- **Scale < 1 is pathological for bisection** (independence proposals narrower than the
+  target); step 7.2 tests scales {1, 1.5, 2} instead of {0.5, 1, 2}, and step 8.5 floors
+  tuning at 1.
+- **`steps_per_sweep` rule changed:** the least-covered DOF gets each (particle, bead)
+  proposed about once (`W / sum_i w_i / h_i` per DOF, maximum over DOFs). The Phase 6 sum
+  of hints over-counted moves on one DOF and under-covered mixed weights.
+- **Default schedule:** per DOF, `Bisection(levels=min(3, max_level))` and a `RigidMove`
+  with weight `(2^L - 1) / (9 M)` (about 10% of the work), default scales.
+- The plan's "validate rejects `lam = 0` translations" (step 1.5) is superseded by the
+  step 2.1 decision: such particles are allowed, and only rigid moves move them.
+- Cross-move consistency (step 7.2) uses the transfer matrix as the common arbiter of the
+  Bisection and SingleBead chains, without a direct two-sample test (one build fewer).
+- The compiled schedule function is `run_steps` (built by `MoveSchedule.build_runner`);
+  `Simulation.sweep()` runs `steps_per_sweep` of its steps. Action kernels are
+  `log_ratio_coarse`/`log_ratio_full`; `TimeGrid.center` is `center_slice`.
+- Bisection draws two indices per attempt, like SingleBead, so the index-draw benchmark
+  needed no re-run.
+- Fast suite: 231 s, 1298 tests (host about 15% faster than for the 170 s Phase 6
+  figure's session; Bisection builds cost 3.3–3.7 s against ~1 s for SingleBead).
 
 ---
 
 ## Phase 8: Observables, driver, state and concurrency (milestone M5)
+
+**Carried over from Phase 7.**
+
+- Trial kernels still select `params` per pair inside `log_ratio` (step 7.6 fixed only the
+  energy kernels); apply the same `pair_split`/`pair_params` split when a benchmark with
+  a pair trial term shows it matters.
+- The rotor DOF kernels are not inlined, and no rotor bisection has been compared with C;
+  measure before changing them.
+- `HarmonicTrap` and `QuarticTrap` accept a periodic box, but an origin-centred trap is
+  discontinuous at the box edge (as `GaussianTrial`, which already rejects it). Decide at
+  step 8.3 together with the other construction checks.
+- **Numba against C is under review** (ARCH §2). Re-run `validation/phase7/perf/driver.py`
+  (extended as needed) whenever a hot path changes, and report the ratio and the manual
+  tuning it took at each end-of-phase review.
+- The three move kernels repeat the "which coordinate array holds the proposal" branch
+  (`dof_index`) about seven times; fold it into one helper when a fourth move or DOF
+  arrives.
 
 **Carried over from Phase 6.**
 
@@ -1078,6 +1138,12 @@ rule; extend that test as they are written.
   - Scales are frozen afterwards: `run()` never changes them.
   - **Edge case:** a move that is always accepted (free particle, exact bridge) stays
     within its bounds and does not diverge.
+  - **Bisection scale is floored at 1** (decided in Phase 7): below 1 each bridge stage is
+    an independence proposal narrower than its target, which is exact in the limit but not
+    geometrically ergodic (`Bisection` docstring, BENCHMARKS.md step 7.2). Tuning a
+    bisection whose acceptance is below target at scale 1 leaves the scale at 1 (fewer
+    `levels` is the remedy) and says so in the tuning report. Test: a stiff oscillator
+    where the acceptance at scale 1 is below the target; the tuned scale is exactly 1.
   - **Physics:** the path covariance is still exact after tuning, because tuning happens
     only before production.
 
@@ -1365,14 +1431,14 @@ test the core rather than new code.
       (`sampling.f90:1345`, `:1514`);
     - weights `times : 1` (`main.f90:182`) and `prot_move`.
   - Parse the legacy `*.accr.txt` (`data_structures.f90:115-181`): per-type and
-    per-level acceptance.
+    per-stage acceptance.
 - **Test:**
   - Per-level bisection acceptance and rigid acceptance agree within combined binomial
     standard errors (Holm-corrected).
-  - The legacy level indexing matches: level 0 is the endpoint move and level L the
+  - The legacy stage indexing matches: stage 0 is the endpoint move and stage L the
     final one (`sampling.f90:394-505`).
 - **Interpretation:** a Tier 2 failure with a Tier 1 pass points to a proposal-width or
-  level-structure mismatch, not to a physics bug.
+  stage-structure mismatch, not to a physics bug.
 
 ---
 

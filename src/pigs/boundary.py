@@ -15,6 +15,7 @@ broadcasting over leading axes. A boundary is therefore defined by its two kerne
 
 from __future__ import annotations
 
+import functools
 import math
 import threading
 from abc import ABC, abstractmethod
@@ -44,12 +45,13 @@ class _Compiled(NamedTuple):
     wrap_rows: Callable  # (x (n, d)) -> None, in place
 
 
-def _compile(min_image: Callable, wrap: Callable) -> _Compiled:
-    """Derive ``displacement`` from ``min_image``, plus the row loops for Python callers."""
+def _compile(min_image: Callable, wrap: Callable, ndim: int) -> _Compiled:
+    """Derive ``displacement`` from ``min_image`` for ``ndim`` dimensions (a compile-time
+    constant, so the loop unrolls), plus the row loops for Python callers."""
 
     @njit(nogil=True)
     def displacement(xi: np.ndarray, xj: np.ndarray, out: np.ndarray) -> None:
-        for a in range(xi.shape[0]):
+        for a in range(ndim):
             out[a] = min_image(xi[a] - xj[a], a)
 
     @njit(nogil=True)
@@ -157,8 +159,8 @@ def _open_wrap(x: np.ndarray) -> None:
     pass
 
 
-#: The open kernels do not depend on ``ndim``, so every OpenBoundary shares one build.
-_OPEN = _compile(_open_min_image, _open_wrap)
+#: One build per ``ndim``, shared by every OpenBoundary.
+_open_kernels = functools.cache(lambda ndim: _compile(_open_min_image, _open_wrap, ndim))
 
 
 class OpenBoundary(Boundary):
@@ -170,7 +172,7 @@ class OpenBoundary(Boundary):
     """
 
     def _make_kernels(self, ndim: int) -> _Compiled:
-        return _OPEN
+        return _open_kernels(ndim)
 
     def box_lengths(self, ndim: int) -> np.ndarray:
         self.validate(ndim)
@@ -211,7 +213,7 @@ def _make_periodic_kernels(lengths: np.ndarray) -> _Compiled:
                     r -= length
                 x[a] = r
 
-    return _compile(min_image, wrap)
+    return _compile(min_image, wrap, ndim)
 
 
 class PeriodicBox(Boundary):

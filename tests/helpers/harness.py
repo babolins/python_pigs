@@ -10,7 +10,9 @@ with the kernels it serves:
   tests do not pay a Python call per draw): this module, now;
 - energy-cache kernels, consistent with the path: this module, now;
 - move kernels with action, trial and energy kernels, assembled in ``Simulation.__init__``
-  order, and a compiled sampling loop: this module, from Phase 6.
+  order, and a compiled sampling loop: this module, from Phase 6;
+- compiled schedules (several moves in one sweep), and a fresh path for an existing setup
+  without recompiling (IMPLEMENTATION_PLAN §0.6): this module, from Phase 7.
 """
 
 from __future__ import annotations
@@ -32,9 +34,11 @@ from pigs.moves.base import (
     MoveContext,
     MoveScratch,
     MoveState,
+    MoveStats,
     allocate_scratch,
     counter_width,
 )
+from pigs.moves.schedule import MoveSchedule
 from pigs.path import InitialCondition, Path, TimeGrid
 from pigs.potentials.base import CustomPotential, Potential
 from pigs.potentials.kernels import (
@@ -279,9 +283,51 @@ class MoveSetup(NamedTuple):
     state: MoveState  # shares x, u, v_slice and e_particle with ``path``
     scratch: MoveScratch
     kernel: Callable  # (state, scratch, rng, scale, counts) -> None
-    counts: np.ndarray  # int64 counter row of length counter_width(move.n_levels)
+    counts: np.ndarray  # int64 counter row of length counter_width(move.n_stages)
     context: MoveContext
     move: Move
+
+
+class _Assembly(NamedTuple):
+    path: Path
+    state: MoveState
+    contexts: dict[str, MoveContext]  # one per DOF present in the system
+
+
+def _assemble(
+    system: System,
+    grid: TimeGrid,
+    potential: Potential | CustomPotential,
+    trial: TrialWavefunction | CustomTrial,
+    action: Action,
+    strategy: CacheStrategy,
+    initial: InitialCondition | None,
+    seed: int,
+) -> _Assembly:
+    """Path with a filled cache, the move state, and a ``MoveContext`` per present DOF."""
+    path = make_path(system, grid, initial, seed=seed)
+    boundary = system.translation.boundary if system.translation else OpenBoundary()
+    boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
+    energy = make_energy_kernels(potential, boundary_kernels, strategy)
+    cache = allocate_cache(path, strategy)
+    species = system.species_array()
+    energy.recompute(path.x, path.u, species, potential.params, cache)
+    action_kernels = action.build_kernels(grid)
+    trial_kernels = make_trial_kernels(trial, boundary_kernels)
+    contexts = {
+        dof: MoveContext(
+            grid=grid,
+            dof=dof_kernels(system, grid, dof),
+            dof_index=index,
+            action=action_kernels,
+            energy=energy,
+            trial=trial_kernels,
+        )
+        for dof, index in DOF_INDEX.items()
+        if getattr(system, dof) is not None
+    }
+    state = MoveState(path.x, path.u, species, cache, potential.params, trial.params)
+    return _Assembly(path, state, contexts)
 
 
 def move_setup(
@@ -298,45 +344,67 @@ def move_setup(
 ) -> MoveSetup:
     """Build ``move``'s kernel for ``system`` and a path with a filled energy cache.
 
-    The path starts from ``initial`` (default: one :func:`random_configuration` drawn with
-    ``seed``, replicated to every slice). Run the kernel as
-    ``setup.kernel(setup.state, setup.scratch, rng, scale, setup.counts)``, or many times
-    with :func:`move_sampler`."""
-    path = make_path(system, grid, initial, seed=seed)
-    boundary = system.translation.boundary if system.translation else OpenBoundary()
-    boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
-    energy = make_energy_kernels(potential, boundary_kernels, strategy)
-    cache = allocate_cache(path, strategy)
-    species = system.species_array()
-    energy.recompute(path.x, path.u, species, potential.params, cache)
-    context = MoveContext(
-        grid=grid,
-        dof=dof_kernels(system, grid, move.dof),
-        dof_index=DOF_INDEX[move.dof],
-        action=action.build_kernels(grid),
-        energy=energy,
-        trial=make_trial_kernels(trial, boundary_kernels),
-    )
-    state = MoveState(path.x, path.u, species, cache, potential.params, trial.params)
+    Runs ``move.validate(grid)`` first. The path starts from ``initial`` (default: one
+    :func:`random_configuration` drawn with ``seed``, replicated to every slice). Run the
+    kernel as ``setup.kernel(setup.state, setup.scratch, rng, scale, setup.counts)``, or
+    many times with :func:`move_sampler`. :func:`reset_path` starts a new chain with the
+    same compiled kernels."""
+    move.validate(grid)
+    if getattr(system, move.dof) is None:
+        raise ValueError(f"the system has no {move.dof} DOF")
+    a = _assemble(system, grid, potential, trial, action, strategy, initial, seed)
+    context = a.contexts[move.dof]
     return MoveSetup(
-        path,
-        state,
+        a.path,
+        a.state,
         allocate_scratch(system, grid),
         move.build_kernel(context),
-        np.zeros(counter_width(move.n_levels), dtype=np.int64),
+        np.zeros(counter_width(move.n_stages), dtype=np.int64),
         context,
         move,
     )
 
 
+def reset_path(
+    setup: MoveSetup | ScheduleSetup,
+    initial: InitialCondition | None = None,
+    *,
+    seed: int = 0,
+    trial_params: object = None,
+    potential_params: object = None,
+) -> MoveSetup | ScheduleSetup:
+    """Start a new chain on an existing setup without compiling anything.
+
+    The path is overwritten *in place* (so samplers built for ``setup`` keep working) from
+    ``initial`` and ``seed`` as in :func:`move_setup`, the cache is recomputed and the
+    counters are zeroed. ``trial_params`` / ``potential_params`` (if not ``None``) replace
+    the runtime parameters; they must have the same Numba type as before (e.g.
+    ``pigs.GaussianTrial(0.3).params`` for a ``GaussianTrial`` setup). Returns the setup
+    with the new state; use the returned object (its ``state`` may be a new tuple)."""
+    path = setup.path
+    fresh = make_path(path.system, path.grid, initial, seed=seed)
+    path.x[...] = fresh.x
+    path.u[...] = fresh.u
+    state = setup.state
+    if trial_params is not None:
+        state = state._replace(trial_params=trial_params)
+    if potential_params is not None:
+        state = state._replace(potential_params=potential_params)
+    energy = setup.context.energy if isinstance(setup, MoveSetup) else setup.energy
+    energy.recompute(state.x, state.u, state.species, state.potential_params, state.cache)
+    setup.counts[...] = 0
+    return setup._replace(state=state)
+
+
 def move_sampler(setup: MoveSetup) -> Callable:
-    """``run(rng, scale, n_samples, attempts_between) -> samples``: in one compiled call,
-    repeat ``n_samples`` times: make ``attempts_between`` attempts, then record a copy of
-    the coordinates the move acts on (``x`` or ``u``). ``samples`` has shape
-    ``(n_samples, M, N, width)``. Counters accumulate in ``setup.counts``; the path and
-    cache keep the final state, so a second call continues the chain."""
+    """``run(rng, scale, n_samples, attempts_between, state=None) -> samples``: in one
+    compiled call, repeat ``n_samples`` times: make ``attempts_between`` attempts, then
+    record a copy of the coordinates the move acts on (``x`` or ``u``). ``samples`` has
+    shape ``(n_samples, M, N, width)``. Counters accumulate in ``setup.counts``; the path
+    and cache keep the final state, so a second call continues the chain. Pass the
+    ``state`` returned by :func:`reset_path` when it replaced the parameters."""
     kernel = setup.kernel
-    state, scratch, counts = setup.state, setup.scratch, setup.counts
+    default_state, scratch, counts = setup.state, setup.scratch, setup.counts
     coords = setup.path.x if setup.context.dof_index == 0 else setup.path.u
 
     @njit
@@ -349,7 +417,97 @@ def move_sampler(setup: MoveSetup) -> Callable:
             out[i] = coords
         return out
 
-    def run(rng: np.random.Generator, scale: float, n_samples: int, attempts_between: int):
-        return run_loop(state, scratch, coords, rng, scale, counts, n_samples, attempts_between)
+    def run(
+        rng: np.random.Generator,
+        scale: float,
+        n_samples: int,
+        attempts_between: int,
+        state: MoveState | None = None,
+    ):
+        st = default_state if state is None else state
+        return run_loop(st, scratch, coords, rng, scale, counts, n_samples, attempts_between)
+
+    return run
+
+
+# ------------------------------------------------------------------ schedule kernels
+
+
+class ScheduleSetup(NamedTuple):
+    """A compiled sweep over a :class:`MoveSchedule`, without a ``Simulation``."""
+
+    path: Path
+    state: MoveState
+    scratch: MoveScratch
+    run_steps: Callable  # (state, scratch, rng, scales, n_steps, counts) -> None
+    counts: np.ndarray  # int64, (n_moves, width), from schedule.new_stats()
+    stats: tuple[MoveStats, ...]  # views of ``counts`` rows
+    scales: np.ndarray  # float64 per move, initialised from move.scale; edit in place
+    energy: EnergyKernels
+    contexts: dict[str, MoveContext]
+    schedule: MoveSchedule
+    steps_per_sweep: int
+
+
+def schedule_setup(
+    system: System,
+    grid: TimeGrid,
+    potential: Potential | CustomPotential,
+    trial: TrialWavefunction | CustomTrial,
+    action: Action,
+    schedule: MoveSchedule,
+    *,
+    strategy: CacheStrategy = "particle",
+    initial: InitialCondition | None = None,
+    seed: int = 0,
+) -> ScheduleSetup:
+    """Validate ``schedule`` against ``grid`` and ``system``, then compile its sweep on a
+    path with a filled energy cache (path as in :func:`move_setup`). Run it as
+    ``setup.run_steps(setup.state, setup.scratch, rng, setup.scales, n_steps, setup.counts)``
+    or with :func:`schedule_sampler`."""
+    schedule.validate(grid, system)
+    a = _assemble(system, grid, potential, trial, action, strategy, initial, seed)
+    counts, stats = schedule.new_stats()
+    return ScheduleSetup(
+        a.path,
+        a.state,
+        allocate_scratch(system, grid),
+        schedule.build_runner(a.contexts),
+        counts,
+        stats,
+        np.array([m.scale for m in schedule.moves], dtype=np.float64),
+        next(iter(a.contexts.values())).energy,
+        a.contexts,
+        schedule,
+        schedule.resolve_steps_per_sweep(system.n_particles, grid),
+    )
+
+
+def schedule_sampler(setup: ScheduleSetup, dof: str = "translation") -> Callable:
+    """``run(rng, n_samples, steps_between, state=None) -> samples``: in one compiled
+    call, repeat ``n_samples`` times: run ``steps_between`` schedule steps, then record a
+    copy of the ``dof`` coordinates (``x`` or ``u``), shape ``(n_samples, M, N, width)``.
+    Counters accumulate in ``setup.counts`` and the chain continues across calls."""
+    run_steps = setup.run_steps
+    default_state, scratch, counts, scales = setup.state, setup.scratch, setup.counts, setup.scales
+    coords = setup.path.x if DOF_INDEX[dof] == 0 else setup.path.u
+
+    @njit
+    def run_loop(state, scratch, coords, rng, scales, counts, n_samples, steps_between):
+        m, n, w = coords.shape
+        out = np.empty((n_samples, m, n, w))
+        for i in range(n_samples):
+            run_steps(state, scratch, rng, scales, steps_between, counts)
+            out[i] = coords
+        return out
+
+    def run(
+        rng: np.random.Generator,
+        n_samples: int,
+        steps_between: int,
+        state: MoveState | None = None,
+    ):
+        st = default_state if state is None else state
+        return run_loop(st, scratch, coords, rng, scales, counts, n_samples, steps_between)
 
     return run

@@ -28,8 +28,8 @@ def test_hot_kernels_do_not_allocate():
     )
     per_call = json.loads(run.stdout.strip().splitlines()[-1])
     # 3 DOF cases x 10 kernels, 3 cache strategies x 3 energy kernels, 2 sums of built-ins,
-    # 5 trials x log_ratio, 2 actions x (delta_coarse, delta_full), SingleBead kernel for
-    # 2 DOFs x 2 actions
-    assert len(per_call) == 54
+    # 5 trials x log_ratio, 2 actions x (log_ratio_coarse, log_ratio_full), SingleBead kernel for
+    # 2 DOFs x 2 actions, Bisection and RigidMove kernels for 2 DOFs
+    assert len(per_call) == 58
     allocating = {name: n for name, n in per_call.items() if n != 0}
     assert not allocating, f"kernels allocate on every call: {allocating}"

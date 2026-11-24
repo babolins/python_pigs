@@ -30,12 +30,12 @@ class ActionKernels(NamedTuple):
     #: ``h * tau`` and weight ½ at the path ends ``0`` and ``M - 1``. Reads only those
     #: slices. Raises ``ValueError`` unless ``0 <= s0 <= s1 <= M - 1``, ``k >= 0`` and
     #: ``(s1 - s0) % h == 0``.
-    delta_coarse: Callable
+    log_ratio_coarse: Callable
     #: ``(v_old, v_new, s0, s1) -> (float, bool)``: log weight ratio of the full action,
     #: and ``ok``. ``ok`` is ``False`` (with ratio ``-inf``) when the proposed weight is
     #: not positive, which only the extrapolated action can produce. Raises ``ValueError``
     #: unless ``0 <= s0 <= s1 <= M - 1``.
-    delta_full: Callable
+    log_ratio_full: Callable
 
 
 class Action(ABC):
