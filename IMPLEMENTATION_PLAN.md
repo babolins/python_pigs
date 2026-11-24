@@ -120,7 +120,7 @@ not sampling (170 s after Phase 6, of which ~35 builds of move setups and simula
 | **M2** | Phases 3–5 | Potentials and energy cache, trial wavefunctions, both actions | Done (2026-11-22) |
 | **M3** | Phase 6 | **Walking skeleton**: a minimal `Simulation` with `SingleBead` moves and the primitive action reproduces the exact harmonic-oscillator path distribution | Done (2026-11-23) |
 | **M4** | Phase 7 | Bisection and rigid moves, the schedule and the compiled sweep | Done (2026-11-24) |
-| **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | |
+| **M5** | Phases 8–9 | Observables, full driver, tuning, checkpointing, concurrency, analysis | Phase 8 done (2026-11-24) |
 | **M6** | Phase 10 | Physics validation against exact results | |
 | **M7** | Phase 11 | **Cross-validation against the legacy Fortran code** | |
 | **v0.1** | Phase 12 | Examples run, documentation is accurate, all non-legacy tests pass | |
@@ -1176,6 +1176,42 @@ rule; extend that test as they are written.
   - A `ProcessPoolExecutor` with the `spawn` start method runs 2 replicas.
   - **Edge case:** the same `Generator` passed to two simulations is detected where
     possible (identity check), with a warning.
+
+### Phase 8 outcome (2026-11-24)
+
+- **State** is a flat dict (arrays, numbers, strings; the RNG state as a JSON string), so
+  `np.savez(**state)` works without pickle. `set_state` checks configuration keys (N, M,
+  d, orientation width, cache strategy, move names, bit generator) and lists every
+  difference; a failed `set_state` changes nothing. There is no simulation-level
+  accumulator state: `run()` can only be checkpointed between blocks.
+  `BlockAccumulator.get_state` remains for custom drivers.
+- **Counters:** `equilibrate()` zeroes the move counters at its end; `run()` never resets
+  them, and `BlockResult.index` continues across `run()` calls and restarts.
+- **Periodic check:** every `check_interval` sweeps (`sweep()`, not `step()`), project
+  every bead and recompute the cache; `RuntimeWarning` above `1e-10 + 1e-8 max|V|`.
+- **Tuning:** `R = min(20, n)` rounds, `scale *= exp(a - target)`, bounded to
+  `[max(min_scale, s0/100), 100 s0]` (`Move.min_scale`, 1 for Bisection); a warning names
+  a move that ends at a bound with its acceptance on the wrong side.
+- **`PairCorrelation`** is density-normalised (`g -> 1`) only when every dimension is
+  periodic; otherwise it is the pair-distance density (legacy normalisation, B13 fixed).
+  It rejects N = 1.
+- **Shared generators:** a lock-guarded weak registry (`id(bit_generator)` -> live
+  owner), registered only after construction succeeds; the one deliberate piece of
+  module-level mutable state (ARCH §9).
+- `HarmonicTrap` and `QuarticTrap` reject periodic dimensions (shared
+  `_validation.reject_periodic`). Construction checks and the bridge-width warning come
+  before any kernel is built, so their tests compile nothing.
+- `test_simulation_minimal.py` restores a snapshot per test: 8 compiling builds instead of
+  14 (not 4: trial parameters cannot be changed on a `Simulation`, so each α needs its
+  own build).
+- Numba against C (driver re-run, no hot path changed): 1.75 / 1.53 / 1.62 / 1.41, as
+  after step 7.6.
+- End-of-phase review: kernel assembly and the pre-compilation checks moved out of
+  `Simulation.__init__` into `pigs/_assembly.py`; the snapshot-and-restore pattern of three
+  test files is `tests/helpers/harness.py::SharedSimulation`; observables that normalise in
+  `bind` raise before it; `equilibrate` has one sweep loop; `set_state` takes any mapping
+  (the `np.load` result directly).
+- Fast suite: 261 s, 1431 tests (231 s after Phase 7; the concurrency tests add ~15 s).
 
 ---
 

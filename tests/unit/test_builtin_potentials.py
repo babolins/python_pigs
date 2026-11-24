@@ -192,8 +192,18 @@ def test_dipole_dipole_is_rejected_under_a_periodic_box():
     DipoleDipole(1.0).validate(system(boundary=OpenBoundary()))
 
 
+def test_traps_are_rejected_under_a_periodic_dimension():
+    # V(x) of the wrapped position is discontinuous at the box edge.
+    for trap in (HarmonicTrap(1.0), QuarticTrap(1.0)):
+        with pytest.raises(ValueError, match="periodic"):
+            trap.validate(system(boundary=PeriodicBox(10.0)))
+        with pytest.raises(ValueError, match="periodic"):
+            trap.validate(system(boundary=PeriodicBox([10.0, math.inf])))  # one periodic dimension
+        trap.validate(system(boundary=OpenBoundary()))
+        trap.validate(system(boundary=None))
+
+
 def test_periodic_box_accepts_the_short_range_builtins():
-    HarmonicTrap(1.0).validate(system(boundary=PeriodicBox(10.0)))
     CouplingTensor(np.zeros((2, 2, 3, 3))).validate(system(boundary=PeriodicBox(10.0)))
 
 

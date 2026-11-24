@@ -125,10 +125,12 @@ class Boundary(ABC):
     def displacement(self, xi: ArrayLike, xj: ArrayLike) -> np.ndarray:
         """The ``displacement`` kernel applied to arrays: the (minimum-image) ``xi - xj``,
         broadcast over leading axes; the last axis holds the coordinates."""
-        a, b = np.broadcast_arrays(
-            np.asarray(xi, dtype=np.float64), np.asarray(xj, dtype=np.float64)
-        )
-        out = np.empty(a.shape)
+        xi, xj = np.asarray(xi, dtype=np.float64), np.asarray(xj, dtype=np.float64)
+        shape = np.broadcast_shapes(xi.shape, xj.shape)
+        # broadcast_to gives read-only views; broadcast_arrays' views warn when Numba
+        # inspects their writeable flag.
+        a, b = np.broadcast_to(xi, shape), np.broadcast_to(xj, shape)
+        out = np.empty(shape)
         compiled = self._compiled(a.shape[-1] if a.ndim else 0)
         compiled.displacement_rows(_rows(a), _rows(b), _rows(out))
         return out

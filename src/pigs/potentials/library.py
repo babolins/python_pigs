@@ -13,7 +13,13 @@ import numpy as np
 from numba import njit
 from numpy.typing import ArrayLike
 
-from pigs._validation import finite_scalar, need_rotation, need_translation, unit_vector
+from pigs._validation import (
+    finite_scalar,
+    need_rotation,
+    need_translation,
+    reject_periodic,
+    unit_vector,
+)
 from pigs.potentials.base import Potential
 from pigs.system import System
 
@@ -147,6 +153,8 @@ class HarmonicTrap(Potential):
     """Isotropic harmonic trap ``V = k |x - center|^2 / 2`` (legacy ``k = m omega^2``).
 
     ``center`` defaults to the origin; if given, its length must equal the dimension.
+    Rejected (``ValueError`` from :meth:`validate`) under any periodic dimension: a
+    function of the wrapped position is discontinuous at the box edge.
     """
 
     def __init__(self, k: float, center: ArrayLike | None = None) -> None:
@@ -168,6 +176,7 @@ class HarmonicTrap(Potential):
 
     def _validate(self, system: System) -> None:
         need_translation(system, "HarmonicTrap")
+        reject_periodic(system, "HarmonicTrap")
         if self._center is not None and self._center.size != system.ndim:
             raise ValueError(
                 f"HarmonicTrap center has length {self._center.size} but the system has "
@@ -176,15 +185,21 @@ class HarmonicTrap(Potential):
 
 
 class QuarticTrap(Potential):
-    """Quartic trap ``V = k * sum_a x_a^4``."""
+    """Quartic trap ``V = k * sum_a x_a^4``. Rejected under any periodic dimension, like
+    :class:`HarmonicTrap`."""
 
     def __init__(self, k: float) -> None:
         super().__init__(
             one_body=quartic,
             params=np.array([finite_scalar(k, "k")]),
             name="QuarticTrap",
-            validator=lambda system: need_translation(system, "QuarticTrap"),
+            validator=self._validate,
         )
+
+    @staticmethod
+    def _validate(system: System) -> None:
+        need_translation(system, "QuarticTrap")
+        reject_periodic(system, "QuarticTrap")
 
 
 class ExternalField(Potential):

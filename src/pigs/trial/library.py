@@ -16,7 +16,13 @@ import numpy as np
 from numba import njit
 from numpy.typing import ArrayLike
 
-from pigs._validation import finite_scalar, need_rotation, need_translation, unit_vector
+from pigs._validation import (
+    finite_scalar,
+    need_rotation,
+    need_translation,
+    reject_periodic,
+    unit_vector,
+)
 from pigs.system import System
 from pigs.trial.base import TrialWavefunction
 
@@ -118,16 +124,6 @@ def _alpha(alpha: float) -> np.ndarray:
     return np.array([value], dtype=np.float64)
 
 
-def _reject_periodic(system: System, who: str) -> None:
-    if system.translation is not None and np.any(
-        system.translation.boundary.periodic_dims(system.ndim)
-    ):
-        raise ValueError(
-            f"{who} cannot be used with a periodic dimension: "
-            "a function of the wrapped position is discontinuous at the box edge"
-        )
-
-
 class GaussianTrial(TrialWavefunction):
     r"""``ln phi(x) = -alpha |x|^2`` about the origin (any dimension), ``alpha >= 0``.
 
@@ -151,7 +147,7 @@ class GaussianTrial(TrialWavefunction):
     @staticmethod
     def _check(system: System) -> None:
         need_translation(system, "GaussianTrial")
-        _reject_periodic(system, "GaussianTrial")
+        reject_periodic(system, "GaussianTrial")
 
 
 class ExponentialTrial(TrialWavefunction):
@@ -179,7 +175,7 @@ class ExponentialTrial(TrialWavefunction):
     @staticmethod
     def _check(system: System) -> None:
         need_translation(system, "ExponentialTrial")
-        _reject_periodic(system, "ExponentialTrial")
+        reject_periodic(system, "ExponentialTrial")
         if system.ndim == 1:
             raise ValueError(
                 "ExponentialTrial does not support d = 1: the kink of exp(-alpha |x|) at "

@@ -29,7 +29,8 @@ def test_passes_for_every_builtin(rng):
     s = (s + s.transpose(1, 0, 3, 2)) / 2
     cases = [
         (HarmonicTrap(1.0), make_system(rotation=False)),
-        (HarmonicTrap(1.0, [0.5, 0.0]), make_system(boundary=PeriodicBox(4.0))),
+        # A centred trap, open boundary (traps reject periodic boxes since Phase 8).
+        (HarmonicTrap(1.0, [0.5, 0.0]), make_system()),
         (QuarticTrap(0.3), make_system(ndim=3, rotation=False)),
         (ExternalField(1.0, axis=[1.0, 1.0, 0.0]), make_system(ndim=0)),
         (DipoleDipole(1.0), make_system()),

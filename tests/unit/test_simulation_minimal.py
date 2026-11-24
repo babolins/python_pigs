@@ -14,6 +14,7 @@ import pytest
 from numba import njit
 
 import pigs
+from helpers.harness import SharedSimulation
 from helpers.reference import GaussianPath, extrapolated_log_weight_exact
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
 from pigs.moves import default_schedule
@@ -75,10 +76,27 @@ def make_sim(
     )
 
 
+TWO_LAMS = np.array([0.5, 0.25])
+TWO_ALPHA = 0.4
+
+
 @functools.cache
-def shared_sim():
-    """One simulation for tests that need no exact counts (they may advance its chain)."""
-    return make_sim(0.3, seed=7)
+def _built(kind: float | str):
+    """Build each distinct configuration once per module (every build compiles its own
+    kernels, about 1.5 s) and snapshot it right after construction."""
+    if kind == "two":
+        system = pigs.System(2, translation=pigs.Translation(1, TWO_LAMS))
+        initial = (np.array([[0.3], [-0.2]]), np.zeros((2, 0)))
+        sim = make_sim(TWO_ALPHA, system=system, initial=initial)
+    else:
+        assert not isinstance(kind, str)
+        sim = make_sim(kind)  # trial alpha, one-particle oscillator
+    return SharedSimulation(sim)
+
+
+def fresh(kind: float | str = 0.5, seed: int | None = None):
+    """The shared simulation of this configuration, restored (see ``SharedSimulation``)."""
+    return _built(kind).fresh(seed)
 
 
 def sample_energy(sim, n_sweeps, burn_in=500):
@@ -95,7 +113,7 @@ def sample_energy(sim, n_sweeps, burn_in=500):
 
 
 def test_builds_and_exposes_attributes():
-    sim = shared_sim()
+    sim = fresh(0.3)
     assert sim.steps_per_sweep == 1 * M
     assert sim.system.n_particles == 1
     assert sim.grid.n_slices == M
@@ -109,12 +127,12 @@ def test_builds_and_exposes_attributes():
 
 
 def test_steps_per_sweep_scales_with_particles():
-    sim = make_sim(0.5, n=2)
+    sim = fresh("two")
     assert sim.steps_per_sweep == 2 * M
 
 
 def test_sweep_advances_the_chain_and_step_adds_attempts():
-    sim = make_sim(0.5, seed=11)
+    sim = fresh(0.5, seed=11)
     n = sim.steps_per_sweep
     assert sim.move_stats[MOVE_NAME]["attempts"] == 0
     x_before = sim.view.x.copy()
@@ -128,7 +146,7 @@ def test_sweep_advances_the_chain_and_step_adds_attempts():
 
 
 def test_measure_returns_per_particle_energy_triple():
-    sim = shared_sim()
+    sim = fresh(0.3, seed=7)
     for _ in range(20):
         sim.sweep()
     out = sim.measure()
@@ -140,12 +158,8 @@ def test_measure_returns_per_particle_energy_triple():
 
 
 def test_measure_two_particles_with_different_masses():
-    lams = np.array([0.5, 0.25])
-    alpha = 0.4
-    system = pigs.System(2, translation=pigs.Translation(1, lams))
-    sim = make_sim(
-        alpha, system=system, seed=5, initial=(np.array([[0.3], [-0.2]]), np.zeros((2, 0)))
-    )
+    lams, alpha = TWO_LAMS, TWO_ALPHA
+    sim = fresh("two", seed=5)
     for _ in range(30):
         sim.sweep()
     x = np.array(sim.view.x)[:, :, 0]  # (M, N)
@@ -166,7 +180,7 @@ def test_measure_two_particles_with_different_masses():
 def test_mixed_energy_matches_exact_discrete_value(alpha):
     exact = GaussianPath(BETA, M, lam=LAM, k=1.0, trial_alpha=alpha)
     expected = np.array(exact.energy())  # (V_c, T, E_mix), N = 1
-    sim = make_sim(alpha, seed=2024)
+    sim = fresh(alpha, seed=2024)
     samples = sample_energy(sim, n_sweeps=40_000)
     # Effect size of plausible bugs, from GaussianPath, with n = 40000 sweeps. The std of one
     # E_mix sample is 0.20 (alpha = 0.3) / 0.30 (alpha = 0.8); the integrated autocorrelation
@@ -181,7 +195,7 @@ def test_mixed_energy_matches_exact_discrete_value(alpha):
 
 
 def test_zero_variance_with_exact_ground_state():
-    sim = make_sim(0.5, seed=99)
+    sim = fresh(0.5, seed=99)
     samples = sample_energy(sim, n_sweeps=2000, burn_in=100)
     np.testing.assert_allclose(samples[:, 2], 0.5, rtol=0, atol=1e-10)
     np.testing.assert_allclose(samples[:, 1], 0.5 - samples[:, 0], rtol=0, atol=1e-10)
@@ -274,14 +288,14 @@ def test_frozen_rotation_is_never_touched():
 
 
 def test_recompute_energies_reports_negligible_drift():
-    sim = shared_sim()
+    sim = fresh(0.3, seed=7)
     for _ in range(2000):
         sim.sweep()
     assert sim.recompute_energies() < 1e-9
 
 
 def test_view_is_read_only():
-    sim = shared_sim()
+    sim = fresh(0.3)
     view = sim.view
     assert isinstance(view, pigs.PathView)
     for arr in (view.x, view.u, view.v_slice):
@@ -290,14 +304,16 @@ def test_view_is_read_only():
 
 
 def test_same_seed_reproduces_the_path_exactly():
-    a = make_sim(0.5, seed=42)
-    b = make_sim(0.5, seed=42)
-    c = make_sim(0.5, seed=43)
-    for s in (a, b, c):
+    # One shared simulation, restored three times, so each run is its own chain.
+    paths = []
+    for seed in (42, 42, 43):
+        sim = fresh(0.5, seed=seed)
         for _ in range(50):
-            s.sweep()
-    assert np.array_equal(a.view.x, b.view.x)
-    assert not np.array_equal(a.view.x, c.view.x)
+            sim.sweep()
+        paths.append(np.array(sim.view.x))
+    a, b, c = paths
+    assert np.array_equal(a, b)
+    assert not np.array_equal(a, c)
 
 
 def test_construction_and_first_sweep_stay_within_compile_budget():

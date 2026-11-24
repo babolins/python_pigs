@@ -272,6 +272,9 @@ class Move(ABC):
         self.scale = scale
         self.name = f"{type(self).__name__}({dof})" if name is None else name
 
+    #: Smallest scale step-size tuning may choose (``Simulation.equilibrate``).
+    min_scale: float = 0.0
+
     @property
     def n_stages(self) -> int:
         """Number of per-stage counters this move records (0 if none)."""

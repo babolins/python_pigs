@@ -12,7 +12,9 @@ with the kernels it serves:
 - move kernels with action, trial and energy kernels, assembled in ``Simulation.__init__``
   order, and a compiled sampling loop: this module, from Phase 6;
 - compiled schedules (several moves in one sweep), and a fresh path for an existing setup
-  without recompiling (IMPLEMENTATION_PLAN §0.6): this module, from Phase 7.
+  without recompiling (IMPLEMENTATION_PLAN §0.6): this module, from Phase 7;
+- a ``Simulation`` built once and restored to its just-built state for each test
+  (``SharedSimulation``): this module, from Phase 8.
 """
 
 from __future__ import annotations
@@ -48,6 +50,9 @@ from pigs.potentials.kernels import (
     allocate_cache,
     make_energy_kernels,
 )
+from pigs.rng import default_rng
+from pigs.simulation import Simulation
+from pigs.state import rng_state
 from pigs.system import System
 from pigs.trial.base import CustomTrial, TrialWavefunction
 from pigs.trial.kernels import make_trial_kernels
@@ -511,3 +516,29 @@ def schedule_sampler(setup: ScheduleSetup, dof: str = "translation") -> Callable
         return run_loop(st, scratch, coords, rng, scales, counts, n_samples, steps_between)
 
     return run
+
+
+class SharedSimulation:
+    """A ``Simulation`` compiled once and snapshotted right after construction (§0.6).
+
+    Wrap the build in a cached factory (``functools.cache``) so a module compiles each
+    configuration once, and start every test from :meth:`fresh`, so that tests sharing the
+    object do not depend on the order they run in.
+    """
+
+    def __init__(self, sim: Simulation) -> None:
+        self.sim = sim
+        #: ``sim.get_state()`` right after construction.
+        self.initial_state = sim.get_state()
+
+    def fresh(self, seed: int | None = None) -> Simulation:
+        """The shared simulation restored to its just-built state (path, caches, counters,
+        scales and RNG); with ``seed``, the RNG is that of ``pigs.default_rng(seed)``
+        instead, giving an independent chain. It is always the same object: don't keep it
+        across another ``fresh`` call."""
+        state = dict(self.initial_state)
+        if seed is not None:
+            bit_generator = type(self.sim.rng.bit_generator)
+            state["rng"] = rng_state(default_rng(seed, bit_generator=bit_generator))
+        self.sim.set_state(state)
+        return self.sim

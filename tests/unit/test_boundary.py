@@ -8,8 +8,6 @@ from numba import njit
 
 from pigs.boundary import Boundary, OpenBoundary, PeriodicBox
 
-needs_simulation = pytest.mark.skip(reason="needs Simulation (step 8.3)")
-
 
 def kernel_displacement(boundary, xi, xj):
     """Apply the compiled displacement kernel bead by bead over arrays of shape (n, d)."""
@@ -266,15 +264,8 @@ def test_boundaries_share_the_interface():
 # --------------------------------------------------------------- simulation-level checks
 
 
-@needs_simulation
-def test_cutoff_beyond_half_box_raises():
-    """A Simulation raises if a potential's cutoff exceeds L_min / 2."""
-
-
-@needs_simulation
-def test_long_links_warn():
-    """A Simulation warns if the RMS bridge width at the coarsest bisection level exceeds L_min /
-    4."""
+# The Simulation-level boundary checks (cutoff > L_min / 2 raises, long coarse bridges
+# warn) are tested in test_simulation.py.
 
 
 @pytest.mark.parametrize(

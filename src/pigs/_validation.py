@@ -100,3 +100,15 @@ def need_rotation(system: System, who: str) -> None:
     """``ValueError`` unless ``system`` has a rotational DOF (``who`` names the caller)."""
     if system.rotation is None:
         raise ValueError(f"{who} needs a rotational degree of freedom")
+
+
+def reject_periodic(system: System, who: str) -> None:
+    """``ValueError`` if the translation has a periodic dimension: ``who`` is a function
+    of the wrapped position, which is discontinuous at the box edge."""
+    if system.translation is not None and np.any(
+        system.translation.boundary.periodic_dims(system.ndim)
+    ):
+        raise ValueError(
+            f"{who} cannot be used with a periodic dimension: "
+            "a function of the wrapped position is discontinuous at the box edge"
+        )

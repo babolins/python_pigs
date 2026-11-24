@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from pigs._validation import as_count
 from pigs.observables.base import ObservableBase
 
 if TYPE_CHECKING:
@@ -54,14 +55,32 @@ class MixedEnergy(ObservableBase):
 
 
 class CenterPotential(ObservableBase):
-    """Potential energy per particle at the centre slice (or averaged over a window of
-    central slices)."""
+    """Potential energy per particle, ``v_slice / N``, averaged over the ``2 * window + 1``
+    central slices (``view.slices(window)``; ``window = 0`` is the centre slice alone).
+
+    ``window`` goes through ``as_count(window, "window", 0)``. :meth:`bind` raises
+    ``ValueError`` if ``2 * window + 1`` exceeds the number of slices; :meth:`measure`
+    raises ``RuntimeError`` before :meth:`bind`.
+    """
 
     name = "center_potential"
     shape = ()
 
     def __init__(self, window: int = 0) -> None:
-        raise NotImplementedError
+        self.window = as_count(window, "window", 0)
+        self._n: int | None = None
+
+    def bind(self, simulation: Simulation, system: System, grid: TimeGrid) -> None:
+        if 2 * self.window + 1 > grid.n_slices:
+            raise ValueError(
+                f"window {self.window} needs {2 * self.window + 1} slices, "
+                f"the path has {grid.n_slices}"
+            )
+        self._n = system.n_particles
 
     def measure(self, view: PathView) -> np.ndarray:
-        raise NotImplementedError
+        if self._n is None:
+            raise RuntimeError("CenterPotential.measure called before bind")
+        c = view.grid.center_slice
+        w = self.window
+        return np.asarray(view.v_slice[c - w : c + w + 1].mean() / self._n)

@@ -137,6 +137,9 @@ class Bisection(Move):
     beads.
     """
 
+    #: Tuning never lowers a bisection scale below 1 (see ``scale``).
+    min_scale = 1.0
+
     def __init__(
         self, dof: str, levels: int = 3, scale: float = 1.0, name: str | None = None
     ) -> None:

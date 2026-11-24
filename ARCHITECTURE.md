@@ -721,10 +721,12 @@ state = sim.get_state()  # plain dict of arrays and scalars, including RNG state
 sim.set_state(state)  # exact restart (A7)
 ```
 
-- `get_state()` returns only plain data: NumPy arrays, numbers, and the RNG's
-  `bit_generator.state` dict. Any serialiser (pickle, npz, JSON plus arrays, HDF5) can
-  checkpoint it. Restarting from a saved state continues the same Markov chain exactly,
-  provided the code versions are the same.
+- `get_state()` returns a flat dict of plain data: NumPy arrays, numbers and strings,
+  with the RNG's `bit_generator.state` as a JSON string (layout in `pigs/state.py`). So
+  `np.savez(file, **state)` stores it without pickle, and any other serialiser works too.
+  Restarting from a saved state continues the same Markov chain exactly, bit for bit,
+  provided the code versions are the same; `set_state` refuses a state from a differently
+  configured simulation and lists what differs.
 - `sweep()` and `step(n)` are exposed for custom drivers.
 - Unless `moves` is given, `Simulation` builds a default schedule from the DOFs present.
 
@@ -763,6 +765,8 @@ or many processes.
 
 - **No mutable module-level state.** Rotor tables, caches and statistics all belong to the
   `Simulation`. Nothing is memoised globally unless it is immutable and built under a lock.
+  The one deliberate exception is a lock-guarded weak registry of which live simulation
+  owns which bit generator, used only to warn when two simulations share one.
 - **A `Simulation` owns its `Generator`.** Sharing one `Generator` between simulations in
   different threads is a bug, and the constructor documents this. NumPy's own lock is
   bypassed inside Numba, so it gives no protection there.
@@ -799,6 +803,7 @@ src/pigs/
   boundary.py              OpenBoundary, PeriodicBox
   rng.py                   default_rng, spawn_rngs, as_generator
   simulation.py            Simulation, BlockResult
+  _assembly.py             kernel assembly and pre-compilation checks for Simulation
   accumulators.py          BlockAccumulator
   state.py                 get/set state helpers, version tagging
   dof/
