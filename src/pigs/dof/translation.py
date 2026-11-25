@@ -87,17 +87,24 @@ class Translation(DegreeOfFreedom):
         ``lam`` is an array whose length is not ``n_particles``."""
         return broadcast_per_particle(self.lam, n_particles, "lam")
 
-    def build_kernels(self, grid: TimeGrid, system: System) -> DOFKernels:
-        """Compile the kernels for this grid and system. Proposals are Gaussian: a
-        displacement for ``sample_near``, the Brownian bridge for ``sample_bridge`` and
-        a shift for ``sample_rigid``."""
+    def tables(self, grid: TimeGrid, system: System) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(sigma_table, link_sigma_table, link_coef)``, each ``(N, max_level + 1)``:
+        ``sqrt(lam 2^k tau)``, ``sqrt(2 lam 2^k tau)`` and ``1 / (4 lam 2^k tau)`` (0 for
+        ``lam = 0``, whose link is a delta; see :class:`DOFKernels`). Shared by the Numba
+        and C++ kernels."""
         lam = self.lam_array(system.n_particles)
         level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
         sigma_table = np.sqrt(lam[:, None] * level_taus[None, :])
         link_sigma_table = np.sqrt(2.0 * lam[:, None] * level_taus[None, :])
         with np.errstate(divide="ignore"):
-            # 1 / (4 lam 2^k tau); 0 for lam = 0, whose link is a delta (see DOFKernels).
             link_coef = np.where(lam[:, None] > 0, 0.25 / (lam[:, None] * level_taus), 0.0)
+        return sigma_table, link_sigma_table, link_coef
+
+    def build_kernels(self, grid: TimeGrid, system: System) -> DOFKernels:
+        """Compile the kernels for this grid and system. Proposals are Gaussian: a
+        displacement for ``sample_near``, the Brownian bridge for ``sample_bridge`` and
+        a shift for ``sample_rigid``."""
+        sigma_table, link_sigma_table, link_coef = self.tables(grid, system)
         lengths = self.boundary.box_lengths(self.ndim)
         periodic = np.isfinite(lengths)
         box = np.where(periodic, lengths, 1.0)  # placeholder 1.0 is never used

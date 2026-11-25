@@ -27,6 +27,7 @@ produces a coarse-dominated block, which a smaller core size would not show.
 """
 
 import functools
+import importlib
 import math
 import warnings
 
@@ -35,9 +36,9 @@ import pytest
 from numba import njit
 
 import pigs
-from helpers.harness import SharedSimulation
+from helpers.harness import BACKENDS, SharedSimulation
 from pigs.action.base import Action
-from pigs.action.extrapolated import block_coarse_dominated
+from pigs.action.extrapolated import block_coarse_dominated as _numba_block_coarse_dominated
 from pigs.moves.base import (
     COARSE_DOMINATED,
     NEGATIVE_WEIGHTS,
@@ -51,6 +52,14 @@ LN64 = math.log(64.0)
 # --------------------------------------------------------------- the block criterion
 
 
+def block_coarse_dominated(backend: str, v: np.ndarray, i: int, tau: float) -> bool:
+    """The block criterion of either backend. C++: ``pigs._core.testing.block_coarse_dominated
+    (v, i, tau) -> bool``, same arguments as the Numba function."""
+    if backend == "numba":
+        return _numba_block_coarse_dominated(v, i, tau)
+    return importlib.import_module("pigs._core").testing.block_coarse_dominated(v, i, tau)
+
+
 def block(y: float, tau: float, ends: float = 0.0) -> np.ndarray:
     """Slice energies of one block with ``tau (a - c) = y`` exactly up to rounding:
     ``V0 = V4 = ends``, ``V1 = V2 = V3 = s`` with ``a - c = 3 (s - ends)``."""
@@ -58,32 +67,38 @@ def block(y: float, tau: float, ends: float = 0.0) -> np.ndarray:
     return np.array([ends, s, s, s, ends])
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("tau", [0.01, 0.0625, 0.5])
 @pytest.mark.parametrize("ends", [0.0, 2.5, -1.0])
-def test_criterion_at_its_boundary(tau, ends):
+def test_criterion_at_its_boundary(backend, tau, ends):
     """Guess: a margin of 1e-9 in ``y`` is far above rounding (~1e-15 for these sizes)."""
     below = block(LN64 - 1e-9, tau, ends)
     above = block(LN64 + 1e-9, tau, ends)
-    assert block_coarse_dominated(below, 0, tau) is False
-    assert block_coarse_dominated(above, 0, tau) is True
+    assert block_coarse_dominated(backend, below, 0, tau) is False
+    assert block_coarse_dominated(backend, above, 0, tau) is True
 
 
-def test_criterion_far_from_boundary():
-    assert not block_coarse_dominated(np.zeros(5), 0, 0.1)
-    assert not block_coarse_dominated(block(-5.0, 0.1), 0, 0.1)  # y < 0: coarse term smaller
-    assert block_coarse_dominated(block(50.0, 0.1), 0, 0.1)
-    assert block_coarse_dominated(np.array([0.0, 1e19, 1e19, 1e19, 0.0]), 0, 0.01)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_criterion_far_from_boundary(backend):
+    assert not block_coarse_dominated(backend, np.zeros(5), 0, 0.1)
+    assert not block_coarse_dominated(
+        backend, block(-5.0, 0.1), 0, 0.1
+    )  # y < 0: coarse term smaller
+    assert block_coarse_dominated(backend, block(50.0, 0.1), 0, 0.1)
+    assert block_coarse_dominated(backend, np.array([0.0, 1e19, 1e19, 1e19, 0.0]), 0, 0.01)
 
 
-def test_criterion_uses_the_block_at_offset_i():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_criterion_uses_the_block_at_offset_i(backend):
     tau = 0.0625
     v = np.concatenate([np.zeros(4), block(LN64 + 0.5, tau)[:4], np.zeros(5)])
     # blocks at i = 0, 4, 8: only the middle one (slices 4..8) has a large interior
     v[8] = 0.0
-    assert [block_coarse_dominated(v, i, tau) for i in (0, 4, 8)] == [False, True, False]
+    assert [block_coarse_dominated(backend, v, i, tau) for i in (0, 4, 8)] == [False, True, False]
 
 
-def test_criterion_matches_the_defining_comparison():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_criterion_matches_the_defining_comparison(backend):
     """Random moderate blocks against ``1/45 e^{-tau c} > 64/45 e^{-tau a}`` (NumPy)."""
     rng = np.random.default_rng(5)
     tau = 0.2
@@ -96,7 +111,7 @@ def test_criterion_matches_the_defining_comparison():
         if abs(y - LN64) < 1e-6:
             continue
         expected = math.exp(-tau * c) / 45 > 64 / 45 * math.exp(-tau * a)
-        assert block_coarse_dominated(v, 0, tau) is expected
+        assert block_coarse_dominated(backend, v, 0, tau) is expected
         agree += 1
     assert agree > 400
 

@@ -11,6 +11,7 @@ import pytest
 from scipy import stats
 
 from helpers.harness import (
+    BACKENDS,
     bridge_log_densities,
     bridge_sampler,
     dof_kernels,
@@ -33,19 +34,25 @@ FROZEN = 2
 BOX = PeriodicBox([1.0, math.inf])  # periodic in x, open in y (a slab in 2D)
 
 
-def build(boundary, ndim=2, lam=LAM):
+def build(boundary, ndim=2, lam=LAM, backend="numba"):
     system = System(len(lam), translation=Translation(ndim, lam, boundary))
-    return system, dof_kernels(system, GRID, "translation")
+    return system, dof_kernels(system, GRID, "translation", backend)
+
+
+@pytest.fixture(scope="module", params=BACKENDS)
+def backend(request):
+    """The kernel implementation under test: the Numba bundle or the C++ DOF object."""
+    return request.param
 
 
 @pytest.fixture(scope="module")
-def open2():
-    return build(OpenBoundary())
+def open2(backend):
+    return build(OpenBoundary(), backend=backend)
 
 
 @pytest.fixture(scope="module")
-def slab():
-    return build(BOX)
+def slab(backend):
+    return build(BOX, backend=backend)
 
 
 @pytest.fixture(scope="module", params=["open", "slab"])
@@ -94,7 +101,7 @@ def test_link_sigma_per_particle(open2):
 
 
 @pytest.mark.parametrize("boundary", [OpenBoundary(), PeriodicBox([20.0, math.inf])])
-def test_end_proposal_from_neighbour_is_the_free_link(boundary, rng):
+def test_end_proposal_from_neighbour_is_the_free_link(boundary, backend, rng):
     """sample_near centred on a neighbour, with sigma = link_sigma(p, k), draws exactly
     from the free link: log_near_density - log_link is the same for every x, so the free
     part of a path-end move cancels (bisection level 0).
@@ -102,7 +109,7 @@ def test_end_proposal_from_neighbour_is_the_free_link(boundary, rng):
     Under periodic boundaries this holds while sigma << L (here L = 20). For sigma
     comparable to L the proposal density correctly includes periodic images that the
     minimum-image link does not, and the acceptance then corrects for the difference."""
-    _, kernels = build(boundary)
+    _, kernels = build(boundary, backend=backend)
     p, k = 1, 1
     sigma = kernels.link_sigma(p, k)
     nb = boundary.wrapped(np.array([0.95, 0.4]))
@@ -138,14 +145,14 @@ def test_log_near_density_is_wrapped_gaussian(slab, rng):
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3])
-def test_bridge_is_exact_free_particle_bridge(ndim, rng):
+def test_bridge_is_exact_free_particle_bridge(ndim, backend, rng):
     """sample_bridge with sigma = bridge_sigma(p, k) is the free-particle Brownian bridge.
 
     With neighbours a time t = 2^k tau away on each side, each link has variance 2 lam t
     per component, so the midpoint has mean (a + b)/2 and variance
     (2 lam t)^2 / (4 lam t) = lam t.
     """
-    _, kernels = build(OpenBoundary(), ndim)
+    _, kernels = build(OpenBoundary(), ndim, backend=backend)
     p, k = 1, 2
     t = 2**k * GRID.tau
     a, b = rng.normal(0, 1, ndim), rng.normal(0, 1, ndim)
@@ -266,9 +273,9 @@ def test_infinite_dimension_is_open(slab, rng):
     assert link_values(kernels)(a, b, 0, 0)[0] == pytest.approx(-(80.0**2) / (4 * 0.5 * 0.25))
 
 
-def test_one_dimension(rng):
+def test_one_dimension(backend, rng):
     """Edge case: d = 1."""
-    _, kernels = build(PeriodicBox(2.0), ndim=1)
+    _, kernels = build(PeriodicBox(2.0), ndim=1, backend=backend)
     a, b = np.array([0.1]), np.array([1.9])
     assert link_values(kernels)(a[None], b[None], 0, 0)[0] == pytest.approx(
         -(0.2**2) / (4 * 0.5 * 0.25)
@@ -297,3 +304,81 @@ def test_zero_lam_particle_is_frozen(case, rng):
     np.testing.assert_array_equal(bridge_sampler(kernels)(old[0], old[0], 0.0, rng, 3)[0], old[0])
     np.testing.assert_array_equal(bridge_log_densities(kernels)(old, a[0], b[0], 0.0), 0.0)
     assert np.all(links(a, b, 0, 0) < 0)
+
+
+# ------------------------------------------------------------- C++ against Numba
+
+
+def _boundaries(ndim):
+    """Open, fully periodic and (for ndim > 1) slab boundaries; box lengths are not all 1."""
+    lengths = [1.3, 0.7, 2.1][:ndim]
+    slab = [lengths[0]] + [math.inf] * (ndim - 1)
+    out = [("open", OpenBoundary()), ("periodic", PeriodicBox(lengths))]
+    if ndim > 1:
+        out.append(("slab", PeriodicBox(slab)))
+    return out
+
+
+AGREEMENT_CASES = [
+    pytest.param(ndim, boundary, id=f"{ndim}d-{name}")
+    for ndim in (1, 2, 3)
+    for name, boundary in _boundaries(ndim)
+]
+
+
+@pytest.mark.parametrize(("ndim", "boundary"), AGREEMENT_CASES)
+def test_cpp_agrees_with_numba(ndim, boundary, rng):
+    """Every deterministic kernel of the C++ object equals the Numba one (1e-12), including
+    sigma = 0 and the lam = 0 particle. Samplers differ in their draws: see the statistical
+    tests above."""
+    _, ref = build(boundary, ndim, backend="numba")
+    _, cpp = build(boundary, ndim, backend="cpp")
+    n = 60
+    x, centre = scattered(rng, n, ndim), scattered(rng, 1, ndim)[0]
+    a, b = scattered(rng, 1, ndim)[0], scattered(rng, 1, ndim)[0]
+    ys = scattered(rng, n, ndim)
+    for sigma in (0.0, 0.05, 0.4, 1.5):
+        np.testing.assert_allclose(
+            near_log_densities(cpp)(x, centre, sigma),
+            near_log_densities(ref)(x, centre, sigma),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            bridge_log_densities(cpp)(x, a, b, sigma),
+            bridge_log_densities(ref)(x, a, b, sigma),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+    for p in range(len(LAM)):
+        for k in range(GRID.max_level + 1):
+            assert cpp.bridge_sigma(p, k) == pytest.approx(
+                ref.bridge_sigma(p, k), rel=1e-12, abs=1e-12
+            )
+            assert cpp.link_sigma(p, k) == pytest.approx(ref.link_sigma(p, k), rel=1e-12, abs=1e-12)
+            np.testing.assert_allclose(
+                link_values(cpp)(x, ys, p, k), link_values(ref)(x, ys, p, k), rtol=1e-12, atol=1e-12
+            )
+    shift = rng.normal(0, 0.7, ndim)
+    np.testing.assert_allclose(
+        rigid_applier(cpp)(shift, x), rigid_applier(ref)(shift, x), rtol=1e-12, atol=1e-12
+    )
+    out = np.empty(ndim)
+    ref_out = np.empty(ndim)
+    cpp.apply_rigid(shift, x[0], out)
+    ref.apply_rigid(shift, x[0], ref_out)
+    np.testing.assert_allclose(out, ref_out, rtol=1e-12, atol=1e-12)
+    for row in x[:10]:
+        u, v = row.copy(), row.copy()
+        cpp.project(u)
+        ref.project(v)
+        np.testing.assert_allclose(u, v, rtol=1e-12, atol=1e-12)
+
+
+def test_cpp_rejects_four_dimensions():
+    """C++ translation supports ndim 1-3; the Python wrapper reports anything else."""
+    from pigs import _cpp
+
+    dof = Translation(4, 1.0)
+    with pytest.raises(ValueError):
+        _cpp.dof_kernels(dof, GRID, System(2, translation=dof))

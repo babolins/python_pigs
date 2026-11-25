@@ -27,12 +27,19 @@ list(GET np_out 0 NUMPY_INCLUDE)
 list(GET np_out 1 NPYRANDOM_LIBDIR)
 find_library(NPYRANDOM npyrandom PATHS "${NPYRANDOM_LIBDIR}" NO_DEFAULT_PATH REQUIRED)
 
-nanobind_add_module(_core NB_STATIC cpp/module.cpp)
+nanobind_add_module(_core NB_STATIC
+  cpp/module.cpp
+  cpp/bind_basics.cpp
+  cpp/bind_translation.cpp
+  cpp/bind_rotor.cpp
+  cpp/rotor_propagator.cpp
+  cpp/bind_action.cpp)
 target_include_directories(_core PRIVATE src/pigs/include cpp "${NUMPY_INCLUDE}")
 target_link_libraries(_core PRIVATE "${NPYRANDOM}")
 
 # Flags for our sources only (nanobind's own targets are left alone).
-set(pigs_flags -Wall -Wextra)
+# No FMA contraction: results must match the Numba kernels (and exact symmetries hold).
+set(pigs_flags -Wall -Wextra -ffp-contract=off)
 if(PIGS_NATIVE)
   list(APPEND pigs_flags -march=native)
   set(pigs_native 1)

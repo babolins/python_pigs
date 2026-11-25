@@ -73,23 +73,23 @@ B1 C++ foundations with Python bindings in `pigs._core.testing`: RNG adapter (bi
    lookup), actions (primitive, extrapolated incl. negative-weight policy and coarse dominance).
    Tests: the existing DOF/action/geometry/propagator contract tests parametrised over both
    implementations (Numba reference still present), plus statistical checks of the samplers.
-B2 Physics plugins and energy cache in C++: ABI header; energy cache strategies none/particle/pair
-   and recompute; built-in potentials and trials in C++; Numba cfunc export of njit terms and
-   CustomPotential/CustomTrial; per-term params ownership and the new `params` semantics; trial
-   plugin incl. kinetic_local; `check_potential`/`check_trial` through the plugin. Tests: energy-cache
-   and trial-kernel tests retargeted; params semantics tests (in-place, same-shape reassign,
-   running Simulation sees changes, shape change rejected).
+B2 Physics plugin ABI (C, `pigs/abi.h`) and energy cache + trial in C++, with the Numba path only:
+   user and built-in njit terms exported as numba.cfunc per bead (params rebuilt from a `double**`
+   context, values live). Per-term params ownership: float64 arrays or tuples of them; assignment
+   copies in place (reaches a running Simulation). Tests: energy-cache and trial-kernel tests
+   parametrised over numba/cpp; params semantics. (Spec: SPEC-B2 in the lead's notes.)
 B3 Moves, schedule and sweep in C++; Simulation switched to the C++ engine; get_state/set_state;
    tuning; negative-weight policy/exceptions mapped to Python errors; GIL released per sweep;
    bit_generator lock per sweep. The Numba engine kernels are deleted (Numba stays only for the
    prototyping path). Full fast + slow suites green (statistical and physics tests unchanged except
    where they test Numba mechanics, which are removed or replaced).
-B4 User C++ terms: runtime compiler driver (`$PIGS_CXX`/`$CXX`, flags, cache dir, hash, flock +
-   atomic rename, readable compile errors), headers (`pigs/potential.h`, `pigs/trial.h`,
-   `pigs/vmath.h` over vendored xsimd), batched pair interface with gather/compaction/scatter and
-   the scalar convenience form, fused sums of C++ terms, C++ trial terms, C++ CustomPotential.
-   Examples and docs for writing C++ physics. Tests: correctness against the njit versions of the
-   same physics, cache behaviour, error reporting.
+B4 C++ physics terms: public headers (`pigs/potential.h`, `pigs/trial.h`, `pigs/vmath.h` over
+   vendored xsimd) with the batched pair interface (gather/compaction/scatter) and the scalar
+   convenience form; built-in potentials and trials reimplemented as C++ terms (precompiled into
+   _core); runtime compiler driver for user C++ (`$PIGS_CXX`/`$CXX`, flags, cache dir, hash, flock +
+   atomic rename, readable compile errors); fused sums of C++ terms; C++ CustomPotential.
+   Examples and docs for writing C++ physics. Tests: agreement with the njit versions of the same
+   physics, cache behaviour, error reporting.
 B5 Performance: port benchmarks (Numba-vs-C driver -> engine vs hand-written C++), measure here and
    provide an x86 run script for the user's machine; decide (measured) whether to move the per-sweep
    Python work (built-in observables, block accumulation) into C++; profile small-N overhead.

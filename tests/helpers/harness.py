@@ -18,6 +18,7 @@ It covers the pieces below, and its tests live with the kernels it serves:
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, NamedTuple
@@ -128,17 +129,39 @@ def make_path(
 # ------------------------------------------------------------------------ DOF kernels
 
 
-def dof_kernels(system: System, grid: TimeGrid, dof: str) -> DOFKernels:
-    """The compiled kernel bundle of the system's ``dof`` ("translation" or "rotation")."""
+#: Implementations of the DOF kernels: the Numba engine and the C++ core (``pigs._core``).
+BACKENDS = ("numba", "cpp")
+
+
+def dof_kernels(system: System, grid: TimeGrid, dof: str, backend: str = "numba") -> Any:
+    """The kernels of the system's ``dof`` ("translation" or "rotation").
+
+    ``backend="numba"`` gives the :class:`DOFKernels` bundle; ``backend="cpp"`` gives the C++
+    DOF object from ``pigs._cpp.dof_kernels``, which has the same single-call methods plus the
+    vectorised helpers that the factories below return for it.
+    """
     if dof == "translation":
-        return translation_of(system).build_kernels(grid, system)
-    if dof == "rotation":
-        return rotation_of(system).build_kernels(grid, system)
-    raise ValueError(f"unknown DOF {dof!r}")
+        d: Any = translation_of(system)
+    elif dof == "rotation":
+        d = rotation_of(system)
+    else:
+        raise ValueError(f"unknown DOF {dof!r}")
+    if backend == "numba":
+        return d.build_kernels(grid, system)
+    if backend == "cpp":
+        return importlib.import_module("pigs._cpp").dof_kernels(d, grid, system)
+    raise ValueError(f"unknown backend {backend!r}")
 
 
-def near_sampler(kernels: DOFKernels) -> Callable:
+def _is_cpp(kernels: Any) -> bool:
+    """Whether ``kernels`` is a C++ DOF object (anything but a Numba :class:`DOFKernels`)."""
+    return not isinstance(kernels, DOFKernels)
+
+
+def near_sampler(kernels: Any) -> Callable:
     """``draw(olds (n, w), sigma, rng) -> news (n, w)``: one ``sample_near`` per row."""
+    if _is_cpp(kernels):
+        return kernels.draw_near
     sample_near = kernels.sample_near
 
     @njit
@@ -151,8 +174,10 @@ def near_sampler(kernels: DOFKernels) -> Callable:
     return draw
 
 
-def bridge_sampler(kernels: DOFKernels) -> Callable:
+def bridge_sampler(kernels: Any) -> Callable:
     """``draw(a, b, sigma, rng, n) -> (n, w)``: ``n`` draws of ``sample_bridge(a, b)``."""
+    if _is_cpp(kernels):
+        return kernels.draw_bridge
     sample_bridge = kernels.sample_bridge
 
     @njit
@@ -165,8 +190,10 @@ def bridge_sampler(kernels: DOFKernels) -> Callable:
     return draw
 
 
-def bridge_log_densities(kernels: DOFKernels) -> Callable:
+def bridge_log_densities(kernels: Any) -> Callable:
     """``f(xs (n, w), a, b, sigma) -> (n,)``: ``log_bridge_density`` of each row."""
+    if _is_cpp(kernels):
+        return kernels.bridge_log_densities
     log_bridge_density = kernels.log_bridge_density
 
     @njit
@@ -179,8 +206,10 @@ def bridge_log_densities(kernels: DOFKernels) -> Callable:
     return f
 
 
-def near_log_densities(kernels: DOFKernels) -> Callable:
+def near_log_densities(kernels: Any) -> Callable:
     """``f(xs (n, w), centre, sigma) -> (n,)``: ``log_near_density`` of each row."""
+    if _is_cpp(kernels):
+        return kernels.near_log_densities
     log_near_density = kernels.log_near_density
 
     @njit
@@ -193,8 +222,10 @@ def near_log_densities(kernels: DOFKernels) -> Callable:
     return f
 
 
-def link_values(kernels: DOFKernels) -> Callable:
+def link_values(kernels: Any) -> Callable:
     """``f(a (n, w), b (n, w), p, k) -> (n,)``: ``log_link`` of each pair of rows."""
+    if _is_cpp(kernels):
+        return kernels.link_values
     log_link = kernels.log_link
 
     @njit
@@ -207,8 +238,10 @@ def link_values(kernels: DOFKernels) -> Callable:
     return f
 
 
-def rigid_sampler(kernels: DOFKernels, size: int) -> Callable:
+def rigid_sampler(kernels: Any, size: int) -> Callable:
     """``draw(sigma, rng, n) -> (n, size)``: ``n`` transforms from ``sample_rigid``."""
+    if _is_cpp(kernels):
+        return kernels.draw_rigid
     sample_rigid = kernels.sample_rigid
 
     @njit
@@ -221,8 +254,10 @@ def rigid_sampler(kernels: DOFKernels, size: int) -> Callable:
     return draw
 
 
-def rigid_applier(kernels: DOFKernels) -> Callable:
+def rigid_applier(kernels: Any) -> Callable:
     """``f(transform, xs (n, w)) -> (n, w)``: ``apply_rigid`` to every row."""
+    if _is_cpp(kernels):
+        return kernels.apply_rigid_rows
     apply_rigid = kernels.apply_rigid
 
     @njit

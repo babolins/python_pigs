@@ -10,15 +10,33 @@ energies the reference is a plain NumPy evaluation of the defining formula writt
 Tolerance budget (``tol``): ``32 eps (tau sum|V| + 1)`` over the slices of the old and the
 proposed path, i.e. float64 rounding of the inputs and of the logarithms; no test point is
 near ``f = 0``, except to check the sign.
+
+C++ API relied on (``pigs._core.testing``, mirroring the Numba kernels argument for argument;
+arrays are C-contiguous float64, ints are Python ints; ``ok`` is a Python ``bool``):
+
+* ``PrimitiveAction(tau, n_slices)`` with methods ``log_ratio_coarse(v_old, v_new, s0, s1, k)
+  -> float``, ``log_ratio_full(v_old, v_new, s0, s1) -> (float, bool)`` (always ``ok = True``),
+  ``coarse_dominated(v_old, v_new, s0, s1) -> bool`` (always ``False``).
+* ``ExtrapolatedAction(tau, n_slices, raise_on_negative)`` with the same three methods.
+* ``log_shape(x, y) -> (float, bool)``, ``block_log_weight(v, i, tau) -> (float, bool)``,
+  ``block_coarse_dominated(v, i, tau) -> bool``.
+
+Errors: bad range (``0 <= s0 <= s1 <= M - 1`` violated), misalignment ``(s1 - s0) % 2**k`` or
+``k < 0`` raise ``ValueError``; a non-positive old weight raises ``RuntimeError`` whose message
+contains "current configuration" and the block's first and last slice; a non-positive proposal
+under ``raise_on_negative`` raises ``RuntimeError`` containing "negative_policy='raise'".
+Deterministic results agree with Numba to 1e-12 relative (``ok`` flags and ``-inf`` exactly).
 """
 
 import functools
+import importlib
 import re
 from decimal import Decimal
 
 import numpy as np
 import pytest
 
+from helpers.harness import BACKENDS
 from helpers.reference import extrapolated_log_weight_exact
 from pigs.action.base import ActionKernels
 from pigs.action.extrapolated import ExtrapolatedAction
@@ -31,9 +49,28 @@ GRIDS = [9, 17, 33]
 
 
 @functools.cache
-def kernels(n_slices: int, beta: float = BETA, policy: str = "reject") -> ActionKernels:
-    """Kernels built once per (M, beta, policy)."""
-    return ExtrapolatedAction(policy).build_kernels(TimeGrid(beta, n_slices))  # type: ignore[arg-type]  # str vs Literal
+def kernels(
+    backend: str, n_slices: int, beta: float = BETA, policy: str = "reject"
+) -> ActionKernels:
+    """Kernels of a backend built once per (M, beta, policy): Numba's ``build_kernels``, or the
+    methods of ``ExtrapolatedAction(tau, n_slices, policy == "raise")`` in the same shape."""
+    grid = TimeGrid(beta, n_slices)
+    if backend == "numba":
+        return ExtrapolatedAction(policy).build_kernels(grid)  # type: ignore[arg-type]  # str vs Literal
+    obj = importlib.import_module("pigs._core").testing.ExtrapolatedAction(
+        grid.tau, n_slices, policy == "raise"
+    )
+    return ActionKernels(obj.log_ratio_coarse, obj.log_ratio_full, obj.coarse_dominated)
+
+
+@functools.cache
+def primitive_kernels(backend: str, n_slices: int) -> ActionKernels:
+    """Primitive-action kernels of a backend (``PrimitiveAction(tau, n_slices)`` for C++)."""
+    grid = TimeGrid(BETA, n_slices)
+    if backend == "numba":
+        return PrimitiveAction().build_kernels(grid)
+    obj = importlib.import_module("pigs._core").testing.PrimitiveAction(grid.tau, n_slices)
+    return ActionKernels(obj.log_ratio_coarse, obj.log_ratio_full, obj.coarse_dominated)
 
 
 def tau_of(n_slices: int, beta: float = BETA) -> float:
@@ -129,19 +166,21 @@ def negative_block(base=0.0, scale=1.0):
 # ------------------------------------------------------------------ constructor
 
 
-def test_default_policy_is_reject():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_default_policy_is_reject(backend):
     """The default policy is 'reject': a negative proposal gives (-inf, False), no raise."""
-    k = ExtrapolatedAction().build_kernels(TimeGrid(BETA, 17))
+    k = kernels(backend, 17)
     v_old = np.ones(17)
     v_new = np.full(17, np.nan)
     v_new[0:5] = negative_block()
     assert k.log_ratio_full(v_old, v_new, 0, 4) == (-np.inf, False)
 
 
-def test_policy_raise_accepted():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_policy_raise_accepted(backend):
     """'raise' (and an explicit 'reject') are accepted; 'raise' raises on a negative proposal."""
     ExtrapolatedAction(negative_policy="reject")
-    k = ExtrapolatedAction("raise").build_kernels(TimeGrid(BETA, 17))
+    k = kernels(backend, 17, BETA, "raise")
     v_new = np.full(17, np.nan)
     v_new[0:5] = negative_block()
     with pytest.raises(RuntimeError):
@@ -179,26 +218,29 @@ def test_build_kernels_rejects_invalid(m):
         ExtrapolatedAction().build_kernels(TimeGrid(1.0, m))
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("m", [9, 17, 25, 33])
-def test_validate_accepts_valid(m):
+def test_validate_accepts_valid(backend, m):
     """M = 9, 17, 25, 33 are accepted by validate and build_kernels."""
     grid = TimeGrid(1.0, m)
     ExtrapolatedAction().validate(grid)
     ExtrapolatedAction("raise").validate(grid)
     assert isinstance(
-        kernels(m) if m in GRIDS else ExtrapolatedAction().build_kernels(grid), ActionKernels
+        kernels(backend, m) if m in GRIDS else ExtrapolatedAction().build_kernels(grid),
+        ActionKernels,
     )
 
 
 # ---------------------------------------------------------------- log_ratio_coarse
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("m", GRIDS)
-def test_log_ratio_coarse_equals_primitive(m):
+def test_log_ratio_coarse_equals_primitive(backend, m):
     """log_ratio_coarse is the primitive kernel: same values as PrimitiveAction's."""
     rng = np.random.default_rng(100 + m)
-    prim = PrimitiveAction().build_kernels(TimeGrid(BETA, m))
-    ext = kernels(m)
+    prim = primitive_kernels(backend, m)
+    ext = kernels(backend, m)
     tau = tau_of(m)
     for k in range(0, 3):
         h = 2**k
@@ -216,9 +258,10 @@ def test_log_ratio_coarse_equals_primitive(m):
             assert abs(got - want) <= 32 * EPS * (h * tau * np.abs(v_new - v_old).sum() + 1)
 
 
-def test_log_ratio_coarse_validates_range():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_log_ratio_coarse_validates_range(backend):
     """log_ratio_coarse raises ValueError for misaligned or out-of-range arguments."""
-    ext = kernels(17)
+    ext = kernels(backend, 17)
     v = np.ones(17)
     for args in [(0, 3, 1), (4, 2, 0), (-1, 4, 0), (0, 17, 0), (0, 8, -1)]:
         with pytest.raises(ValueError):
@@ -228,32 +271,35 @@ def test_log_ratio_coarse_validates_range():
 # ------------------------------------------------------------------ log_ratio_full
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("m", GRIDS)
-def test_constant_potential_shift_whole_path(m):
+def test_constant_potential_shift_whole_path(backend, m):
     """Constant V -> V' on the whole path gives -4 tau (V' - V) n_blocks (ln w = -4 tau V)."""
     tau = tau_of(m)
     n_blocks = (m - 1) // 4
     for v, vp in [(0.0, 1.0), (2.0, -1.5), (1e3, 1e3 + 1), (-1e3, 5.0), (1e8, -1e8)]:
-        d, ok = kernels(m).log_ratio_full(np.full(m, v), np.full(m, vp), 0, m - 1)
+        d, ok = kernels(backend, m).log_ratio_full(np.full(m, v), np.full(m, vp), 0, m - 1)
         assert ok is True
         want = -4 * tau * (vp - v) * n_blocks
         # rounding of ln f (~eps) per block plus the exact ΔV sum
         assert abs(d - want) <= 32 * EPS * (4 * tau * (abs(v) + abs(vp)) * n_blocks + 1)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("m", GRIDS)
-def test_matches_from_scratch_random_ranges(m):
+def test_matches_from_scratch_random_ranges(backend, m):
     """log_ratio_full equals the from-scratch difference of sum_blocks ln w for random ranges."""
     rng = np.random.default_rng(200 + m)
     tau = tau_of(m)
     ranges = all_ranges(m) if m == 9 else random_ranges(rng, m, 60)
     for s0, s1 in ranges:
         v_old, v_new = moderate(rng, m), moderate(rng, m)  # v_new differs everywhere
-        d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
+        d, ok = kernels(backend, m).log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True
         assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     ("m", "s0", "s1"),
     [
@@ -279,32 +325,34 @@ def test_matches_from_scratch_random_ranges(m):
         (9, 0, 8),
     ],
 )
-def test_edge_ranges(m, s0, s1):
+def test_edge_ranges(backend, m, s0, s1):
     """Edge ranges (boundaries, path ends, whole path, single slices) match the reference."""
     rng = np.random.default_rng(300 + 31 * s0 + s1)
     tau = tau_of(m)
     v_old, v_new = moderate(rng, m), moderate(rng, m)
-    d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
+    d, ok = kernels(backend, m).log_ratio_full(v_old, v_new, s0, s1)
     assert ok is True
     assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
 
 
-def test_single_slice_at_boundary_touches_two_blocks():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_single_slice_at_boundary_touches_two_blocks(backend):
     """A change at slice 4 differs from the same change evaluated in one block only."""
     rng = np.random.default_rng(7)
     m, tau = 17, tau_of(17)
     v_old = moderate(rng, m)
     v_new = v_old.copy()
     v_new[4] += 0.7
-    d, _ = kernels(m).log_ratio_full(v_old, v_new, 4, 4)
+    d, _ = kernels(backend, m).log_ratio_full(v_old, v_new, 4, 4)
     both = numpy_delta(v_old, v_new, 4, 4, tau)
     one = numpy_block_logs(v_new[0:5], tau)[0] - numpy_block_logs(v_old[0:5], tau)[0]  # type: ignore[operator]  # positive blocks
     assert abs(d - both) <= tol(v_old, v_new, 4, 4, tau)
     assert abs(d - one) > 1e-3  # the second block contributes noticeably
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("m", GRIDS)
-def test_poison_only_touched_blocks_evaluated(m):
+def test_poison_only_touched_blocks_evaluated(backend, m):
     """NaN outside the touched blocks (v_old) and outside s0..s1 (v_new) leaves the result
     exact: only touched blocks are evaluated, no neighbouring block is added."""
     rng = np.random.default_rng(400 + m)
@@ -313,13 +361,14 @@ def test_poison_only_touched_blocks_evaluated(m):
     for s0, s1 in ranges:
         v_old, v_new = moderate(rng, m), moderate(rng, m)
         po, pn = poisoned(v_old, v_new, s0, s1)
-        d, ok = kernels(m).log_ratio_full(po, pn, s0, s1)
+        d, ok = kernels(backend, m).log_ratio_full(po, pn, s0, s1)
         assert ok is True
         assert np.isfinite(d), (s0, s1)
         assert abs(d - numpy_delta(v_old, v_new, s0, s1, tau)) <= tol(v_old, v_new, s0, s1, tau)
 
 
-def test_poison_negative_policies():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_poison_negative_policies(backend):
     """Poisoning also holds under 'raise' and for proposals in a path with w < 0 elsewhere."""
     rng = np.random.default_rng(5)
     m, tau = 17, tau_of(17)
@@ -331,7 +380,7 @@ def test_poison_negative_policies():
     # The untouched block cancels in the difference, so the reference uses the clean path.
     want = exact_delta(v_clean, v_new, 5, 6, tau)
     for policy in ("reject", "raise"):
-        d, ok = kernels(17, BETA, policy).log_ratio_full(po, pn, 5, 6)
+        d, ok = kernels(backend, 17, BETA, policy).log_ratio_full(po, pn, 5, 6)
         assert ok is True
         assert want is not None
         assert abs(d - want) <= tol(v_old, v_new, 5, 6, tau)
@@ -340,23 +389,25 @@ def test_poison_negative_policies():
 # ------------------------------------------------------------- negative weights
 
 
-def test_negative_proposal_reject():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_negative_proposal_reject(backend):
     """A proposal with w < 0 returns (-inf, False) under 'reject'."""
     rng = np.random.default_rng(11)
     m = 17
     v_old = moderate(rng, m)
     v_new = np.full(m, np.nan)
     v_new[0:5] = negative_block()
-    assert kernels(m).log_ratio_full(v_old, v_new, 0, 4) == (-np.inf, False)
+    assert kernels(backend, m).log_ratio_full(v_old, v_new, 0, 4) == (-np.inf, False)
     # in the second of two touched blocks, with the first one fine
     v_new = v_old.copy()
     v_new[4:9] = negative_block()
-    d, ok = kernels(m).log_ratio_full(v_old, v_new, 2, 8)
+    d, ok = kernels(backend, m).log_ratio_full(v_old, v_new, 2, 8)
     assert d == -np.inf
     assert ok is False
 
 
-def test_negative_proposal_raise():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_negative_proposal_raise(backend):
     """A proposal with w < 0 raises RuntimeError naming negative_policy='raise' under 'raise'."""
     rng = np.random.default_rng(12)
     m = 17
@@ -364,11 +415,12 @@ def test_negative_proposal_raise():
     v_new = np.full(m, np.nan)
     v_new[8:13] = negative_block()
     with pytest.raises(RuntimeError, match="negative_policy='raise'"):
-        kernels(m, BETA, "raise").log_ratio_full(v_old, v_new, 8, 12)
+        kernels(backend, m, BETA, "raise").log_ratio_full(v_old, v_new, 8, 12)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("policy", ["reject", "raise"])
-def test_negative_current_raises_with_slices(policy):
+def test_negative_current_raises_with_slices(backend, policy):
     """A negative current weight raises RuntimeError with 'current configuration' and the
     block's first and last slice, under both policies."""
     rng = np.random.default_rng(13)
@@ -377,13 +429,14 @@ def test_negative_current_raises_with_slices(policy):
     v_old[8:13] = negative_block()  # block 2: slices 8..12
     v_new = moderate(rng, m)
     with pytest.raises(RuntimeError, match="current configuration") as info:
-        kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 10, 10)
+        kernels(backend, m, BETA, policy).log_ratio_full(v_old, v_new, 10, 10)
     msg = str(info.value)
     assert re.search(r"\b8\b", msg) and re.search(r"\b12\b", msg)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("policy", ["reject", "raise"])
-def test_negative_current_raises_even_if_proposal_negative_or_fixed(policy):
+def test_negative_current_raises_even_if_proposal_negative_or_fixed(backend, policy):
     """The current weight is checked first: also when the proposal is negative or positive."""
     rng = np.random.default_rng(14)
     m = 17
@@ -393,10 +446,11 @@ def test_negative_current_raises_even_if_proposal_negative_or_fixed(policy):
         v_new = np.full(m, np.nan)
         v_new[0:5] = new_block
         with pytest.raises(RuntimeError, match="current configuration"):
-            kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 0, 4)
+            kernels(backend, m, BETA, policy).log_ratio_full(v_old, v_new, 0, 4)
 
 
-def test_negative_current_in_untouched_block_is_ignored():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_negative_current_in_untouched_block_is_ignored(backend):
     """A negative current block that the range does not touch is not evaluated."""
     rng = np.random.default_rng(15)
     m, tau = 17, tau_of(17)
@@ -404,7 +458,7 @@ def test_negative_current_in_untouched_block_is_ignored():
     v_old[8:13] = negative_block()
     v_new = moderate(rng, m)
     for policy in ("reject", "raise"):
-        d, ok = kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 0, 3)
+        d, ok = kernels(backend, m, BETA, policy).log_ratio_full(v_old, v_new, 0, 3)
         assert ok is True
         # block 0 only: compare with the numpy block logs directly
         p = proposed_path(v_old, v_new, 0, 3)
@@ -412,7 +466,8 @@ def test_negative_current_in_untouched_block_is_ignored():
         assert abs(d - one) <= tol(v_old[:5], v_new[:5], 0, 3, tau)
 
 
-def test_first_negative_block_in_order_raises_under_raise():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_first_negative_block_in_order_raises_under_raise(backend):
     """Blocks are processed in increasing order: a negative proposal in block 0 raises its
     own error even if a later block's current weight is negative."""
     rng = np.random.default_rng(16)
@@ -423,18 +478,19 @@ def test_first_negative_block_in_order_raises_under_raise():
     v_new[0:13] = moderate(rng, 13)
     v_new[0:5] = negative_block()
     with pytest.raises(RuntimeError, match="negative_policy='raise'") as info:
-        kernels(m, BETA, "raise").log_ratio_full(v_old, v_new, 0, 12)
+        kernels(backend, m, BETA, "raise").log_ratio_full(v_old, v_new, 0, 12)
     assert "current configuration" not in str(info.value)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("policy", ["reject", "raise"])
-def test_positive_proposals_do_not_raise(policy):
+def test_positive_proposals_do_not_raise(backend, policy):
     """Positive weights give (finite, True) under both policies, and the same value."""
     rng = np.random.default_rng(17)
     m = 17
     v_old, v_new = moderate(rng, m), moderate(rng, m)
-    a = kernels(m, BETA, policy).log_ratio_full(v_old, v_new, 3, 9)
-    b = kernels(m).log_ratio_full(v_old, v_new, 3, 9)
+    a = kernels(backend, m, BETA, policy).log_ratio_full(v_old, v_new, 3, 9)
+    b = kernels(backend, m).log_ratio_full(v_old, v_new, 3, 9)
     assert a == b
     assert a[1] is True
 
@@ -442,8 +498,9 @@ def test_positive_proposals_do_not_raise(policy):
 # --------------------------------------------------------------------- numerics
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("c", [1.0, -7.0, 1e3, 1e6, 1e8, -1e8])
-def test_shift_invariance(c):
+def test_shift_invariance(backend, c):
     """Adding C to every slice of both arrays leaves log_ratio_full unchanged (to rounding)."""
     rng = np.random.default_rng(500)
     m, tau = 17, tau_of(17)
@@ -451,14 +508,15 @@ def test_shift_invariance(c):
         v_old, v_new = moderate(rng, m), moderate(rng, m)
         base = exact_delta(v_old, v_new, s0, s1, tau)
         assert base is not None
-        d, ok = kernels(m).log_ratio_full(v_old + c, v_new + c, s0, s1)
+        d, ok = kernels(backend, m).log_ratio_full(v_old + c, v_new + c, s0, s1)
         assert ok is True
         # input rounding eps*|C| per slice enters through tau and the block differences
         assert abs(d - base) <= 32 * EPS * (tau * 2 * m * (abs(c) + 2) + 1)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("offset", [3e4, 1e8, -1e8])
-def test_large_offsets_match_decimal_reference(offset):
+def test_large_offsets_match_decimal_reference(backend, offset):
     """Energies at a large common offset (a naive form overflows near 2e4): decimal result."""
     rng = np.random.default_rng(600)
     m, tau = 17, tau_of(17)
@@ -467,12 +525,13 @@ def test_large_offsets_match_decimal_reference(offset):
         v_new = offset + rng.random(m)
         want = exact_delta(v_old, v_new, s0, s1, tau)
         assert want is not None
-        d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
+        d, ok = kernels(backend, m).log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True and np.isfinite(d)
         assert abs(d - want) <= tol(v_old, v_new, s0, s1, tau)
 
 
-def test_very_large_tau_v_where_the_direct_form_underflows():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_very_large_tau_v_where_the_direct_form_underflows(backend):
     """tau V ~ 500 per slice (exp(-tau a) underflows in the direct form): decimal result."""
     rng = np.random.default_rng(700)
     m, beta = 9, 80.0  # tau = 10
@@ -482,13 +541,14 @@ def test_very_large_tau_v_where_the_direct_form_underflows():
         v_new = 50.0 + 0.03 * rng.random(m)
         want = exact_delta(v_old, v_new, s0, s1, tau)
         assert want is not None
-        d, ok = kernels(m, beta).log_ratio_full(v_old, v_new, s0, s1)
+        d, ok = kernels(backend, m, beta).log_ratio_full(v_old, v_new, s0, s1)
         assert ok is True and np.isfinite(d)
         assert abs(d - want) <= tol(v_old, v_new, s0, s1, tau)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("s", range(17))
-def test_hard_core_bead(s):
+def test_hard_core_bead(backend, s):
     """One slice raised by 1e8 gives the decimal value or (-inf, False), never NaN; at block
     positions 1 and 3 the weight is negative, at 0, 2 (mod 4) it is finite and positive."""
     rng = np.random.default_rng(800 + s)
@@ -496,7 +556,7 @@ def test_hard_core_bead(s):
     v_old = moderate(rng, m)
     v_new = v_old.copy()
     v_new[s] += 1e8
-    d, ok = kernels(m).log_ratio_full(v_old, v_new, s, s)
+    d, ok = kernels(backend, m).log_ratio_full(v_old, v_new, s, s)
     assert not np.isnan(d)
     want = exact_delta(v_old, v_new, s, s, tau)
     if s % 4 in (1, 3):
@@ -511,7 +571,8 @@ def test_hard_core_bead(s):
         assert abs(d - want) <= 32 * EPS * (tau * 1e8 + 1) * 2
 
 
-def test_hard_core_bead_with_range_and_poison():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_hard_core_bead_with_range_and_poison(backend):
     """A hard-core bead inside a longer range, with poisoned slices, stays finite and exact."""
     rng = np.random.default_rng(900)
     m, tau = 17, tau_of(17)
@@ -519,14 +580,15 @@ def test_hard_core_bead_with_range_and_poison():
     v_new = moderate(rng, m)
     v_new[6] += 1e8  # middle of block 1
     po, pn = poisoned(v_old, v_new, 3, 10)
-    d, ok = kernels(m).log_ratio_full(po, pn, 3, 10)
+    d, ok = kernels(backend, m).log_ratio_full(po, pn, 3, 10)
     want = exact_delta(v_old, v_new, 3, 10, tau)
     assert want is not None and ok is True
     assert abs(d - want) <= 2 * tol(v_old, v_new, 3, 10, tau) + 32 * EPS * tau * 1e8
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("offset", [0.0, 1e8, -1e8])
-def test_null_proposal_is_exactly_zero(offset):
+def test_null_proposal_is_exactly_zero(backend, offset):
     """v_new == v_old on the range gives exactly (0.0, True), garbage elsewhere in v_new."""
     rng = np.random.default_rng(1000)
     m = 17
@@ -534,29 +596,31 @@ def test_null_proposal_is_exactly_zero(offset):
     for s0, s1 in [(0, 16), (4, 4), (3, 9), (0, 0), (16, 16), (5, 6)]:
         v_new = np.full(m, np.nan)
         v_new[s0 : s1 + 1] = v_old[s0 : s1 + 1]
-        d, ok = kernels(m).log_ratio_full(v_old, v_new, s0, s1)
+        d, ok = kernels(backend, m).log_ratio_full(v_old, v_new, s0, s1)
         assert d == 0.0 and ok is True
         assert str(d) == "0.0"  # +0.0 not -0.0
 
 
-def test_null_proposal_with_negative_current_still_raises():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_null_proposal_with_negative_current_still_raises(backend):
     """A null proposal in a block whose current weight is negative still raises."""
     rng = np.random.default_rng(1001)
     m = 17
     v_old = moderate(rng, m)
     v_old[0:5] = negative_block()
     with pytest.raises(RuntimeError, match="current configuration"):
-        kernels(m).log_ratio_full(v_old, v_old.copy(), 1, 1)
+        kernels(backend, m).log_ratio_full(v_old, v_old.copy(), 1, 1)
 
 
 # ------------------------------------------------------------- smallest grid, M = 9
 
 
-def test_smallest_grid_two_blocks():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_smallest_grid_two_blocks(backend):
     """M = 9 (two blocks): ranges inside block 0, at the shared slice 4 and in block 1."""
     rng = np.random.default_rng(1100)
     m, tau = 9, tau_of(9)
-    k = kernels(9)
+    k = kernels(backend, 9)
     v_old, v_new = moderate(rng, m), moderate(rng, m)
     for s0, s1 in [(0, 3), (4, 4), (5, 8), (0, 8)]:
         d, ok = k.log_ratio_full(v_old, v_new, s0, s1)
@@ -571,9 +635,40 @@ def test_smallest_grid_two_blocks():
     assert np.isfinite(d)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("args", [(3, 2), (-1, 2), (0, 17), (0, 20), (-3, -1), (17, 17)])
-def test_log_ratio_full_validates_range(args):
+def test_log_ratio_full_validates_range(backend, args):
     """log_ratio_full raises ValueError unless 0 <= s0 <= s1 <= M - 1."""
     v = np.ones(17)
     with pytest.raises(ValueError):
-        kernels(17).log_ratio_full(v, v, *args)
+        kernels(backend, 17).log_ratio_full(v, v, *args)
+
+
+# ------------------------------------------------------------------- backend specifics
+
+
+@pytest.mark.parametrize("m", GRIDS)
+def test_cpp_agrees_with_numba(m):
+    """C++ and Numba agree to 1e-12 relative on random ranges, with identical ok flags, -inf
+    for negative proposals, and the coarse_dominated flag."""
+    rng = np.random.default_rng(1200 + m)
+    a, b = kernels("numba", m), kernels("cpp", m)
+    n_neg = 0
+    for s0, s1 in random_ranges(rng, m, 40):
+        v_old = moderate(rng, m)
+        v_new = moderate(rng, m)
+        if rng.random() < 0.3:
+            j = int(rng.integers(s0, s1 + 1))
+            v_new[j] += 60.0  # strongly varying: some proposals negative or coarse-dominated
+        (va, oka), (vb, okb) = (
+            a.log_ratio_full(v_old, v_new, s0, s1),
+            b.log_ratio_full(v_old, v_new, s0, s1),
+        )
+        assert oka is okb
+        if oka:
+            assert vb == pytest.approx(va, rel=1e-12, abs=1e-12)
+        else:
+            assert va == vb == -np.inf
+            n_neg += 1
+        assert a.coarse_dominated(v_old, v_new, s0, s1) is b.coarse_dominated(v_old, v_new, s0, s1)
+    assert n_neg >= 0

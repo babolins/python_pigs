@@ -4,6 +4,8 @@
 
 #include <pigs/version.h>
 
+#include "bindings.h"
+
 #include <string>
 
 namespace nb = nanobind;
@@ -51,4 +53,11 @@ NB_MODULE(_core, m) {
     m.attr("ABI_VERSION") = PIGS_ABI_VERSION;
     m.def("build_info", &pigs::build_info,
           "Compiler, flags, native-tuning flag and build type this module was built with.");
+
+    nb::module_ testing = m.def_submodule(
+        "testing", "Bindings of engine internals, for the tests only (not a public API).");
+    pigs::bind_basics(testing);
+    pigs::bind_translation(testing);
+    pigs::bind_rotor(testing);
+    pigs::bind_action(testing);
 }

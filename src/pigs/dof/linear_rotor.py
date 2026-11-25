@@ -19,7 +19,8 @@ angles come from :func:`~pigs._kernels.geometry.angle_between`, which cannot ret
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from numba import njit
@@ -77,6 +78,23 @@ def _log_rotation_density(x: np.ndarray, centre: np.ndarray | Vec3, sigma: float
     return -theta * theta / (2.0 * sigma * sigma) + jacobian
 
 
+class RotorTables(NamedTuple):
+    """Per-particle tables of a :class:`LinearRotor` build, shared by the Numba and C++ paths."""
+
+    #: ``(N, levels)`` bridge widths ``sqrt(B tau 2^k)`` (0 for ``B = 0``).
+    sigma: np.ndarray
+    #: ``(N, levels)`` free-link widths ``sqrt(2 B tau 2^k)``.
+    link_sigma: np.ndarray
+    #: ``(N,)`` index of each particle's table in :attr:`tables`, -1 for ``B = 0``.
+    table_of: np.ndarray
+    #: ``(n_distinct_B, levels, n_bins)`` of ``ln rho``; ``(1, levels, 2)`` zeros if no ``B > 0``.
+    tables: np.ndarray
+
+
+def _python_table(B: float, taus: np.ndarray, n_bins: int) -> np.ndarray:
+    return RotorPropagatorTable(B, taus, n_bins).table
+
+
 class LinearRotor(DegreeOfFreedom):
     """Linear-rotor DOF.
 
@@ -118,26 +136,39 @@ class LinearRotor(DegreeOfFreedom):
         ``B`` is an array whose length is not ``n_particles``."""
         return broadcast_per_particle(self.B, n_particles, "B")
 
+    def prepare_tables(
+        self,
+        grid: TimeGrid,
+        n_particles: int,
+        build_table: Callable[[float, np.ndarray, int], np.ndarray] = _python_table,
+    ) -> RotorTables:
+        """The width and propagator tables for ``grid``, one propagator table per distinct
+        ``B > 0`` and bisection level. ``build_table(B, taus, n_bins)`` returns ``ln rho``
+        of shape ``(len(taus), n_bins)`` (default: :class:`RotorPropagatorTable`; the C++
+        path passes its own builder)."""
+        B = self.B_array(n_particles)
+        level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
+        sigma = np.sqrt(B[:, None] * level_taus[None, :])
+        link_sigma = np.sqrt(2.0 * B[:, None] * level_taus[None, :])
+        distinct = np.unique(B[B > 0])
+        # table_of[p] indexes tables, or is -1 for B = 0 (a delta link).
+        table_of = np.full(n_particles, -1, dtype=np.int64)
+        for i, b in enumerate(distinct):
+            table_of[B == b] = i
+        if distinct.size:
+            tables = np.stack([build_table(b, level_taus, self.n_table_bins) for b in distinct])
+        else:
+            tables = np.zeros((1, level_taus.size, 2))  # never read
+        return RotorTables(sigma, link_sigma, table_of, tables)
+
     def build_kernels(self, grid: TimeGrid, system: System) -> DOFKernels:
         """Build one propagator table per (distinct B > 0, bisection level) and compile
         the kernels. The tables are frozen into the compiled kernels, so they belong to
         this build; there is no global cache. Rigid rotations have a uniformly random
         axis and a truncated half-normal angle."""
-        B = self.B_array(system.n_particles)
-        level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
-        sigma_table = np.sqrt(B[:, None] * level_taus[None, :])
-        link_sigma_table = np.sqrt(2.0 * B[:, None] * level_taus[None, :])
-        distinct = np.unique(B[B > 0])
-        # table_of[p] indexes tables, or is -1 for B = 0 (a delta link).
-        table_of = np.full(system.n_particles, -1, dtype=np.int64)
-        for i, b in enumerate(distinct):
-            table_of[B == b] = i
-        if distinct.size:
-            tables = np.stack(
-                [RotorPropagatorTable(b, level_taus, self.n_table_bins).table for b in distinct]
-            )
-        else:
-            tables = np.zeros((1, level_taus.size, 2))  # never read
+        sigma_table, link_sigma_table, table_of, tables = self.prepare_tables(
+            grid, system.n_particles
+        )
 
         @njit(nogil=True)
         def sample_near(

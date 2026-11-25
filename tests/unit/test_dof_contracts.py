@@ -28,6 +28,7 @@ from numba import njit
 from numpy.polynomial.legendre import leggauss
 
 from helpers.harness import (
+    BACKENDS,
     bridge_log_densities,
     bridge_sampler,
     dof_kernels,
@@ -127,11 +128,11 @@ class TranslationCase(DOFCase):
 
     rigid_size = 2
 
-    def __init__(self, name, boundary: Boundary, sigmas, centre) -> None:
+    def __init__(self, name, boundary: Boundary, sigmas, centre, backend: str) -> None:
         self.name, self.boundary, self.sigmas = name, boundary, sigmas
         self.centre = np.asarray(centre, dtype=float)
         system = System(1, translation=Translation(2, 0.7, boundary))
-        self.kernels = dof_kernels(system, GRID, "translation")
+        self.kernels = dof_kernels(system, GRID, "translation", backend)
 
     def coords(self, x, centre):
         return self.boundary.displacement(x, centre)
@@ -178,11 +179,11 @@ class RotorCase(DOFCase):
     name = "rotor"
     rigid_size = 9
 
-    def __init__(self, sigmas, centre) -> None:
+    def __init__(self, sigmas, centre, backend: str) -> None:
         self.sigmas = sigmas
         self.centre = np.asarray(centre, dtype=float)
         system = System(1, rotation=LinearRotor(1.0))
-        self.kernels = dof_kernels(system, GRID, "rotation")
+        self.kernels = dof_kernels(system, GRID, "rotation", backend)
 
     def coords(self, x, centre):
         theta, phi = polar(x, centre)
@@ -231,19 +232,25 @@ class RotorCase(DOFCase):
 #: Every DOF configuration the contracts are checked for. Periodic: periodic in x
 #: (L = 1), open in y; the centre sits on the cell edge, and the large sigma is half the box.
 CASES = {
-    "translation-open": lambda: TranslationCase(
-        "translation-open", OpenBoundary(), (1e-3, 1.0), [0.3, -0.2]
+    "translation-open": lambda backend: TranslationCase(
+        "translation-open", OpenBoundary(), (1e-3, 1.0), [0.3, -0.2], backend
     ),
-    "translation-periodic": lambda: TranslationCase(
-        "translation-periodic", PeriodicBox([1.0, math.inf]), (1e-3, 0.5), [0.0, 0.2]
+    "translation-periodic": lambda backend: TranslationCase(
+        "translation-periodic", PeriodicBox([1.0, math.inf]), (1e-3, 0.5), [0.0, 0.2], backend
     ),
-    "rotor": lambda: RotorCase((1e-3, 3.0), [0.36, -0.48, 0.8]),
+    "rotor": lambda backend: RotorCase((1e-3, 3.0), [0.36, -0.48, 0.8], backend),
 }
 
 
-@pytest.fixture(scope="module", params=list(CASES))
+@pytest.fixture(
+    scope="module",
+    params=[(name, backend) for name in CASES for backend in BACKENDS],
+    ids=lambda p: f"{p[0]}-{p[1]}",
+)
 def case(request):
-    return CASES[request.param]()
+    """One kernel build per (DOF case, backend), shared by the module's tests."""
+    name, backend = request.param
+    return CASES[name](backend)
 
 
 SIGMA_IDS = ["small-sigma", "large-sigma"]
@@ -420,7 +427,9 @@ def test_rigid_transform_and_inverse_equally_likely(case, which, rng):
 
 @pytest.fixture(scope="module")
 def open_case():
-    return CASES["translation-open"]()
+    # Numba only: the controls feed the checks njit-compiled broken kernels, which a C++
+    # object cannot be replaced by (`_replace` on a DOFKernels bundle).
+    return CASES["translation-open"]("numba")
 
 
 @njit

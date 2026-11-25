@@ -1,5 +1,22 @@
-"""Tests for pigs.boundary."""
+"""Tests for pigs.boundary, run against the Numba kernels and the C++ boundary.
 
+Binding shape of the C++ boundary (``cpp/boundary.h``) in ``pigs._core.testing``.
+
+The Numba kernels are built per boundary instance and ndim; the C++ ones are templates on
+``D`` in {1, 2, 3} (dispatched on the runtime length of ``box``) and take the boundary as two
+arrays of length ``ndim``: ``box`` (float64, the period per dimension; ``inf`` where not
+periodic, as ``Boundary.box_lengths(ndim)``) and ``periodic`` (bool, as
+``Boundary.periodic_dims(ndim)``). Every binding raises ``ValueError`` (message containing
+"ndim") when ``len(box) not in {1, 2, 3}`` or when ``len(periodic)``, ``len(x)`` etc. differ
+from ``len(box)``. Inputs may be read-only (``xi``, ``xj``); ``out`` and ``x`` are writable.
+
+* ``min_image(d: float, a: int, box, periodic) -> float``  (min_image(d, a) of the kernels)
+* ``wrap(x, box, periodic) -> None``  (in place, ``x`` 1-D of length ndim)
+* ``displacement(xi, xj, out, box, periodic) -> None``  (1-D of length ndim;
+  ``out`` is written from the minimum image of ``xi - xj``)
+"""
+
+import importlib
 import math
 
 import numpy as np
@@ -9,28 +26,74 @@ from numba import njit
 from pigs.boundary import Boundary, OpenBoundary, PeriodicBox
 
 
-def kernel_displacement(boundary, xi, xj):
-    """Apply the compiled displacement kernel bead by bead over arrays of shape (n, d)."""
-    xi, xj = np.atleast_2d(xi), np.atleast_2d(xj)
-    kernels = boundary.build_kernels(xi.shape[-1])
-    out = np.empty_like(xi)
-    for n in range(xi.shape[0]):
-        kernels.displacement(xi[n], xj[n], out[n])
-    return out
+def core_function(name):
+    """``pigs._core.testing.<name>`` (looked up when called, so a missing binding fails the
+    test with AttributeError)."""
+    return getattr(importlib.import_module("pigs._core").testing, name)
 
 
-def kernel_wrap(boundary, x):
-    x = np.array(np.atleast_2d(x), dtype=float)
-    kernels = boundary.build_kernels(x.shape[-1])
-    for n in range(x.shape[0]):
-        kernels.wrap(x[n])
-    return x
+class CppKernels:
+    """The C++ boundary of ``boundary`` in ``ndim`` dimensions, with the interface of the
+    compiled Numba kernels."""
+
+    def __init__(self, boundary, ndim):
+        self.box = np.ascontiguousarray(boundary.box_lengths(ndim), dtype=np.float64)
+        self.periodic = np.ascontiguousarray(boundary.periodic_dims(ndim), dtype=np.bool_)
+
+    def min_image(self, d, a):
+        return core_function("min_image")(d, a, self.box, self.periodic)
+
+    def wrap(self, x):
+        core_function("wrap")(x, self.box, self.periodic)
+
+    def displacement(self, xi, xj, out):
+        core_function("displacement")(xi, xj, out, self.box, self.periodic)
+
+
+@pytest.fixture(params=["numba", "cpp"])
+def backend(request):
+    return request.param
+
+
+@pytest.fixture
+def build_kernels(backend):
+    """``build_kernels(boundary, ndim)`` of the backend under test."""
+    if backend == "numba":
+        return lambda boundary, ndim: boundary.build_kernels(ndim)
+    return CppKernels
+
+
+@pytest.fixture
+def kernel_displacement(build_kernels):
+    """Apply the displacement kernel bead by bead over arrays of shape (n, d)."""
+
+    def apply(boundary, xi, xj):
+        xi, xj = np.atleast_2d(xi), np.atleast_2d(xj)
+        kernels = build_kernels(boundary, xi.shape[-1])
+        out = np.empty_like(xi)
+        for n in range(xi.shape[0]):
+            kernels.displacement(xi[n], xj[n], out[n])
+        return out
+
+    return apply
+
+
+@pytest.fixture
+def kernel_wrap(build_kernels):
+    def apply(boundary, x):
+        x = np.array(np.atleast_2d(x), dtype=float)
+        kernels = build_kernels(boundary, x.shape[-1])
+        for n in range(x.shape[0]):
+            kernels.wrap(x[n])
+        return x
+
+    return apply
 
 
 # --------------------------------------------------------------------------------- open
 
 
-def test_open_displacement_is_difference(rng):
+def test_open_displacement_is_difference(kernel_displacement, kernel_wrap, rng):
     """OpenBoundary displacement is xi - xj, and wrap leaves x unchanged."""
     boundary = OpenBoundary()
     xi, xj = 1e3 * rng.standard_normal((2, 50, 3))
@@ -41,15 +104,24 @@ def test_open_displacement_is_difference(rng):
     assert boundary.min_periodic_length == math.inf
 
 
-@pytest.mark.parametrize("ndim", [1, 2, 3, 5])
-def test_open_kernels_any_dimension(ndim, rng):
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_open_kernels_dimensions(kernel_displacement, ndim, rng):
     boundary = OpenBoundary()
     xi, xj = rng.standard_normal((2, 4, ndim))
     np.testing.assert_array_equal(kernel_displacement(boundary, xi, xj), xi - xj)
 
 
+def test_numba_open_kernels_any_dimension(rng):
+    """Numba only: the compiled open boundary is not limited to D <= 3 (C++ is)."""
+    xi, xj = rng.standard_normal((2, 4, 5))
+    kernels = OpenBoundary().build_kernels(5)
+    out = np.empty(5)
+    kernels.displacement(xi[0], xj[0], out)
+    np.testing.assert_array_equal(out, xi[0] - xj[0])
+
+
 @pytest.mark.parametrize("ndim", [0, -1])
-def test_open_rejects_bad_ndim(ndim):
+def test_numba_open_rejects_bad_ndim(ndim):
     with pytest.raises(ValueError, match="ndim"):
         OpenBoundary().build_kernels(ndim)
 
@@ -65,7 +137,7 @@ def is_multiple_of(diff, lengths, rtol=1e-12):
     return np.all(np.abs(n - np.rint(n)) <= rtol * np.maximum(1.0, np.abs(n)))
 
 
-def test_periodic_minimum_image(rng):
+def test_periodic_minimum_image(kernel_displacement, rng):
     """Every PeriodicBox displacement component lies in [-L/2, L/2] and differs from
     xi - xj by a whole number of box lengths."""
     box = PeriodicBox(LENGTHS)
@@ -81,7 +153,7 @@ def test_periodic_minimum_image(rng):
     )
 
 
-def test_periodic_wrap_into_box(rng):
+def test_periodic_wrap_into_box(kernel_wrap, rng):
     """wrap maps coordinates into [0, L), and wrap(x + nL) == wrap(x) for n in -3..3."""
     box = PeriodicBox(LENGTHS)
     x = rng.uniform(-5, 5, (2000, 3)) * LENGTHS
@@ -103,7 +175,7 @@ def test_periodic_wrap_into_box(rng):
         np.testing.assert_array_equal(kernel_wrap(dyadic, x + 4.0 * n), x)
 
 
-def test_wrap_coordinates_at_box_edges():
+def test_wrap_coordinates_at_box_edges(kernel_wrap):
     """Edge cases: exactly L wraps to 0; values a rounding error below 0 or below L stay in
     [0, L)."""
     box = PeriodicBox(LENGTHS)
@@ -122,7 +194,7 @@ def test_wrap_coordinates_at_box_edges():
     np.testing.assert_array_equal(kernel_wrap(box, -np.zeros(3)), 0.0)
 
 
-def test_wrap_very_large_coordinates(rng):
+def test_wrap_very_large_coordinates(kernel_displacement, kernel_wrap, rng):
     """Edge case: coordinates of order 1e8 L still wrap into [0, L) correctly."""
     box = PeriodicBox(LENGTHS)
     x = (1e8 + rng.uniform(0, 1, (200, 3))) * LENGTHS * rng.choice([-1, 1], (200, 3))
@@ -135,7 +207,7 @@ def test_wrap_very_large_coordinates(rng):
     assert np.all(np.abs(d) <= LENGTHS / 2)
 
 
-def test_half_box_displacement_is_consistent():
+def test_half_box_displacement_is_consistent(kernel_displacement):
     """Edge case: a displacement of exactly +-L/2 has magnitude L/2, and swapping the
     arguments flips its sign (so either image may be chosen, but consistently)."""
     box = PeriodicBox(4.0)
@@ -146,7 +218,7 @@ def test_half_box_displacement_is_consistent():
         assert b == -a
 
 
-def test_displacement_is_antisymmetric(rng):
+def test_displacement_is_antisymmetric(kernel_displacement, rng):
     box = PeriodicBox(LENGTHS)
     xi, xj = rng.uniform(0, 1, (2, 1000, 3)) * LENGTHS
     np.testing.assert_array_equal(
@@ -154,7 +226,7 @@ def test_displacement_is_antisymmetric(rng):
     )
 
 
-def test_infinite_length_dimension_is_open(rng):
+def test_infinite_length_dimension_is_open(kernel_displacement, kernel_wrap, rng):
     """A PeriodicBox with an inf length neither wraps nor images that dimension (slab)."""
     box = PeriodicBox([5.0, 5.0, math.inf])
     np.testing.assert_array_equal(box.periodic_dims(3), [True, True, False])
@@ -171,7 +243,7 @@ def test_infinite_length_dimension_is_open(rng):
     np.testing.assert_array_equal(box.wrapped(x), w)
 
 
-def test_scalar_length_applies_to_every_dimension(rng):
+def test_scalar_length_applies_to_every_dimension(kernel_wrap, rng):
     box = PeriodicBox(2.0)
     assert box.lengths.shape == ()
     for ndim in (1, 2, 3):
@@ -189,7 +261,7 @@ def test_min_periodic_length():
     assert OpenBoundary().min_periodic_length == math.inf
 
 
-def test_all_infinite_box_behaves_as_open(rng):
+def test_all_infinite_box_behaves_as_open(kernel_displacement, kernel_wrap, rng):
     box = PeriodicBox([math.inf, math.inf])
     xi, xj = rng.uniform(-50, 50, (2, 100, 2))
     np.testing.assert_array_equal(kernel_displacement(box, xi, xj), xi - xj)
@@ -271,10 +343,12 @@ def test_boundaries_share_the_interface():
 @pytest.mark.parametrize(
     "boundary", [OpenBoundary(), PeriodicBox([1.0, math.inf, 2.5])], ids=["open", "slab"]
 )
-def test_min_image_is_the_componentwise_displacement(boundary, rng):
+def test_min_image_is_the_componentwise_displacement(
+    kernel_displacement, build_kernels, boundary, rng
+):
     """min_image(d, a) is the primitive: displacement applies it to each component, so a
     hot kernel can work one coordinate at a time without a scratch vector."""
-    kernels = boundary.build_kernels(3)
+    kernels = build_kernels(boundary, 3)
     xi, xj = rng.uniform(-10, 10, (2, 200, 3))
     expected = kernel_displacement(boundary, xi, xj)
     got = np.array([[kernels.min_image(d[a], a) for a in range(3)] for d in xi - xj])
@@ -344,3 +418,30 @@ def test_array_methods_broadcast_and_convert(boundary, rng):
         boundary.wrapped(np.float64(1.0))
     with pytest.raises(ValueError, match="ndim"):
         boundary.displacement(np.empty((3, 0)), np.empty((3, 0)))
+
+
+# ------------------------------------------------------------------- C++ only: dispatch
+
+
+@pytest.mark.parametrize("ndim", [0, 4, 5])
+def test_cpp_rejects_unsupported_ndim(ndim):
+    """The C++ boundary is dispatched on ndim in {1, 2, 3}; others raise ValueError."""
+    box = np.full(ndim, 2.0)
+    periodic = np.ones(ndim, dtype=bool)
+    x, out = np.zeros(ndim), np.zeros(ndim)
+    with pytest.raises(ValueError, match="ndim"):
+        core_function("min_image")(0.5, 0, box, periodic)
+    with pytest.raises(ValueError, match="ndim"):
+        core_function("wrap")(x, box, periodic)
+    with pytest.raises(ValueError, match="ndim"):
+        core_function("displacement")(x, x, out, box, periodic)
+
+
+@pytest.mark.parametrize("name", ["wrap", "displacement"])
+def test_cpp_rejects_mismatched_lengths(name):
+    """A coordinate array whose length differs from the box raises ValueError."""
+    box, periodic = np.full(3, 2.0), np.ones(3, dtype=bool)
+    x, out = np.zeros(2), np.zeros(2)
+    args = (x, box, periodic) if name == "wrap" else (x, x, out, box, periodic)
+    with pytest.raises(ValueError, match="ndim"):
+        core_function(name)(*args)
