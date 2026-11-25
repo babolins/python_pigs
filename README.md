@@ -10,20 +10,18 @@ lattices. You write the potential, trial wavefunction and observables in Python.
 library compiles them into its Monte Carlo kernels with [Numba](https://numba.pydata.org),
 so there is no C or Fortran to write and nothing to rebuild when the physics changes.
 
-> **Status: pre-alpha, not yet functional.** The foundations are implemented and tested:
-> random numbers, geometry, boundaries, the time grid, path storage and the
-> degree-of-freedom kernels, including the rotor propagator. So are the potentials, the
-> energy cache, the dipolar lattice sums and the trial wavefunctions. Actions, moves and
-> the `Simulation` driver are still stubs that raise `NotImplementedError`, so nothing can
-> be simulated yet. This README describes the target
-> API, which the stubs already follow. The library re-implements an earlier Fortran code,
-> kept in [`legacy/`](legacy/).
+> **Status: functional, pre-release (v0.1 in development).** Simulations of translating
+> and rotating particles run end to end and are validated against exact results. v0.1 is
+> feature complete apart from the items under
+> [Limitations and roadmap](#limitations-and-roadmap), chiefly long-range interactions
+> between moving particles in a periodic box.
 
 ---
 
 ## Contents
 
 - [Features](#features)
+- [Documentation](#documentation)
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Concepts and units](#concepts-and-units)
@@ -89,9 +87,22 @@ so there is no C or Fortran to write and nothing to rebuild when the physics cha
 
 ---
 
+## Documentation
+
+The full documentation (a user guide, how the algorithms work, the API reference and the
+examples) is built with Sphinx:
+
+```bash
+uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/html
+```
+
+Open `docs/_build/html/index.html`.
+
+---
+
 ## Installation
 
-Requirements: Python ≥ 3.10, NumPy ≥ 1.26, Numba ≥ 0.59.
+Requirements: Python ≥ 3.10, NumPy ≥ 1.26, Numba ≥ 0.59, SciPy ≥ 1.15.
 
 Using [uv](https://docs.astral.sh/uv/), recommended:
 
@@ -106,7 +117,7 @@ Or with pip:
 
 ```bash
 pip install -e .                # library only
-pip install -e . pytest scipy   # plus what the tests need
+pip install -e . pytest         # plus what the tests need
 ```
 
 ---
@@ -130,18 +141,35 @@ sim = pigs.Simulation(
     rng=pigs.default_rng(seed=1),
 )
 
-sim.equilibrate(1000, tune=True)
-blocks = list(sim.run(n_blocks=200, sweeps_per_block=50))
+sim.equilibrate(200, tune=True)
+blocks = list(sim.run(n_blocks=128, sweeps_per_block=10))  # a real run is much longer
 
 energy = np.array([b.means["energy"] for b in blocks])  # (block, 3): V_c, T, E per particle
 print("E0 =", energy[:, 2].mean())
 ```
 
-[`examples/`](examples/) contains complete scripts:
+[`examples/`](examples/) contains complete scripts. Each runs with
+`uv run python examples/<name>.py [--quick]`, prints results with error bars and, where
+one exists, compares them with an exact result:
 
-- `single_dipole.py`: the same problem, with a hand-written potential and trial
-  wavefunction;
-- `harmonic_trap.py`: replicas run in parallel.
+- `single_dipole.py`: a rotor in a field with the built-in `ExternalField` and
+  `FieldAlignedRotorTrial`, a checkpoint and restart, and a comparison with exact
+  diagonalisation;
+- `harmonic_trap.py`: bosons in a 3D harmonic trap, with `PairCorrelation` and
+  `RadialDensity`;
+- `coupled_oscillators.py`: two oscillators coupled by a user-written spring, with the
+  exact `GaussianTrial * PairGaussianTrial` (zero-variance energy) and an imperfect trial;
+- `coupled_rotors.py`: two rotors coupled through a `CouplingTensor`;
+- `periodic_potential.py`: bosons in a one-dimensional periodic potential, with a
+  user-written potential, trial wavefunction and observable;
+- `trapped_dipoles.py`: dipolar rotors moving in a plane in a harmonic trap, polarised by
+  a field, with a repulsive core (and `PrimitiveAction`, see the docstring);
+- `triangular_lattice.py`, `striped_lattice.py`: dipolar rotors pinned on 2D lattices,
+  with Ewald-summed couplings (`striped_lattice.py` also uses species labels and a custom
+  trial wavefunction);
+- `dipolar_chain.py`: dipolar rotors on a periodic chain, with a closed-form image sum;
+- `rotor_fluid_spectrum.py`: an isotropic fluid of rotors, its rotational pair
+  correlations and structure factor, and the Bijl–Feynman excitation spectrum.
 
 ---
 
@@ -213,6 +241,13 @@ extrapolated action at those parameters: reduce τ (increase `n_slices`), or com
 threshold, because what counts as negligible depends on the observable and its error
 bar.
 
+**Limitation: steep repulsive cores.** `ExtrapolatedAction` is not valid for potentials with
+a steep repulsive core (hard spheres, $(\sigma/r)^{12}$). Its block weight keeps a coarse
+term that sees only the block-end slices, so a configuration with overlapping beads
+inside a block is accepted at a small fixed cost instead of an exponentially small
+weight, which biases the results. Use `PrimitiveAction`, or a much smaller $\tau$, for
+such potentials. See the documentation, "Time grid and actions".
+
 ### Moves
 
 The default schedule uses bisection for every degree of freedom present, plus occasional
@@ -236,7 +271,7 @@ balance.
 
 ### Putting it together
 
-```python
+```py
 sim = pigs.Simulation(
     system,
     potential=pot,
@@ -281,8 +316,9 @@ with a fixed signature:
 
 ```python
 from numba import njit
+```
 
-
+```py
 @njit
 def one_body(x, u, p, species_p, params):
     """Energy of particle p alone. x: position (d,), u: orientation (3,)."""
@@ -325,7 +361,7 @@ def lennard_jones(dr, ui, uj, i, j, si, sj, params):
 pot = pigs.Potential(pair=lennard_jones, params=np.array([1.0, 1.0, 2.5]), cutoff=2.5)
 ```
 
-**Example: dipoles in a field.** This uses orientations, combines two potentials with `+`,
+**Example: dipoles in a field.** This reuses the `dot` helper above, uses orientations, combines two potentials with `+`,
 and needs 3D translations so that `dr` and `u` have the same length.
 
 ```python
@@ -339,7 +375,8 @@ def dipolar(dr, ui, uj, i, j, si, sj, params):
 pot = pigs.Potential(pair=dipolar, params=np.array([0.5])) + pigs.ExternalField(strength=1.0)
 ```
 
-**Example: species-dependent couplings.** `params` can hold a table:
+**Example: species-dependent couplings.** `params` can hold a table (this also reuses
+`dot`):
 
 ```python
 @njit
@@ -419,14 +456,21 @@ trial = pigs.GaussianTrial(0.2) * jastrow
 
 - **One-body terms** take `one_body(x, u, p, species_p, params)` and
   `one_body_derivs(x, u, p, species_p, params, grad_x, grad_u) -> (lap_x, lap_u)`.
+  `lap_u` is `0.0` for a term that does not depend on the orientation, also without a
+  rotational degree of freedom.
+- **Pair terms** take `pair(dr, ui, uj, i, j, species_i, species_j, params)` and
+  `pair_derivs(dr, ui, uj, i, j, species_i, species_j, params, grad_dr, grad_ui, grad_uj)
+  -> (lap_dr, lap_ui, lap_uj)`: a 3-tuple, one Laplacian per argument that the term
+  depends on (`0.0` for the others).
 - **Derivative functions add** their gradients into buffers the library has zeroed.
 - **Rotor derivatives are taken on the sphere.** `grad_u` must be the tangential gradient
   ($c-(c\cdot u)\,u$ for $f=c\cdot u$), and the returned Laplacian is the
   Laplace–Beltrami operator ($-2\,c\cdot u$). Using the flat-space gradient and
-  Laplacian instead is a mistake the legacy code made.
+  Laplacian instead is an easy mistake; `pigs.testing.check_trial` catches it.
 - **Composition and parameters.** Multiply trial wavefunctions with `*`; `params` then
-  becomes a tuple, one entry per term, as for potentials. It can be reassigned without
-  recompiling.
+  becomes a tuple, one entry per term, as for potentials. `ConstantTrial` has no terms and
+  adds no entry, so `GaussianTrial * PairGaussianTrial * ConstantTrial` has two. It can be
+  reassigned without recompiling.
 - **Pair cutoffs.** A pair term can have a `cutoff`, beyond which it is zero. Under
   periodic boundaries the cutoff must be at most half the box. Make the term go smoothly
   to zero there, or the kink biases the energy.
@@ -445,10 +489,13 @@ your own):
   $+\infty$ at $r = 0$. In $d = 1$ it is rejected, because the kink at the origin would
   bias the mixed energy;
 - `pigs.FieldAlignedRotorTrial(a, axis)`: $e^{a\,\hat n\cdot u}$, with `axis`
-  normalised (default $z$).
+  normalised (default $z$);
+- `pigs.PairGaussianTrial(c)`: the pair factor $e^{-c\sum_{i<j}|x_i-x_j|^2}$ (any sign
+  of `c`). With `GaussianTrial` it is exact for coupled harmonic oscillators.
 
-`GaussianTrial` and `ExponentialTrial` are centred on the origin and reject periodic
-boxes, where a function of the wrapped position would jump at the box edge.
+`GaussianTrial`, `PairGaussianTrial` and `ExponentialTrial` reject periodic boxes, where
+a function of the wrapped position would jump at the box edge. `GaussianTrial` and
+`ExponentialTrial` are also centred on the origin.
 
 Check a new trial wavefunction with `pigs.testing.check_trial(trial, system, rng)`:
 
@@ -500,6 +547,9 @@ Built-in observables:
 - `CenterPotential(window=0)`;
 - `PairCorrelation(r_max, n_bins)`;
 - `RadialDensity(r_max, n_bins)`;
+- `RotationalPairCorrelation(r_max, n_bins, l_max)`: the rotor pair correlations $g_{l_1 l_2 l}(r)$;
+- `RotationalStructureFactor(n_shells, l_max)`: the matrix $S_{ab}(k)$ of rotor density modes
+  $\rho_{lm}(k)$ on the box's $k$ shells (feed block means to `feynman_spectrum`);
 - `Polarization()`;
 - `OrientationHistogram(n_bins, axis)`.
 
@@ -508,11 +558,11 @@ Built-in observables:
 ## Running, results and checkpoints
 
 ```python
-sim.equilibrate(n_sweeps=2000, tune=True)
+sim.equilibrate(n_sweeps=100, tune=True)  # a real run is much longer
 
-for block in sim.run(n_blocks=500, sweeps_per_block=50):
+for block in sim.run(n_blocks=3, sweeps_per_block=10):
     block.index  # block number
-    block.means  # {"energy": array(3), "g_r": array(100), ...}
+    block.means  # {"energy": array(3), ...}
     block.move_stats  # per move: attempts, accepts, per-stage acceptance, negative weights
     block.energy_drift  # largest drift found by the periodic energy recomputation
     block.wall_time
@@ -521,7 +571,7 @@ for block in sim.run(n_blocks=500, sweeps_per_block=50):
 **Saving results is up to you.** `run` is a generator, so results can be written as each
 block arrives:
 
-```python
+```py
 import h5py  # or np.savez, pandas, zarr, a database, ...
 
 with h5py.File("run.h5", "w") as f:
@@ -551,6 +601,7 @@ with open("checkpoint.pkl", "rb") as f:
 from pigs.analysis import (
     binning_analysis,
     combine_replicas,
+    feynman_spectrum,
     integrated_autocorrelation_time,
     jackknife,
 )
@@ -561,9 +612,12 @@ tau_int = integrated_autocorrelation_time(e)  # error = sqrt(2 tau_int var(e) / 
 
 # A nonlinear function of means (here a ratio), from 50 blocks much longer than tau_int:
 v_t = np.array([b.means["energy"][:2] for b in blocks])  # (V_c, T) per block
-ratio, ratio_err = jackknife(lambda s: s[:, 0].mean() / s[:, 1].mean(), v_t, n_blocks=50)
+ratio, ratio_err = jackknife(lambda s: s[:, 0].mean() / s[:, 1].mean(), v_t, n_blocks=16)
+```
 
-# Independent replicas, each with its own error:
+Independent replicas, each with its own error, combine as:
+
+```py
 mean, err = combine_replicas(replica_means, replica_errors)
 ```
 
@@ -571,6 +625,10 @@ All four work along axis 0, so a multi-component observable (such as
 `RadialDensity`) is analysed per component in one call. If the binning errors are still
 rising at the largest bin sizes, the run is too short for a reliable error. Run longer,
 or use independent replicas.
+
+`feynman_spectrum(s, k, lam, B)` turns block means of `RotationalStructureFactor`
+(`s = m[0] + 1j * m[1]`) into excitation energies per $k$ shell; it assumes an
+orientationally isotropic fluid.
 
 Always check convergence in both $\beta$ and $\tau$. With `PrimitiveAction` the time-step
 error scales as $\tau^2$, and with `ExtrapolatedAction` as $\tau^6$ or better.
@@ -613,7 +671,7 @@ midpoints and the observable helpers. Your code never handles periodicity itself
 The library is single-threaded by design, and independent replicas are embarrassingly
 parallel. Give each replica its own generator and run them however you like:
 
-```python
+```py
 from concurrent.futures import ProcessPoolExecutor
 
 
@@ -651,7 +709,8 @@ therefore out of reach for now. What does work:
 
 The library will not silently approximate the last case. A pair term evaluated at the
 nearest image must declare a `cutoff` of at most half the box length, and the simulation
-raises otherwise. You *can* declare such a cutoff for a dipolar interaction, but that
+raises otherwise. `DipoleDipole`, an unbounded pair term, is rejected in a periodic box by
+this check. You *can* declare such a cutoff for a dipolar interaction, but that
 changes the model rather than approximating it: in two and three dimensions the
 neglected tail of a dipolar sum shrinks only slowly with the cutoff, so the results
 describe a different, truncated interaction. Do this only if a truncated interaction is
@@ -663,13 +722,64 @@ it fits the existing pair interface and energy cache. The plan is to tabulate th
 image-summed pair function over the box with the same Ewald core that v0.1 uses for
 pinned lattices, and to use it as an `images="included"` pair term, added with `+` to a
 short-range part. The interface and validation for such terms are already in v0.1. See
-the roadmap in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md#roadmap-after-v01), item R1.
+[Roadmap and open items](#roadmap-and-open-items), item R1.
 
-### Also not in v0.1
+### Roadmap and open items
 
-- The broken path and off-diagonal estimators (for example one-body density matrices).
-- Nonlinear rotors (asymmetric and symmetric tops).
-- Neighbour lists, and many-body potentials other than through `CustomPotential`.
+**Planned extensions**
+
+- **R1: long-range interactions between moving particles in a periodic box** (first
+  after v0.1). Tabulate the image-summed pair function over the box for a fixed box (for
+  dipoles, the six independent components of the dipole tensor on a grid), interpolate it
+  smoothly (for example tricubic, with the grid chosen from a requested accuracy), and
+  evaluate the singular nearest-image $1/r^3$ term analytically rather than interpolating
+  it. Wrap it as an `images="included"` pair term, composable with a short-range part.
+  Tests: agreement with direct Ewald evaluation at random displacements (near the cell
+  boundary and near $\mathbf{dr}=0$ too); periodicity and $i\leftrightarrow j$ symmetry
+  (`check_potential`); frozen particles on lattice sites reproduce the `CouplingTensor`
+  of `pigs.potentials.lattice_sums`; independence of the Ewald splitting and replica
+  count. Physics: a small dipolar system in a periodic box against an independent
+  reference, and convergence in box size. Record the cost per pair evaluation in
+  `benchmarks/README.md`.
+- **R2: the broken path and off-diagonal estimators** (for example one-body density
+  matrices). Cut the path at the centre slice into two beads $c_L$, $c_R$ that carry half
+  the action weight each; add open/close moves (worm-like) and fix the normalisation by
+  the fraction of time spent open or by a sum rule. Diagonal observables already declare
+  `requires_closed`, so they can be disabled or flagged while a cut is open rather than
+  silently biased.
+- **R3: nonlinear rotors** (symmetric and asymmetric tops): a new degree of freedom with a
+  quaternion state, implementing the same kernel bundle (`pigs/dof/base.py`) and passing
+  `tests/unit/test_dof_contracts.py`.
+- **R4: neighbour lists and many-body potentials** beyond `CustomPotential`.
+
+**Open items**
+
+- **Deep validation.** Several physics tests (`test_single_dipole`, `test_coupled_rotors`,
+  `test_action_convergence`, `test_periodic`, `test_rotor_cluster`) reach a precision of
+  about 1% of $E$ rather than the $10^{-3}|E|$ target, so a bias of that size could still
+  pass. Rerun their exact comparisons at about 64× the sweeps with fresh seeds and pool
+  them, with `benchmarks/deep_validation.py`, on a machine with more cores. Four of these
+  modules first need the runner's convention (module-level `SEEDS` and
+  `SWEEPS_PER_BLOCK`, `samples(config)` and `exact(config)`); see `benchmarks/README.md`.
+- **Numba against compiled code.** A translation bisection move runs at 1.4–1.65× the
+  time of the same move hand-written in C. Single-bead moves run at 0.75–1.3× the time of
+  the original Fortran code per attempt. Both figures depend on forcing Numba to inline
+  the hot kernels (`inline="always"`): a call between compiled functions pays atomic
+  reference counting on every array argument, which once made rotor moves 1.7–2.2× slower.
+  Re-measure (`benchmarks/`) whenever a hot path changes. If the gap grows or the tuning
+  becomes a burden, consider a C++ core for the move and energy loop, with user
+  potentials still compiled in from Python.
+- **Python overhead per sweep in small systems.** Each sweep is one compiled call, but
+  `Simulation.run` calls it, and measures the observables, from Python once per sweep.
+  For a single rotor a sweep takes about 7 µs of compiled work and about 15 µs of Python.
+  If small systems matter, measure every k sweeps, or run several sweeps per compiled
+  call between measurements.
+- **Higher-order actions with hard cores.** `ExtrapolatedAction` is not valid for steep
+  repulsive cores (its `coarse_dominated` statistic detects this). A higher-order option
+  that is valid there, such as a pair-product action, is future work.
+- **Feynman spectrum beyond isotropic fluids.** `feynman_spectrum` assumes a uniform
+  single-particle orientation distribution. The exact $F$ matrix is a single-particle
+  average that could be measured as an observable for polarised or ordered phases.
 
 ## For developers
 
@@ -691,41 +801,40 @@ tests/unit/      fast tests, one file per module
 tests/physics/   regression tests against exact results (marked slow)
 tests/helpers/   statistical assertions, exact reference solutions, kernel harness
 examples/        user-facing scripts
-legacy/          the original Fortran code (reference only)
+docs/            Sphinx documentation (MyST Markdown)
+benchmarks/      performance comparisons and the deep-validation runner (not run in CI)
 ```
 
-### Design documents
+### Design documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): the design. It covers the kernel-factory pattern
-  used to compile user code into the hot loop, the data layout, the degree-of-freedom,
-  action and move interfaces, RNG and concurrency rules, and how the code is prepared for
-  the broken path.
-- [LEGACY_REVIEW.md](LEGACY_REVIEW.md): how the Fortran code works, and the bugs and
-  design problems the rewrite fixes. IDs such as B1 or N1 in code comments refer to it.
+The [documentation](#documentation) explains the design: *How it works* covers the PIGS
+method, the actions, the moves, the energy cache, how user code is compiled into the hot
+loop, and the RNG and concurrency rules; the *Development* pages cover the layout, the
+testing policy and the conventions.
 
 ### Tests
 
 ```bash
 uv run pytest                 # everything
 uv run pytest -m "not slow"   # skip the physics regression tests
-uv run pytest tests/unit/test_actions.py -k extrapolated
+uv run pytest tests/unit/test_action_extrapolated.py -k negative
 ```
 
 The physics tests (marker `slow`) compare complete simulations with exact references
-(`tests/helpers/reference.py`). There is no comparison with the legacy Fortran code: the
-library deliberately differs from it, and anyone who wants to reproduce its results should
-run it.
+(`tests/helpers/reference.py`). Correctness is established against exact results, not by
+comparison with other codes.
 
 ### Checks
 
-Every change must pass the same four checks that CI runs
+Every change must pass the same five checks that CI runs
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
 
 ```bash
 uv run ruff check             # lint (`--fix` applies the safe fixes)
 uv run ruff format --check    # formatting (`uv run ruff format` applies it)
-uv run pyright                # type check: src, tests and examples
+uv run pyright                # type check: src, tests, examples and benchmarks
 uv run pytest -m "not slow"   # fast tests
+uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/html  # docs
 ```
 
 The configuration for all of them is in `pyproject.toml`: 100-column lines, and annotated
@@ -738,9 +847,9 @@ and on demand.
 ### Conventions
 
 - **Hot-path code is `@njit(nogil=True)`, without `cache=True`.** Numba's disk cache does
-  not notice changes to functions called from another module, so it can run stale code
-  (ARCHITECTURE.md §2). Kernels that close over user functions are built by factory
-  functions; see ARCHITECTURE.md §5.
+  not notice changes to functions called from another module, so it can run stale code.
+  Kernels that close over user functions are built by factory functions (see the docs,
+  *How it works > Compilation*).
 - **No mutable module-level state.** Everything belongs to a `Simulation`; this is what
   makes the library thread-safe.
 - **Acceptance tests compare in log space** against `rng.random()`, which is in

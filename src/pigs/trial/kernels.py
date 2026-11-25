@@ -1,4 +1,4 @@
-"""Compiled trial-wavefunction kernels (kernel-factory pattern, ARCHITECTURE.md §5.1).
+"""Compiled trial-wavefunction kernels (kernel-factory pattern).
 
 The two kernels, with the signatures of :class:`~pigs.trial.base.CustomTrial`::
 

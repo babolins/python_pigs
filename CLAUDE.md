@@ -1,19 +1,21 @@
 # Working in this repository
 
-`pigs` is a Python/Numba rewrite of a Fortran PIGS code. The design is in
-ARCHITECTURE.md; the work proceeds step by step through IMPLEMENTATION_PLAN.md, test-first
-(its §0.1); legacy findings (B1, N1, ...) refer to LEGACY_REVIEW.md. `legacy/` is
-read-only reference code.
+`pigs` is a Python/Numba library for Path Integral Ground State Monte Carlo. The design is
+documented in `docs/` ("How it works"), and the working rules in the developer guide
+(`docs/developer/`: layout, testing, conventions, benchmarks). Work test-first
+(`docs/developer/testing.md`). Follow-up work is listed in README.md, "Roadmap and open
+items".
 
 ## Before calling any change done
 
-Run all four checks; they are what CI runs (.github/workflows/ci.yml):
+Run all five checks; they are what CI runs (.github/workflows/ci.yml):
 
 ```bash
 uv run ruff check
 uv run ruff format --check     # `uv run ruff format` to apply
 uv run pyright
 uv run pytest -m "not slow"
+uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/html
 ```
 
 Fix failures rather than suppressing them. A `# noqa` or `# type: ignore` needs a reason
@@ -23,7 +25,9 @@ on the same line. Functions in `src/pigs` need annotated parameters and return t
 ## Notes
 
 - Statistical tests use the helpers in `tests/helpers/stats.py` and the exact references
-  in `tests/helpers/reference.py`; follow IMPLEMENTATION_PLAN §0.2 (fixed seeds, α = 1e-4,
-  Holm correction, never treat correlated samples as independent).
+  in `tests/helpers/reference.py`; follow `docs/developer/testing.md` (fixed seeds,
+  α = 1e-4, Holm correction, never treat correlated samples as independent).
+- Code blocks fenced as ```python in README.md and `docs/` are executed by
+  `tests/test_docs_code.py` (slow); fence fragments as ```py.
 - The dev container's firewall blocks github.com, and there is no git remote: CI can only
   run after the user pushes from the host.

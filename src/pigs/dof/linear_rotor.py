@@ -9,12 +9,11 @@ Rayleigh angle ``theta`` (the length of a 2D Gaussian vector of per-component wi
 the sphere is ``exp(-theta^2 / 2 sigma^2) theta / sin(theta)``, up to a constant that
 depends on ``sigma`` only. This is the small-angle form of free rotor diffusion, so with
 ``sigma = bridge_sigma`` the bridge is nearly exact: the free part of its acceptance is
-0.98 or more for ``B t <= 0.1`` (the legacy half-normal angle gave about 0.57). With
+0.98 or more for ``B t <= 0.1`` (a half-normal angle would give about 0.57). With
 ``sigma = link_sigma`` a draw around a neighbour approximates the free link.
 
-The antipodal-neighbour case of the bridge is handled deterministically (legacy B12), and
-angles come from :func:`~pigs._kernels.geometry.angle_between`, which cannot return NaN
-(legacy B5).
+The antipodal-neighbour case of the bridge is handled deterministically, and
+angles come from :func:`~pigs._kernels.geometry.angle_between`, which cannot return NaN.
 """
 
 from __future__ import annotations
@@ -123,7 +122,7 @@ class LinearRotor(DegreeOfFreedom):
         """Build one propagator table per (distinct B > 0, bisection level) and compile
         the kernels. The tables are frozen into the compiled kernels, so they belong to
         this build; there is no global cache. Rigid rotations have a uniformly random
-        axis and a truncated half-normal angle (as the legacy ``random_v_and_th``)."""
+        axis and a truncated half-normal angle."""
         B = self.B_array(system.n_particles)
         level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
         sigma_table = np.sqrt(B[:, None] * level_taus[None, :])

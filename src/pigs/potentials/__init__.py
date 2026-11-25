@@ -1,4 +1,4 @@
-"""User-supplied and built-in potentials. See ARCHITECTURE.md §6.5."""
+"""User-supplied and built-in potentials."""
 
 from pigs.potentials.base import CustomPotential, Potential
 from pigs.potentials.lattice_sums import dipolar_coupling_tensor, dipolar_lattice_sum

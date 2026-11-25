@@ -1,4 +1,4 @@
-"""Test systems shared by the Phase 10 physics tests (``tests/physics``).
+"""Test systems shared by the physics tests (``tests/physics``).
 
 Potentials and trial terms that are not in the library because they only serve tests
 (a harmonic pair spring, a Gaussian pair Jastrow factor, a trap along one axis), the
@@ -29,25 +29,6 @@ def _pair_spring(dr, ui, uj, i, j, species_i, species_j, params):
     for a in range(dr.shape[0]):
         s += dr[a] * dr[a]
     return 0.5 * params[0] * s - params[1]
-
-
-@njit(nogil=True)
-def _pair_gaussian_log(dr, ui, uj, i, j, species_i, species_j, params):
-    """``params = [c]``: ``-c |dr|^2``."""
-    s = 0.0
-    for a in range(dr.shape[0]):
-        s += dr[a] * dr[a]
-    return -params[0] * s
-
-
-@njit(nogil=True)
-def _pair_gaussian_log_derivs(
-    dr, ui, uj, i, j, species_i, species_j, params, grad_dr, grad_ui, grad_uj
-):
-    c = params[0]
-    for a in range(dr.shape[0]):
-        grad_dr[a] += -2.0 * c * dr[a]
-    return -2.0 * c * dr.shape[0], 0.0, 0.0
 
 
 @njit(nogil=True)
@@ -94,12 +75,7 @@ def pair_spring(k: float, cutoff: float | None = None) -> pigs.Potential:
 
 def pair_gaussian_trial(c: float) -> pigs.TrialWavefunction:
     """Pair Jastrow factor ``ln Psi = -c sum_{i<j} |x_i - x_j|^2`` (open boundaries)."""
-    return pigs.TrialWavefunction(
-        pair=_pair_gaussian_log,
-        pair_derivs=_pair_gaussian_log_derivs,
-        params=np.array([c]),
-        name="PairGaussian",
-    )
+    return pigs.PairGaussianTrial(c)
 
 
 def axis_spring(k: float, axis: int) -> pigs.Potential:
@@ -135,7 +111,7 @@ class HarmonicCluster:
     ``GaussianTrial(a) * pair_gaussian_trial(c)`` with ``a = m omega_c / 2`` and
     ``c = m (omega_r - omega_c) / (2 N)``, ``m = 1 / (2 lam)``.
 
-    The legacy ``int_1d_harmonic_oscillators`` problem is ``N = 2``, ``d = 1``,
+    The two-oscillator problem is ``N = 2``, ``d = 1``,
     ``k_trap = m``, ``k_pair = m gamma^2`` (then ``omega_c = 1`` and
     ``omega_r = sqrt(1 + 2 gamma^2)``).
     """

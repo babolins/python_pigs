@@ -1,7 +1,4 @@
-"""Particle system definition: number of particles, species and degrees of freedom.
-
-See ARCHITECTURE.md §4.2.
-"""
+"""Particle system definition: number of particles, species and degrees of freedom."""
 
 from __future__ import annotations
 
@@ -31,6 +28,8 @@ class System:
         Optional non-negative integer label per particle (length ``N``), passed to
         potentials. Defaults to all zeros. Stored as a read-only ``int64`` copy.
 
+    Notes
+    -----
     The system is validated on construction (see :meth:`validate`). Equality is identity:
     two separately built systems are never ``==``.
     """

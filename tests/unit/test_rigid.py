@@ -1,4 +1,4 @@
-"""RigidMove (Phase 7, step 7.3): one transformation applied to every bead of a particle.
+"""RigidMove: one transformation applied to every bead of a particle.
 
 Mechanics are tested attempt by attempt against a Python oracle that follows the docstring
 of ``RigidMove`` literally (same compiled kernels, same draws, same order). Statistics are
@@ -476,8 +476,8 @@ def test_scale_is_an_absolute_width(scale):
     0.5`` differ from 1.)
 
     Effect sizes (n = 2e4 independent shifts; the histogram has 41 cells): a width
-    ``scale * sqrt(lam tau)`` or ``scale * sqrt(2 lam tau)`` (a scale tied to tau as in
-    the legacy code) differs from the right one by a factor 2.8 or 2 in the standard
+    ``scale * sqrt(lam tau)`` or ``scale * sqrt(2 lam tau)`` (a scale tied to tau)
+    differs from the right one by a factor 2.8 or 2 in the standard
     deviation; a width ``scale^2`` by a factor 3.5 (scale 0.2) or 1.4 (scale 0.7). Any of
     them gives a chi-square of order 1e4 for 40 degrees of freedom; the variance alone
     would be 30 se (the least visible case, ``scale^2`` at scale 0.7: 0.49 vs 0.7)."""

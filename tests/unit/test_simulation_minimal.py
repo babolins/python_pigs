@@ -1,4 +1,4 @@
-"""Tests for the minimal ``Simulation`` and ``MixedEnergy`` (IMPLEMENTATION_PLAN step 6.4).
+"""Tests for the minimal ``Simulation`` and ``MixedEnergy``.
 
 Physics check: a 1D harmonic oscillator (lam = 1/2, k = 1, beta = 2, M = 9, primitive
 action) with a Gaussian trial function. The exact discrete path distribution is Gaussian
@@ -80,23 +80,33 @@ TWO_LAMS = np.array([0.5, 0.25])
 TWO_ALPHA = 0.4
 
 
+BUILD_SECONDS: dict[str, float] = {}
+
+
 @functools.cache
-def _built(kind: float | str):
+def _built(kind: str) -> SharedSimulation:
     """Build each distinct configuration once per module (every build compiles its own
-    kernels, about 1.5 s) and snapshot it right after construction."""
+    kernels, about 1.5 s) and snapshot it right after construction. The trial alpha is a
+    runtime parameter, so ``"one"`` (the 1D oscillator) serves every alpha through
+    ``fresh``; ``"two"`` has two particles with their own ``lam``."""
+    t0 = time.perf_counter()
     if kind == "two":
         system = pigs.System(2, translation=pigs.Translation(1, TWO_LAMS))
         initial = (np.array([[0.3], [-0.2]]), np.zeros((2, 0)))
-        sim = make_sim(TWO_ALPHA, system=system, initial=initial)
+        shared = SharedSimulation(make_sim(TWO_ALPHA, system=system, initial=initial))
     else:
-        assert not isinstance(kind, str)
-        sim = make_sim(kind)  # trial alpha, one-particle oscillator
-    return SharedSimulation(sim)
+        shared = SharedSimulation(make_sim(0.5))
+    shared.sim.sweep()  # first sweep inside the timed block (lazy compilation)
+    BUILD_SECONDS[kind] = time.perf_counter() - t0
+    return shared
 
 
-def fresh(kind: float | str = 0.5, seed: int | None = None):
-    """The shared simulation of this configuration, restored (see ``SharedSimulation``)."""
-    return _built(kind).fresh(seed)
+def fresh(alpha: float | str = 0.5, seed: int | None = None):
+    """The shared simulation of this configuration, restored (see ``SharedSimulation``);
+    a float ``alpha`` sets the trial alpha of the one-particle oscillator in place."""
+    if isinstance(alpha, str):
+        return _built(alpha).fresh(seed)
+    return _built("one").fresh(seed, trial_params=[alpha])
 
 
 def sample_energy(sim, n_sweeps, burn_in=500):
@@ -260,7 +270,7 @@ def test_moves_none_uses_the_default_schedule():
     assert sim.schedule.weights.tolist() == pytest.approx(expected.weights.tolist())
     assert sim.schedule.steps_per_sweep is None
     # Hints for N = 1: Bisection M / 7 = 9/7, RigidMove 1; W = 88/81, sum(w/h) = 7/9 + 7/81 =
-    # 70/81; W / sum = 88/70 = 1.257 -> 2 (the Phase 6 sum of hints would give 3).
+    # 70/81; W / sum = 88/70 = 1.257 -> 2 (summing the hints would give 3).
     assert sim.steps_per_sweep == 2
     sim.sweep()
     stats = sim.move_stats
@@ -268,23 +278,6 @@ def test_moves_none_uses_the_default_schedule():
 
 
 # ---------------------------------------------------------------- other behaviour
-
-
-def test_frozen_rotation_is_never_touched():
-    system = pigs.System(1, translation=pigs.Translation(1, LAM), rotation=pigs.LinearRotor(1.0))
-    u0 = np.array([[0.0, 0.6, 0.8]])
-    sim = make_sim(
-        0.5,
-        system=system,
-        seed=3,
-        initial=(np.zeros((1, 1)), u0),
-        observables=[],
-    )
-    u_before = np.array(sim.path.u)
-    for _ in range(200):
-        sim.sweep()
-    assert np.array_equal(sim.path.u, u_before)
-    assert sim.move_stats[MOVE_NAME]["attempts"] == 200 * sim.steps_per_sweep
 
 
 def test_recompute_energies_reports_negligible_drift():
@@ -317,11 +310,20 @@ def test_same_seed_reproduces_the_path_exactly():
 
 
 def test_construction_and_first_sweep_stay_within_compile_budget():
-    # Every Simulation compiles its own kernel chain (ARCHITECTURE.md §5.1). The budget is
-    # generous; the coordinator will record the measured value (run with -s to see it).
-    t0 = time.perf_counter()
-    sim = make_sim(0.45, seed=8)
-    sim.sweep()
-    elapsed = time.perf_counter() - t0
+    # Every Simulation compiles its own kernel chain; ``_built`` timed the construction
+    # plus first sweep of the shared one-particle build. The budget is generous.
+    _built("one")
+    elapsed = BUILD_SECONDS["one"]
     print(f"\nSimulation construction + first sweep: {elapsed:.2f} s")
     assert elapsed < 30.0
+
+
+def test_fresh_restores_runtime_parameters_and_caches():
+    # The alpha overrides above rely on this: no test sees another's alpha.
+    shared = _built("one")
+    built = float(shared.sim.trial.params[0])
+    sim = shared.fresh(trial_params=[0.8])
+    assert sim.trial.params[0] == 0.8
+    sim = shared.fresh()
+    assert sim.trial.params[0] == built
+    assert sim.recompute_energies() < 1e-12

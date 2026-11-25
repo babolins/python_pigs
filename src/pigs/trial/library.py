@@ -114,6 +114,45 @@ def aligned_log_derivs(
     return 0.0, -2.0 * a * c
 
 
+@njit(nogil=True)
+def pair_gaussian_log(
+    dr: np.ndarray,
+    ui: np.ndarray,
+    uj: np.ndarray,
+    i: int,
+    j: int,
+    species_i: int,
+    species_j: int,
+    params: np.ndarray,
+) -> float:
+    """``params = [c]``: ``-c |dr|^2``."""
+    s = 0.0
+    for a in range(dr.shape[0]):
+        s += dr[a] * dr[a]
+    return -params[0] * s
+
+
+@njit(nogil=True)
+def pair_gaussian_log_derivs(
+    dr: np.ndarray,
+    ui: np.ndarray,
+    uj: np.ndarray,
+    i: int,
+    j: int,
+    species_i: int,
+    species_j: int,
+    params: np.ndarray,
+    grad_dr: np.ndarray,
+    grad_ui: np.ndarray,
+    grad_uj: np.ndarray,
+) -> tuple[float, float, float]:
+    """Adds ``-2 c dr`` to ``grad_dr``; returns ``(-2 c d, 0, 0)``."""
+    c = params[0]
+    for a in range(dr.shape[0]):
+        grad_dr[a] += -2.0 * c * dr[a]
+    return -2.0 * c * dr.shape[0], 0.0, 0.0
+
+
 # ------------------------------------------------------------------------------ classes
 
 
@@ -148,6 +187,43 @@ class GaussianTrial(TrialWavefunction):
     def _check(system: System) -> None:
         need_translation(system, "GaussianTrial")
         reject_periodic(system, "GaussianTrial")
+
+
+class PairGaussianTrial(TrialWavefunction):
+    r"""``ln Psi = -c sum_{i<j} |x_i - x_j|^2``: a Gaussian pair Jastrow factor.
+
+    Parameters
+    ----------
+    c : float
+        Coupling, any finite real number. ``c > 0`` pulls particles together, ``c < 0``
+        pushes them apart (a repulsive factor, to be combined with a one-body trap trial).
+
+    Notes
+    -----
+    Together with :class:`GaussianTrial` it is the exact ground state of coupled
+    harmonic oscillators: for ``V = sum_i |x_i|^2 / 2 + gamma^2 sum_{i<j} |x_i - x_j|^2 / 2``
+    in 1D with ``lam = 1/2``, ``m = 1`` and two particles,
+    ``GaussianTrial(1/2) * PairGaussianTrial((eta - 1) / 4)`` with
+    ``eta = sqrt(1 + 2 gamma^2)`` has zero-variance local energy ``(1 + eta) / 2``.
+
+    Needs a translational DOF. Rejected under any periodic dimension: a function of the
+    minimum-image separation is not smooth at ``L / 2``, so the trial and its kinetic
+    energy would be wrong there. A non-finite ``c`` raises ``ValueError``.
+    """
+
+    def __init__(self, c: float) -> None:
+        super().__init__(
+            pair=pair_gaussian_log,
+            pair_derivs=pair_gaussian_log_derivs,
+            params=np.array([finite_scalar(c, "c")], dtype=np.float64),
+            name="PairGaussianTrial",
+            validator=self._check,
+        )
+
+    @staticmethod
+    def _check(system: System) -> None:
+        need_translation(system, "PairGaussianTrial")
+        reject_periodic(system, "PairGaussianTrial")
 
 
 class ExponentialTrial(TrialWavefunction):

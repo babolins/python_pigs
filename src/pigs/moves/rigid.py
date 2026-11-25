@@ -12,6 +12,7 @@ import numpy as np
 from pigs.moves.base import (
     ACCEPTS,
     ATTEMPTS,
+    COARSE_DOMINATED,
     NEGATIVE_WEIGHTS,
     Move,
     MoveContext,
@@ -26,8 +27,7 @@ class RigidMove(Move):
     """Rigid move of a whole worldline.
 
     ``scale`` is an *absolute* width (a length for translations, an angle in radians for
-    rotations), passed unchanged to ``sample_rigid``. It is not tied to ``tau`` as in the
-    legacy code (LR N4).
+    rotations), passed unchanged to ``sample_rigid``. It is not tied to ``tau``.
 
     One attempt (random draws in exactly this order):
 
@@ -58,11 +58,14 @@ class RigidMove(Move):
         sample_rigid, apply_rigid = dof.sample_rigid, dof.apply_rigid
         delta, commit = energy.delta, energy.commit
         log_ratio_full, log_ratio = context.action.log_ratio_full, trial.log_ratio
+        coarse_dominated = context.action.coarse_dominated
         dof_index = context.dof_index
         n_slices = context.grid.n_slices
         last = n_slices - 1
 
-        @nb.njit(nogil=True)
+        # Inlined into the schedule's dispatch: a call boundary costs an atomic incref/decref
+        # on every array argument, i.e. on every move attempt.
+        @nb.njit(nogil=True, inline="always")
         def kernel(state: Any, scratch: Any, rng: Any, scale: float, counts: Any) -> None:
             counts[ATTEMPTS] += 1
             x, u, cache = state.x, state.u, state.cache
@@ -110,6 +113,8 @@ class RigidMove(Move):
                         cache, scratch.dv[s], scratch.pair_rows[s], scratch.work,
                     )  # fmt: skip
                 counts[ACCEPTS] += 1
+                if coarse_dominated(cache.v_slice, scratch.v_new, 0, last):
+                    counts[COARSE_DOMINATED] += 1
 
         return kernel
 

@@ -140,7 +140,8 @@ class MoveSchedule:
         total = float(cumulative[-1])
         n_moves = len(kernels)
 
-        @njit(nogil=True)
+        # Inline: see _dispatch_chain.
+        @njit(nogil=True, inline="always")
         def run_steps(
             state: Any, scratch: Any, rng: Any, scales: Any, n_steps: int, counts: Any
         ) -> None:
@@ -156,10 +157,13 @@ class MoveSchedule:
 
 def _dispatch_chain(kernels: list[Callable]) -> Callable:
     """Compiled ``dispatch(i, state, scratch, rng, scales, counts)`` calling kernel ``i``."""
+    # ``inline="always"`` on the chain, the kernels and ``run_steps``: a call between compiled
+    # functions costs an atomic incref/decref on each of ~25 array arguments per move attempt;
+    # inlined, they compile into one function (single-bead attempt 280 -> 178 ns).
     first = kernels[0]
     chain: Callable
 
-    @njit(nogil=True)
+    @njit(nogil=True, inline="always")
     def d0(i: int, state: Any, scratch: Any, rng: Any, scales: Any, counts: Any) -> None:
         first(state, scratch, rng, scales[0], counts[0])
 
@@ -170,7 +174,7 @@ def _dispatch_chain(kernels: list[Callable]) -> Callable:
 
 
 def _extend_chain(previous: Callable, kernel: Callable, k: int) -> Callable:
-    @njit(nogil=True)
+    @njit(nogil=True, inline="always")
     def dispatch(i: int, state: Any, scratch: Any, rng: Any, scales: Any, counts: Any) -> None:
         if i == k:
             kernel(state, scratch, rng, scales[k], counts[k])

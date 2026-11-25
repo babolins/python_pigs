@@ -1,4 +1,4 @@
-"""Assembly of a simulation's kernels from its validated inputs (ARCHITECTURE.md §5.2).
+"""Assembly of a simulation's kernels from its validated inputs.
 
 :class:`~pigs.simulation.Simulation` calls :func:`check_initial_path` and
 :func:`warn_bridge_width` before anything is compiled, then :func:`assemble`.
@@ -67,7 +67,7 @@ def check_initial_path(path: Path, system: System) -> None:
 
 
 def warn_bridge_width(system: System, grid: TimeGrid, moves: MoveSchedule) -> None:
-    """Warn if the coarsest translation bridge is wide against a periodic box (§4.4)."""
+    """Warn if the coarsest translation bridge is wide against a periodic box."""
     boundary = boundary_of(system)
     levels = [m.levels for m in moves.moves if isinstance(m, Bisection) and m.dof == "translation"]
     if not levels or not np.any(boundary.periodic_dims(system.ndim)):

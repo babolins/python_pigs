@@ -1,4 +1,4 @@
-"""Plain-data simulation state for checkpoint and restart (ARCHITECTURE.md §7, legacy A7).
+"""Plain-data simulation state for checkpoint and restart.
 
 :meth:`Simulation.get_state <pigs.simulation.Simulation.get_state>` returns a **flat**
 dict whose values are NumPy arrays, Python ``int``/``float`` or ``str``, so

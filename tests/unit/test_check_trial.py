@@ -1,4 +1,4 @@
-"""Tests for pigs.testing.check_trial (Phase 4, Jastrow trials with analytic derivatives).
+"""Tests for pigs.testing.check_trial.
 
 Notation. ``Psi = exp(F)``, ``F = sum_i f(x_i, u_i) + sum_{i<j} w(dr_ij, u_i, u_j)``, and
 ``nabla^2 Psi / Psi = nabla^2 F + |grad F|^2``. The derivative functions below are
@@ -9,7 +9,7 @@ One-body controls (``f = -a r^2`` and ``f = c . u``):
 
 * ``f = -a r^2``: ``grad f = -2 a x``, ``nabla^2 f = -2 a d``.
 * ``f = c . u``: ``grad_S f = c - (c . u) u`` and ``nabla_S^2 f = -2 c . u`` (``c . u`` is
-  an ``l = 1`` harmonic). The legacy B15 bug is the flat-space pair ``grad = c``,
+  an ``l = 1`` harmonic). A common mistake is the flat-space pair ``grad = c``,
   ``nabla^2 = 0``, which overestimates ``|grad_S f|^2`` by ``(c . u)^2``.
 
 Gaussian pair ``w = -b |dr|^2``: ``grad_dr w = -2 b dr``, ``nabla_dr^2 w = -2 b d``, no
@@ -114,7 +114,7 @@ def dot_f_derivs_sphere(x, u, p, species_p, params, grad_x, grad_u):
 
 @njit(nogil=True)
 def dot_f_derivs_flat(x, u, p, species_p, params, grad_x, grad_u):
-    # legacy B15: flat-space gradient c and zero Laplacian
+    # wrong on purpose: flat-space gradient c and zero Laplacian
     for k in range(3):
         grad_u[k] += params[k]
     return 0.0, 0.0
@@ -342,7 +342,7 @@ def _dot_trial(derivs) -> TrialWavefunction:
 
 
 def test_b15_flat_space_rotor_derivatives_raise(rng):
-    """B15: f = c . u with grad = c and Laplacian 0 (flat space) is caught; the sphere
+    """f = c . u with grad = c and Laplacian 0 (flat space) is caught; the sphere
     derivatives (c - (c . u) u, -2 c . u) pass."""
     system = make_system(n=3, ndim=0, B=[1.0, 0.5, 2.0])
     check_trial(_dot_trial(dot_f_derivs_sphere), system, rng, n_trials=N_TRIALS)

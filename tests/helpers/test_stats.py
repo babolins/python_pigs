@@ -1,4 +1,4 @@
-"""Tests for the statistical test helpers (IMPLEMENTATION_PLAN §0.2, step 0.3).
+"""Tests for the statistical test helpers.
 
 Each helper passes on samples from known distributions and has a positive control: an
 input that is deliberately wrong, which the helper must reject.

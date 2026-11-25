@@ -1,4 +1,4 @@
-"""Tests for pigs.testing.check_potential (IMPLEMENTATION_PLAN step 3.5)."""
+"""Tests for pigs.testing.check_potential."""
 
 import numpy as np
 import pytest
@@ -29,7 +29,7 @@ def test_passes_for_every_builtin(rng):
     s = (s + s.transpose(1, 0, 3, 2)) / 2
     cases = [
         (HarmonicTrap(1.0), make_system(rotation=False)),
-        # A centred trap, open boundary (traps reject periodic boxes since Phase 8).
+        # A centred trap, open boundary (traps reject periodic boxes).
         (HarmonicTrap(1.0, [0.5, 0.0]), make_system()),
         (QuarticTrap(0.3), make_system(ndim=3, rotation=False)),
         (ExternalField(1.0, axis=[1.0, 1.0, 0.0]), make_system(ndim=0)),

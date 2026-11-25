@@ -1,4 +1,4 @@
-"""Tests for step-size tuning, ``Simulation.equilibrate(tune=True)`` (step 8.5).
+"""Tests for step-size tuning, ``Simulation.equilibrate(tune=True)``.
 
 Three simulations are built for the whole module (each is shared through ``functools.cache``):
 

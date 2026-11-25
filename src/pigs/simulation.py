@@ -1,4 +1,4 @@
-"""Simulation driver. See ARCHITECTURE.md §7.
+"""Simulation driver.
 
 A ``Simulation`` owns its path, energy caches, statistics and random generator. It is
 single-threaded; independent simulations may run in separate threads or processes
@@ -11,7 +11,7 @@ sweeps since the last check; :meth:`~Simulation.step` does not. When the count r
 simulation projects every bead back onto its manifold (``DOFKernels.project``: wrap
 positions, renormalise orientations), then recomputes every cached energy
 (:meth:`~Simulation.recompute_energies`) and records the drift, the largest absolute
-change of any cache entry (ARCHITECTURE.md §5.3, legacy B8). A drift above ``1e-10 +
+change of any cache entry. A drift above ``1e-10 +
 1e-8 * max|v_slice|`` (the recomputed values) emits a ``RuntimeWarning`` naming its
 size; the recomputation has already repaired the cache.
 """
@@ -34,7 +34,7 @@ from pigs.accumulators import BlockAccumulator
 from pigs.action import ExtrapolatedAction
 from pigs.action.base import Action
 from pigs.moves import Bisection
-from pigs.moves.base import ACCEPTS, ATTEMPTS, MoveState, allocate_scratch
+from pigs.moves.base import ACCEPTS, ATTEMPTS, COARSE_DOMINATED, MoveState, allocate_scratch
 from pigs.moves.schedule import MoveSchedule, default_schedule
 from pigs.observables.base import Observable
 from pigs.path import InitialCondition, Path, PathView, TimeGrid
@@ -46,7 +46,7 @@ from pigs.system import System
 from pigs.trial.base import CustomTrial, TrialWavefunction
 from pigs.trial.kernels import TrialKernels
 
-# The one deliberate piece of module-level mutable state (ARCHITECTURE.md section 9): bit
+# The one deliberate piece of module-level mutable state: bit
 # generators cannot be weak-referenced, but a live Simulation keeps its generator alive, so
 # id(bit_generator) -> owning Simulation cannot go stale while the entry exists.
 _RNG_OWNERS: weakref.WeakValueDictionary[int, Simulation] = weakref.WeakValueDictionary()
@@ -158,7 +158,6 @@ class Simulation:
         check_interval: int = 100,
     ) -> None:
         """Validate the inputs, build the path, then assemble and compile kernels
-        (ARCHITECTURE.md §5.2).
 
         In order: ``potential.validate(system)``, ``trial.validate(system)``,
         ``action.validate(grid)`` and ``moves.validate(grid, system)`` (``moves=None`` is
@@ -177,7 +176,7 @@ class Simulation:
         width of the coarsest translation bridge of the schedule,
         ``sqrt(2 * d * max(lam) * 2**L * tau)`` with ``L`` the largest ``levels`` of a
         translation :class:`~pigs.moves.Bisection`, exceeds ``L_min / 4`` (the smallest
-        periodic box length; ARCHITECTURE.md §4.4). No warning without such a bisection.
+        periodic box length). No warning without such a bisection.
         Also warns if the generator is shared (see ``rng``). Every check and warning
         except those on the initial energies and weights comes before any kernel is
         built (in :func:`pigs._assembly.assemble`).
@@ -274,7 +273,9 @@ class Simulation:
         scale = float(np.max(np.abs(self.path.v_slice)))
         if drift > 1e-10 + 1e-8 * scale:
             warnings.warn(
-                f"energy cache drift {drift:.3g} found at the periodic check",
+                f"energy cache drift {drift:.3g} found at the periodic check (with "
+                "ExtrapolatedAction and a steep repulsive potential the usual cause is "
+                "coarse-dominated blocks; see the coarse_dominated move statistic)",
                 RuntimeWarning,
                 stacklevel=3,
             )
@@ -405,9 +406,11 @@ class Simulation:
             start = time.perf_counter()
             accumulator.reset()
             self._block_drift = 0.0
+            before = self._counts[:, [ACCEPTS, COARSE_DOMINATED]].copy()
             for _ in range(sweeps_per_block):
                 self.sweep()
                 accumulator.add(self.measure())
+            self._warn_coarse_dominated(before)
             result = BlockResult(
                 index=self._blocks_done,
                 n_sweeps=sweeps_per_block,
@@ -418,6 +421,22 @@ class Simulation:
             )
             self._blocks_done += 1
             yield result
+
+    def _warn_coarse_dominated(self, before: np.ndarray) -> None:
+        """Warn, per move, if over the block more than 1e-3 of the accepts were
+        coarse-dominated (``before``: the ACCEPTS and COARSE_DOMINATED columns at its start)."""
+        used = self._counts[:, [ACCEPTS, COARSE_DOMINATED]] - before
+        for move, (accepts, coarse) in zip(self.schedule.moves, used, strict=True):
+            if accepts > 0 and coarse / accepts > 1e-3:
+                warnings.warn(
+                    f"{move.name}: {coarse / accepts:.3g} of the accepted proposals in this "
+                    "block have a coarse-dominated block (ExtrapolatedAction): its coarse "
+                    "term sees only block-end slices, so overlapping interior beads, e.g. "
+                    "at a steep repulsive core, are accepted and results are biased. Use "
+                    "PrimitiveAction or a smaller tau.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
 
     def measure(self) -> dict[str, np.ndarray]:
         """Evaluate every observable on the current path (one sample each)."""

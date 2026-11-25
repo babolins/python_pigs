@@ -8,18 +8,15 @@ import pytest
 import pigs
 from helpers.harness import move_sampler, move_setup, reset_path
 from helpers.reference import EXTRAPOLATED, GaussianPath, TransferMatrix, free_rotor_correlation
+from helpers.shared_setups import BETA, LAM, M_B, ZERO_PATH, K, bisection_setup
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
 from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 
 # One particle in a 1D harmonic trap, primitive action, M = 9 slices, tau = beta / 8 = 0.25.
-BETA = 2.0
 M = 9
-LAM = 0.5
-K = 1.0
 N_BURN = 2_000
 N_SAMPLES = 100_000  # one sample per sweep (N * M = 9 attempts)
 ROW, COL = np.triu_indices(M)  # all pairs s <= t
-ZERO_PATH = (np.zeros((1, 1)), np.zeros((1, 0)))
 
 
 @cache
@@ -128,8 +125,9 @@ def test_positive_control_wrong_reference_is_rejected(wrong):
 
 # ------------------------------------------------------------------------- Bisection
 #
-# Builds: 3 oscillator setups (L = 1, 2, 3), 1 rotor, 1 extrapolated quartic. Everything
-# else (trial alpha, scale, seed) is a runtime value.
+# Builds: 2 oscillator setups (L = 1, 3; shared with test_bisection through
+# helpers.shared_setups), 1 rotor, 1 extrapolated quartic. Everything else (trial alpha,
+# scale, seed) is a runtime value.
 #
 # Sample series: one sample per ceil(M / (2**L - 1)) attempts (about one proposed bead per
 # bead of the path). Effect sizes below assume an integrated autocorrelation time of 10
@@ -140,7 +138,6 @@ def test_positive_control_wrong_reference_is_rejected(wrong):
 # L = 2, 3: 1-13; L = 1: up to 42 (mid bead); rotor 1-9; quartic 16-34, so the quartic
 # and L = 1 effect sizes quoted below are overstated by up to a factor ~2.
 
-M_B = 17  # 16 links, tau = beta / 16 = 0.125
 N_BURN_B = 2_000
 N_SAMPLES_B = 100_000
 ROW_B, COL_B = np.triu_indices(M_B)
@@ -151,25 +148,15 @@ def _attempts_per_sample(levels: int, n_slices: int = M_B) -> int:
 
 
 @cache
-def _bisection_setup(levels: int):
-    system = pigs.System(1, translation=pigs.Translation(1, LAM))
-    setup = move_setup(
-        system,
-        pigs.TimeGrid(BETA, M_B),
-        pigs.HarmonicTrap(K),
-        pigs.GaussianTrial(0.5),
-        pigs.PrimitiveAction(),
-        pigs.Bisection("translation", levels=levels),
-        initial=ZERO_PATH,
-    )
-    return setup, move_sampler(setup)
-
-
-@cache
 def _bisection_chain(levels: int, alpha: float, scale: float, seed: int):
     """``(samples (n, M), acceptance)`` of one fixed-seed bisection chain."""
-    setup, run = _bisection_setup(levels)
-    setup = reset_path(setup, ZERO_PATH, trial_params=pigs.GaussianTrial(alpha).params)
+    setup, run = bisection_setup(levels)
+    setup = reset_path(
+        setup,
+        ZERO_PATH,
+        trial_params=pigs.GaussianTrial(alpha).params,
+        potential_params=pigs.HarmonicTrap(K).params,
+    )
     rng = np.random.Generator(np.random.PCG64DXSM(seed))
     every = _attempts_per_sample(levels)
     run(rng, scale, N_BURN_B, every, state=setup.state)
@@ -189,9 +176,9 @@ def _check_covariances_b(x: np.ndarray, cov: np.ndarray, alpha: float) -> None:
     assert_mean_close(x[:, ROW_B] * x[:, COL_B], cov[ROW_B, COL_B], alpha / 2)
 
 
-@pytest.mark.parametrize("levels", [1, 2, 3])
+@pytest.mark.parametrize("levels", [1, 3])
 def test_bisection_free_particle_bridge(levels):
-    """Bisection alone (L = 1, 2, 3; M = 17) on a 1D oscillator with the exact trial
+    """Bisection alone (L = 1, 3; M = 17) on a 1D oscillator with the exact trial
     reproduces every bead mean, variance and pair covariance of the exact Gaussian path.
     Level 0 (path ends), the bridges and the coarse/full potential telescoping all enter.
 

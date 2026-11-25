@@ -1,6 +1,6 @@
 """Imaginary-time grid and path storage.
 
-See ARCHITECTURE.md §4.1 and §4.3. Arrays are slice-major and C-contiguous so that the
+Arrays are slice-major and C-contiguous so that the
 dominant kernel (ΔV of one particle at one slice) reads all particles at a slice
 contiguously.
 """
@@ -159,17 +159,19 @@ class Path:
     ----------
     grid : TimeGrid
     system : System
-    x : ndarray, shape (M, N, d)
-        Translational coordinates, wrapped into the box under periodic boundaries.
-    u : ndarray, shape (M, N, 3)
-        Unit orientation vectors (trailing dimension 0 if rotation is absent).
-    v_slice : ndarray, shape (M,)
-        Total potential energy at each slice.
-    e_particle : ndarray, shape (M, N)
-        Per-particle energy cache (one-body + sum of pair terms); see
+    x : ndarray
+        Shape ``(M, N, d)``. Translational coordinates, wrapped into the box under
+        periodic boundaries.
+    u : ndarray
+        Shape ``(M, N, 3)``. Unit orientation vectors (trailing dimension 0 if rotation
+        is absent).
+    v_slice : ndarray
+        Shape ``(M,)``. Total potential energy at each slice.
+    e_particle : ndarray
+        Shape ``(M, N)``. Per-particle energy cache (one-body + sum of pair terms); see
         :mod:`pigs.potentials.kernels`.
 
-    All arrays are C-contiguous float64 (ARCHITECTURE.md §4.3).
+    All arrays are C-contiguous float64.
     """
 
     def __init__(self, grid: TimeGrid, system: System) -> None:

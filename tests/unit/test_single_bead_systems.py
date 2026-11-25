@@ -1,4 +1,4 @@
-"""SingleBead detailed balance beyond one free-ish particle (IMPLEMENTATION_PLAN step 6.2):
+"""SingleBead detailed balance beyond one free-ish particle:
 interacting particles, the extrapolated action, free rotors and a rotor with a trial ratio.
 
 Every test runs the move alone (``move_setup`` / ``move_sampler``, no ``Simulation``) and
@@ -168,7 +168,7 @@ def test_single_bead_extrapolated_quartic():
         pigs.ExtrapolatedAction(),
         pigs.SingleBead("translation"),
         # all zeros: every slice energy is 0, so the initial extrapolated weight is
-        # sum_k c_k > 0 (Phase 5 lesson)
+        # sum_k c_k > 0
         initial=(np.zeros((1, 1)), np.zeros((1, 0))),
     )
     run = move_sampler(setup)

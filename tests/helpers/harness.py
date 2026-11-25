@@ -1,27 +1,26 @@
 """Kernel test harness: exercise compiled kernels without a ``Simulation``.
 
-The harness lets kernels and moves be tested before the driver exists (IMPLEMENTATION_PLAN
-step 0.5, ARCHITECTURE.md §5.2). It grows step by step as kernels appear, and its tests live
-with the kernels it serves:
+The harness lets kernels and moves be tested before the driver exists.
+It covers the pieces below, and its tests live with the kernels it serves:
 
-- compilation bookkeeping for the closure-factory pattern (§5.1): this module, now;
-- ``Path`` construction for a ``System`` and ``TimeGrid``: this module, now;
+- compilation bookkeeping for the closure-factory pattern;
+- ``Path`` construction for a ``System`` and ``TimeGrid``;
 - DOF kernel bundles, and compiled loops that run one kernel many times (so statistical
-  tests do not pay a Python call per draw): this module, now;
-- energy-cache kernels, consistent with the path: this module, now;
+  tests do not pay a Python call per draw);
+- energy-cache kernels, consistent with the path;
 - move kernels with action, trial and energy kernels, assembled in ``Simulation.__init__``
-  order, and a compiled sampling loop: this module, from Phase 6;
+  order, and a compiled sampling loop;
 - compiled schedules (several moves in one sweep), and a fresh path for an existing setup
-  without recompiling (IMPLEMENTATION_PLAN §0.6): this module, from Phase 7;
+  without recompiling;
 - a ``Simulation`` built once and restored to its just-built state for each test
-  (``SharedSimulation``): this module, from Phase 8.
+  (``SharedSimulation``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 from numba import njit
@@ -282,7 +281,7 @@ def energy_setup(
 
 class MoveSetup(NamedTuple):
     """One move kernel with everything it runs on, assembled in ``Simulation.__init__``
-    order (ARCHITECTURE.md §5.2) but without a ``Simulation``."""
+    order but without a ``Simulation``."""
 
     path: Path
     state: MoveState  # shares x, u, v_slice and e_particle with ``path``
@@ -518,27 +517,73 @@ def schedule_sampler(setup: ScheduleSetup, dof: str = "translation") -> Callable
     return run
 
 
+def _copy_params(params: Any) -> Any:
+    """Copy of ``params``: an array, or a tuple of them (a sum of terms)."""
+    if isinstance(params, tuple):
+        return tuple(_copy_params(p) for p in params)
+    return None if params is None else np.array(params)
+
+
+def _write_params(params: Any, values: Any) -> None:
+    """Write ``values`` into ``params`` in place (the state aliases the arrays); ``None``
+    entries of a tuple are left alone; parameterless terms (``None``) have nothing to restore."""
+    if params is None:
+        return
+    if isinstance(params, tuple):
+        for p, v in zip(params, values, strict=True):
+            if v is not None:
+                _write_params(p, v)
+    else:
+        params[...] = values
+
+
 class SharedSimulation:
-    """A ``Simulation`` compiled once and snapshotted right after construction (§0.6).
+    """A ``Simulation`` compiled once and snapshotted right after construction.
 
     Wrap the build in a cached factory (``functools.cache``) so a module compiles each
     configuration once, and start every test from :meth:`fresh`, so that tests sharing the
     object do not depend on the order they run in.
+
+    The runtime parameters (``sim.trial.params``, ``sim.potential.params``) are arguments
+    of the compiled kernels, not closure constants, and the simulation's state aliases
+    these arrays; so one build serves configurations that differ only in their values.
     """
 
     def __init__(self, sim: Simulation) -> None:
         self.sim = sim
         #: ``sim.get_state()`` right after construction.
         self.initial_state = sim.get_state()
+        self._trial_params = _copy_params(sim.trial.params)
+        self._potential_params = _copy_params(sim.potential.params)
 
-    def fresh(self, seed: int | None = None) -> Simulation:
+    def fresh(
+        self,
+        seed: int | None = None,
+        *,
+        trial_params: object = None,
+        potential_params: object = None,
+    ) -> Simulation:
         """The shared simulation restored to its just-built state (path, caches, counters,
-        scales and RNG); with ``seed``, the RNG is that of ``pigs.default_rng(seed)``
-        instead, giving an independent chain. It is always the same object: don't keep it
-        across another ``fresh`` call."""
+        scales, runtime parameters and RNG); with ``seed``, the RNG is that of
+        ``pigs.default_rng(seed)`` instead, giving an independent chain. It is always the
+        same object: don't keep it across another ``fresh`` call.
+
+        ``trial_params`` / ``potential_params`` (if not ``None``) are written in place into
+        the parameter arrays (same shape as the built ones; for a sum of terms, which has
+        a tuple of arrays, give a tuple with ``None`` for the terms to leave alone) and the
+        energy caches are recomputed; the next ``fresh`` restores the built values."""
+        sim = self.sim
+        _write_params(sim.trial.params, self._trial_params)
+        _write_params(sim.potential.params, self._potential_params)
         state = dict(self.initial_state)
         if seed is not None:
-            bit_generator = type(self.sim.rng.bit_generator)
+            bit_generator = type(sim.rng.bit_generator)
             state["rng"] = rng_state(default_rng(seed, bit_generator=bit_generator))
-        self.sim.set_state(state)
-        return self.sim
+        sim.set_state(state)
+        if trial_params is not None or potential_params is not None:
+            if trial_params is not None:
+                _write_params(sim.trial.params, trial_params)
+            if potential_params is not None:
+                _write_params(sim.potential.params, potential_params)
+            sim.recompute_energies()
+        return sim

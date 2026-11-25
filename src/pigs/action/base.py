@@ -16,10 +16,18 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+from numba import njit
 
 if TYPE_CHECKING:
     from pigs.path import TimeGrid
+
+
+@njit(nogil=True)
+def never_coarse_dominated(v_old: Any, v_new: Any, s0: int, s1: int) -> bool:
+    """The ``coarse_dominated`` kernel of an action without the diagnostic: always ``False``."""
+    return False
 
 
 class ActionKernels(NamedTuple):
@@ -36,6 +44,10 @@ class ActionKernels(NamedTuple):
     #: not positive, which only the extrapolated action can produce. Raises ``ValueError``
     #: unless ``0 <= s0 <= s1 <= M - 1``.
     log_ratio_full: Callable
+    #: ``(v_old, v_new, s0, s1) -> bool``: whether any block the range ``s0..s1`` touches
+    #: is coarse-dominated for the proposed energies (see ``ExtrapolatedAction``). Always
+    #: ``False`` for the primitive action. Moves call it only for accepted proposals.
+    coarse_dominated: Callable = never_coarse_dominated
 
 
 class Action(ABC):

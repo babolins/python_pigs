@@ -1,7 +1,7 @@
 """Move interface and acceptance statistics.
 
 A move factory combines one DOF's kernels with the action, energy and trial kernels into
-a single compiled move function (ARCHITECTURE.md §5.2, §6.4)::
+a single compiled move function::
 
     move(state, scratch, rng, scale, counts) -> None
 
@@ -16,7 +16,7 @@ a single compiled move function (ARCHITECTURE.md §5.2, §6.4)::
 - ``counts`` is the move's row of ``int64`` counters, laid out as described at
   :data:`ATTEMPTS`; the kernel increments it in place.
 
-Acceptance tests draw ``u = rng.random()`` (half-open [0, 1), legacy B6) and compare in
+Acceptance tests draw ``u = rng.random()`` (half-open [0, 1)) and compare in
 log space: ``log(u) < log_A``.
 """
 
@@ -43,14 +43,16 @@ if TYPE_CHECKING:
 DOF_INDEX = {"translation": 0, "rotation": 1}
 
 #: Column layout of a move's ``int64`` counter row. ``counts[ATTEMPTS]``,
-#: ``counts[ACCEPTS]`` and ``counts[NEGATIVE_WEIGHTS]`` are totals; for a move with
+#: ``counts[ACCEPTS]``, ``counts[NEGATIVE_WEIGHTS]`` and ``counts[COARSE_DOMINATED]`` are
+#: totals; for a move with
 #: ``n_stages`` stages, ``counts[STAGES + k]`` counts attempts at stage ``k`` and
 #: ``counts[STAGES + n_stages + k]`` acceptances at stage ``k``. A row is at least
 #: :func:`counter_width` long; extra columns (in a schedule's shared array) stay zero.
 ATTEMPTS = 0
 ACCEPTS = 1
 NEGATIVE_WEIGHTS = 2
-STAGES = 3
+COARSE_DOMINATED = 3
+STAGES = 4
 
 
 @njit(nogil=True)
@@ -101,7 +103,7 @@ class MoveScratch(NamedTuple):
     u_new: np.ndarray
     # Moves that change several slices of one particle (bisection, rigid) keep one entry
     # per slice, indexed by the slice itself, because ``commit`` needs the ``dv`` and
-    # ``pair_out`` of its own ``delta`` (ARCHITECTURE.md §5.3).
+    # ``pair_out`` of its own ``delta``.
     #: ``(M, d)``: proposed positions of the moved particle, row ``s`` for slice ``s``.
     x_path: np.ndarray
     #: ``(M, 3)`` (or ``(M, 0)``): proposed orientations of the moved particle.
@@ -148,7 +150,7 @@ class MoveContext(NamedTuple):
 
 
 class MoveStats:
-    """Acceptance statistics of one move: a view of its ``int64`` counter row (legacy B4).
+    """Acceptance statistics of one move: a view of its ``int64`` counter row.
 
     Parameters
     ----------
@@ -200,6 +202,14 @@ class MoveStats:
         return int(self.counts[NEGATIVE_WEIGHTS])
 
     @property
+    def coarse_dominated(self) -> int:
+        """Accepted proposals that leave a coarse-dominated block (``tau (a - c) > ln 64``)
+        among the blocks they changed, as a Python ``int``. Always 0 for
+        ``PrimitiveAction``; with ``ExtrapolatedAction`` any nonzero count means the action
+        is invalid there (steep repulsive core), see :class:`ExtrapolatedAction`."""
+        return int(self.counts[COARSE_DOMINATED])
+
+    @property
     def stage_attempts(self) -> np.ndarray:
         """Attempts per stage, an ``int64`` view of length ``n_stages``."""
         return self.counts[STAGES : STAGES + self.n_stages]
@@ -215,16 +225,15 @@ class MoveStats:
         return self.accepts / self.attempts if self.attempts else math.nan
 
     def to_dict(self) -> dict[str, Any]:
-        """Plain data only (``str``, ``int``, ``float``, lists of ``int``)::
-
-        {"name", "attempts", "accepts", "negative_weights", "acceptance",
-         "stage_attempts", "stage_accepts"}
-        """
+        """Plain data only (``str``, ``int``, ``float``, lists of ``int``), with keys
+        ``name``, ``attempts``, ``accepts``, ``negative_weights``, ``coarse_dominated``,
+        ``acceptance``, ``stage_attempts`` and ``stage_accepts``."""
         return {
             "name": self.name,
             "attempts": self.attempts,
             "accepts": self.accepts,
             "negative_weights": self.negative_weights,
+            "coarse_dominated": self.coarse_dominated,
             "acceptance": self.acceptance,
             "stage_attempts": self.stage_attempts.tolist(),
             "stage_accepts": self.stage_accepts.tolist(),
@@ -237,7 +246,12 @@ class MoveStats:
         stage_attempts = [int(v) for v in data["stage_attempts"]]
         stage_accepts = [int(v) for v in data["stage_accepts"]]
         n = len(stage_attempts)
-        row = [int(data["attempts"]), int(data["accepts"]), int(data["negative_weights"])]
+        row = [
+            int(data["attempts"]),
+            int(data["accepts"]),
+            int(data["negative_weights"]),
+            int(data["coarse_dominated"]),
+        ]
         counts = np.array(row + stage_attempts + stage_accepts, dtype=np.int64)
         return cls(data["name"], n, counts)
 

@@ -228,7 +228,7 @@ def test_default_steps_per_sweep_of_one_move_is_its_hint():
 
 
 def test_default_steps_per_sweep_two_moves_on_one_dof():
-    # Phase 6 summed the hints (3 + 5 = 8); the rule now combines coverage rates.
+    # Summing the hints would give 3 + 5 = 8; the rule combines coverage rates instead.
     # Weights 1 and 2, hints 3 and 5: W = 3, sum(w/h) = 1/3 + 2/5 = 11/15,
     # W / sum = 45/11 = 4.09 -> 5. Scaling both weights changes nothing (W = 6, 22/15 -> same).
     for weights in [(1.0, 2.0), (2.0, 4.0)]:
@@ -242,7 +242,7 @@ def test_default_steps_per_sweep_covers_the_least_covered_dof_once():
     # Weights 1 (translation) and 3 (rotation), W = 4. Translation takes W / (1 / h_t) = 4 h_t
     # steps to be covered once, rotation 4 h_r / 3; the result is the larger.
     # h_t = 2.5, h_r = 10: 10 and 13.33 -> 14 (rotation is the least covered).
-    # h_t = 5.3, h_r = 3: 21.2 and 4 -> 22 (translation is). Phase 6 would give 13 and 9.
+    # h_t = 5.3, h_r = 3: 21.2 and 4 -> 22 (translation is). Summing the hints would give 13 and 9.
     both = _rule_schedule(("translation", 2.5, 1.0), ("rotation", 10.0, 3.0))
     assert both.resolve_steps_per_sweep(5, GRID) == 14
     both = _rule_schedule(("translation", 5.3, 1.0), ("rotation", 3.0, 3.0))
@@ -254,8 +254,9 @@ def test_default_steps_per_sweep_ignores_zero_weight_moves():
     # (hint 100) neither adds steps nor makes its DOF count as a DOF to cover.
     schedule = _rule_schedule(("translation", 3.5, 1.0), ("rotation", 100.0, 0.0))
     assert schedule.resolve_steps_per_sweep(5, GRID) == 4
-    # Same-DOF zero-weight move (the Phase 6 case): "a" 2.3 w1, "c" 4 w2, "b" excluded.
-    # W = 3, sum(w/h) = 1/2.3 + 2/4 = 0.9348, 3 / 0.9348 = 3.21 -> 4 (Phase 6: ceil(6.3) = 7).
+    # Same-DOF zero-weight move: "a" 2.3 w1, "c" 4 w2, "b" excluded.
+    # W = 3, sum(w/h) = 1/2.3 + 2/4 = 0.9348, 3 / 0.9348 = 3.21 -> 4
+    # (summing the hints: ceil(6.3) = 7).
     moves = [
         (FakeMove("a", hint=2.3), 1.0),
         (FakeMove("b", hint=100.0), 0.0),
@@ -265,7 +266,7 @@ def test_default_steps_per_sweep_ignores_zero_weight_moves():
 
 
 def test_default_steps_per_sweep_at_least_one():
-    # Phase 6 used a hint of 0, which is no longer valid (hints must be positive). A tiny
+    # A hint of 0 is invalid (hints must be positive). A tiny
     # hint gives W / (w / h) = 0.01, which the rule raises to 1.
     schedule = MoveSchedule([(FakeMove("a", hint=0.01), 1.0)])
     assert schedule.resolve_steps_per_sweep(5, GRID) == 1
@@ -420,6 +421,7 @@ def _mixed_setup():
 
 
 def test_dof_without_moves_is_frozen():
+    # Also covers what a Simulation-level test would: the runner is the one Simulation uses.
     setup = _frozen_setup()
     u0, x0 = setup.path.u.copy(), setup.path.x.copy()
     setup.run_steps(
@@ -447,7 +449,7 @@ def test_mixed_moves_follow_their_weights():
     assert setup.stats[1].accepts > 0
     # Hints: N * M / (2**L - 1) = 18 / 7 (translation, L = 3) and 18 / 3 = 6 (rotation, L = 2).
     # W = 4; translation: 4 / (1 / (18/7)) = 72/7 = 10.29; rotation: 4 / (3 / 6) = 8.
-    # The larger, rounded up: 11. (Phase 6's sum of hints would give ceil(8.57) = 9.)
+    # The larger, rounded up: 11. (Summing the hints would give ceil(8.57) = 9.)
     assert setup.steps_per_sweep == 11
 
 
@@ -492,3 +494,41 @@ def test_default_schedule_reproduces_the_gaussian_path():
     assert_counts_match(setup.counts[:, ATTEMPTS], weights / weights.sum())
     assert_mean_close(x, 0.0, DEFAULT_ALPHA / 2, atol=0.0)
     assert_mean_close(x[:, row] * x[:, col], cov[row, col], DEFAULT_ALPHA / 2)
+
+
+# --- performance structure ----------------------------------------------------------
+
+
+def _freevar(dispatcher, name):
+    code = dispatcher.py_func.__code__
+    return dispatcher.py_func.__closure__[code.co_freevars.index(name)].cell_contents
+
+
+def test_move_kernels_and_dispatch_are_inlined():
+    """``inline="always"`` on the compiled move kernels, the dispatch chain and
+    ``run_steps`` removes the atomic reference counting on ~25 array arguments per move
+    attempt (measured 1.2-1.6x faster); this guards against an accidental revert."""
+    moves = MoveSchedule(
+        [
+            (pigs.SingleBead("translation"), 1.0),
+            (pigs.RigidMove("translation"), 1.0),
+            (pigs.Bisection("rotation", levels=2), 1.0),
+        ]
+    )
+    run_steps = schedule_setup(*_mixed_problem(), moves).run_steps
+    inlined = {"run_steps": run_steps}
+    chain = _freevar(run_steps, "dispatch")
+    kernels = 0
+    while True:
+        inlined[f"dispatch{len(inlined)}"] = chain
+        names = chain.py_func.__code__.co_freevars
+        for name in ("kernel", "first"):
+            if name in names:
+                inlined[f"kernel{kernels}"] = _freevar(chain, name)
+                kernels += 1
+        if "previous" not in names:
+            break
+        chain = _freevar(chain, "previous")
+    assert kernels == 3
+    for name, dispatcher in inlined.items():
+        assert cast(Any, dispatcher).targetoptions.get("inline") == "always", name

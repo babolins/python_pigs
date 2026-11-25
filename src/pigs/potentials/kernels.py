@@ -1,13 +1,13 @@
 """Energy-cache strategies and ΔV kernel factories (internal).
 
 ΔV for moving particle ``p`` at slice ``s`` is ``particle_energy(new) - e_particle[s, p]``:
-``N - 1`` pair evaluations per proposal instead of the legacy ``2(N - 1)``. On acceptance
+``N - 1`` pair evaluations per proposal instead of ``2(N - 1)``. On acceptance
 the other particles' cache entries need the old pair values, which is what the strategies
-trade off. See ARCHITECTURE.md §5.3.
+trade off.
 
 All kernels take a caller-owned scratch vector ``work`` (float64, length ``d``) for the
 displacement, and ``pair_out`` (length ``N``) for the partner terms, so none of them
-allocates (IMPLEMENTATION_PLAN Phase 6 intro). A move holds one ``work`` and one
+allocates. A move holds one ``work`` and one
 ``pair_out`` per thread and reuses them across calls.
 """
 
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from pigs.path import Path
     from pigs.potentials.base import Potential
 
-#: ``"none"``: no per-particle cache (legacy behaviour, 2(N-1) evaluations per proposal).
+#: ``"none"``: no per-particle cache (2(N-1) evaluations per proposal).
 #: ``"particle"``: cache e[s, p] (memory M*N); N-1 evaluations, plus N-1 on acceptance.
 #: ``"pair"``: cache every pair term (memory M*N^2); N-1 evaluations; small N only.
 CacheStrategy = Literal["none", "particle", "pair"]
@@ -111,7 +111,7 @@ def make_energy_kernels(
     strategy: CacheStrategy = "particle",
 ) -> EnergyKernels:
     """Build the energy kernels by closing over the potential's ``@njit`` functions
-    (kernel-factory pattern, ARCHITECTURE.md §5.1).
+    (kernel-factory pattern).
 
     Strategies, for a move of particle ``p`` at slice ``s`` (``v_slice[s]`` is always
     advanced by ``dv``):
@@ -139,7 +139,7 @@ def make_energy_kernels(
     # ``particle_energy``, ``delta`` and ``commit`` are ``inline="always"``: called as
     # separate functions, each array argument costs an atomic incref/decref pair on every
     # call, which LLVM does not remove. Inlined, a move's energy evaluations compile into
-    # the move (step 7.6: open boundary 4.5x -> 1.7x of hand-written C at N = 8).
+    # the move (measured: open boundary 4.5x -> 1.7x of hand-written C at N = 8).
     tracks_particle = strategy != "none"
     uses_pair_cache = strategy == "pair"
 
@@ -323,8 +323,8 @@ def make_energy_kernels(
 def drift_exceeds(old: float, new: float, *, rtol: float = 1e-8, atol: float = 1e-10) -> bool:
     """Whether ``new`` differs from ``old`` by more than ``atol + rtol * max(|old|, |new|)``.
 
-    Absolute plus relative tolerance, so a zero energy is fine (the legacy check divided
-    by V, B8). A NaN anywhere counts as exceeding.
+    Absolute plus relative tolerance, so a zero energy is fine (a relative-only
+    check would divide by V). A NaN anywhere counts as exceeding.
     """
     return not abs(new - old) <= atol + rtol * max(abs(old), abs(new))
 

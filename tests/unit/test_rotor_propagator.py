@@ -1,4 +1,4 @@
-"""Tests for pigs.dof.rotor_propagator (IMPLEMENTATION_PLAN step 2.1)."""
+"""Tests for pigs.dof.rotor_propagator."""
 
 import math
 import time
@@ -52,11 +52,11 @@ def test_required_lmax_is_smallest_sufficient(B_tau):
 
 
 def test_required_lmax_scales_as_inverse_sqrt():
-    """required_lmax ~ sqrt(cutoff / (B tau)), not cutoff / (B tau) (legacy N1)."""
+    """required_lmax ~ sqrt(cutoff / (B tau)), not cutoff / (B tau)."""
     for B_tau in [1e-6, 1e-4, 1e-2]:
         l = required_lmax(B_tau)
         assert l == pytest.approx(math.sqrt(DEFAULT_EXPONENT_CUTOFF / B_tau), rel=0.01)
-        assert l < 0.01 * math.ceil(500 / B_tau)  # the legacy count (N1)
+        assert l < 0.01 * math.ceil(500 / B_tau)  # the linear-in-1/(B tau) count
 
 
 @pytest.mark.parametrize("B_tau", [1e-5, 1e-3, 0.1, 1.0, 20.0])
@@ -122,8 +122,8 @@ def test_composition(B_tau):
 def test_positive_everywhere(B_tau):
     """The table is finite everywhere and rho decreases monotonically with the angle.
 
-    The legacy table took ``log(abs(.))`` of a series that is pure rounding noise in the
-    tails at small B tau (N1); noise would show up here as a non-monotone table.
+    A series summed with too many terms is pure rounding noise in the tails at small B tau;
+    noise would show up here as a non-monotone table.
     """
     table = RotorPropagatorTable(1.0, [B_tau]).table[0]
     assert np.all(np.isfinite(table))
@@ -169,7 +169,8 @@ def test_large_B_tau_is_uniform():
 
 
 def test_small_B_tau_build_is_fast():
-    """B tau = 1e-5 needs lmax ~ 2000 (the legacy used 5e7): four levels build in < 1 s."""
+    """B tau = 1e-5 needs lmax ~ 2000 (a count linear in 1/(B tau) would be 5e7): four levels
+    build in < 1 s."""
     RotorPropagatorTable(1.0, [0.01], n_bins=16)  # compile outside the timing
     start = time.perf_counter()
     table = RotorPropagatorTable(1.0, 1e-5 * 2.0 ** np.arange(4)).table
@@ -177,8 +178,8 @@ def test_small_B_tau_build_is_fast():
     assert np.all(np.isfinite(table))
 
 
-def legacy_init_rot_gfn(cos_gamma, B_tau):
-    """``greens_function.f90:218-253`` for one level, with its lmax = ceil(500 / (B tau))."""
+def naive_rotor_series(cos_gamma, B_tau):
+    """The Legendre series for one level with lmax = ceil(500 / (B tau)) terms."""
     lmax = math.ceil(500.0 / B_tau)
     x = np.asarray(cos_gamma, dtype=float)
     plm1, pl = np.ones_like(x), x.copy()
@@ -190,14 +191,14 @@ def legacy_init_rot_gfn(cos_gamma, B_tau):
     return np.log(np.abs(total / (4 * math.pi)))
 
 
-def test_matches_legacy_formula_near_peak():
-    """For B tau = 0.03 the table matches the legacy series (16667 terms) to 1e-10 near the
-    peak, on the legacy grid (2000 evenly spaced points including both ends)."""
+def test_matches_naive_series_near_peak():
+    """For B tau = 0.03 the table matches the plain Legendre series (16667 terms) to 1e-10 near
+    the peak, on a grid of 2000 evenly spaced points including both ends."""
     B_tau = 0.03
     table = RotorPropagatorTable(1.0, [B_tau], n_bins=2000)
     near_peak = table.cos_gamma >= 0.5
-    legacy = legacy_init_rot_gfn(table.cos_gamma[near_peak], B_tau)
-    np.testing.assert_allclose(table.table[0, near_peak], legacy, rtol=0, atol=1e-10)
+    naive = naive_rotor_series(table.cos_gamma[near_peak], B_tau)
+    np.testing.assert_allclose(table.table[0, near_peak], naive, rtol=0, atol=1e-10)
 
 
 # ----------------------------------------------------------------- table, lookup

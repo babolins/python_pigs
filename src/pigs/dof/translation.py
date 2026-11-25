@@ -90,7 +90,7 @@ class Translation(DegreeOfFreedom):
     def build_kernels(self, grid: TimeGrid, system: System) -> DOFKernels:
         """Compile the kernels for this grid and system. Proposals are Gaussian: a
         displacement for ``sample_near``, the Brownian bridge for ``sample_bridge`` and
-        a shift for ``sample_rigid`` (as the legacy ``rigidmove_t``)."""
+        a shift for ``sample_rigid``."""
         lam = self.lam_array(system.n_particles)
         level_taus = grid.tau * 2.0 ** np.arange(grid.max_level + 1)
         sigma_table = np.sqrt(lam[:, None] * level_taus[None, :])
@@ -117,7 +117,7 @@ class Translation(DegreeOfFreedom):
 
         # ``sample_bridge``, ``log_bridge_density`` and ``log_link`` are ``inline="always"``:
         # a bisection move calls them for every midpoint, and a call that is not inlined
-        # pays an atomic incref/decref per array argument (step 7.6: 2.5x -> 1.8x of C).
+        # pays an atomic incref/decref per array argument (measured: 2.5x -> 1.8x of C).
         @njit(nogil=True, inline="always")
         def sample_bridge(
             a: np.ndarray, b: np.ndarray, sigma: float, rng: np.random.Generator, out: np.ndarray

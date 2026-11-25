@@ -23,10 +23,6 @@
     "source=${localWorkspaceFolder}/.git/config,target=${containerWorkspaceFolder}/.git/config,type=bind,readonly",
     "source=${localWorkspaceFolder}/.git/hooks,target=${containerWorkspaceFolder}/.git/hooks,type=bind,readonly",
 
-    // The original Fortran is the reference implementation: read-only so it can't be
-    // "fixed" by accident. Build it out of tree, e.g. cmake -S legacy -B build/legacy.
-    "source=${localWorkspaceFolder}/legacy,target=${containerWorkspaceFolder}/legacy,type=bind,readonly",
-
     // Claude Code login + settings survive rebuilds without touching your real home folder.
     "source=claude-config-${devcontainerId},target=/home/vscode/.claude,type=volume"
   ],

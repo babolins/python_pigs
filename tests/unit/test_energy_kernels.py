@@ -139,9 +139,20 @@ def random_moves(system: System, rng: np.random.Generator, count: int):
 _COMPILED: dict = {}
 
 
+_REPLAYS: dict = {}
+
+
+def replay_for(kernels):
+    """The replay loop of ``kernels``, compiled once per kernel set."""
+    if id(kernels) not in _REPLAYS:
+        _REPLAYS[id(kernels)] = kernels, make_replay(kernels)  # keeps kernels (the id) alive
+    return _REPLAYS[id(kernels)][1]
+
+
 def setup(kind, n, strategy: CacheStrategy = "particle", *, cutoff=math.inf, seed=0):
     """``(system, potential, EnergySetup)`` for the reference potential. The kernels are
-    compiled once per ``(kind, strategy, cutoff)``, which keeps the suite fast."""
+    stateless (all mutable state lives in the returned ``EnergySetup``), so they are compiled
+    once per ``(kind, strategy, cutoff)``, which keeps the suite fast."""
     system = make_system(kind, n)
     key = kind, strategy, cutoff
     if key not in _COMPILED:
@@ -155,7 +166,7 @@ def setup(kind, n, strategy: CacheStrategy = "particle", *, cutoff=math.inf, see
     )
 
 
-# ----------------------------------------------------------------- step 3.2: energies
+# ----------------------------------------------------------------- energies
 
 
 @pytest.mark.parametrize("cutoff", [math.inf, 1.5])
@@ -245,7 +256,7 @@ def test_potentials_without_a_term(kind, which):
         assert st.cache.v_slice[s] == pytest.approx(v_one.sum() + pairs.sum() / 2, abs=1e-12)
 
 
-# ------------------------------------------------------- step 3.3: strategies and commit
+# ------------------------------------------------------- strategies and commit
 
 
 def make_replay(kernels):
@@ -279,7 +290,7 @@ def run_moves(system, st, params, count, *, accept_prob, seed):
         xs = system.translation.boundary.wrapped(xs)
     accept = rng.uniform(size=count) < accept_prob
     dvs = np.empty(count)
-    replay = make_replay(st.kernels)
+    replay = replay_for(st.kernels)
     replay(
         st.path.x, st.path.u, st.species, params, st.cache, st.pair_out, st.work,
         ss, ps, xs, us, accept, dvs,
@@ -302,12 +313,10 @@ def test_cache_strategies_agree(kind):
     """After 10^4 random accepted and rejected single-particle updates, "none", "particle" and
     "pair" give identical ΔV sequences (to 1e-12) and identical caches and paths, and all
     match a brute-force evaluation of the final path."""
-    n, cutoff = 6, 1.5
-    system = make_system(kind, n)
-    potential = Potential(one_body, pair, make_params(), cutoff=cutoff)
+    cutoff = 1.5
     results = {}
     for strategy in STRATEGIES:
-        st = energy_setup(system, GRID, potential, strategy, seed=3)
+        system, potential, st = setup(kind, 6, strategy, cutoff=cutoff, seed=3)
         dvs = run_moves(system, st, potential.params, 10_000, accept_prob=0.5, seed=4)
         results[strategy] = (dvs, st)
         assert_cache_matches_brute_force(system, st, potential.params, cutoff)
@@ -334,9 +343,7 @@ def test_cache_strategies_agree(kind):
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_commit_keeps_cache_consistent(strategy):
     """After 10^5 commits, recompute() reports a drift below 1e-10."""
-    system = make_system("periodic", 8)
-    potential = Potential(one_body, pair, make_params())
-    st = energy_setup(system, GRID, potential, strategy, seed=5)
+    system, potential, st = setup("periodic", 8, strategy, seed=5)
     run_moves(system, st, potential.params, 100_000, accept_prob=1.0, seed=6)
     drift = st.kernels.recompute(st.path.x, st.path.u, st.species, potential.params, st.cache)
     assert drift < 1e-10
@@ -392,8 +399,7 @@ def test_commit_with_aliased_proposal(strategy):
 
 
 def test_drift_tolerance_handles_zero_energy():
-    """drift_exceeds uses absolute plus relative tolerance, so V = 0 does not give NaN
-    (legacy B8)."""
+    """drift_exceeds uses absolute plus relative tolerance, so V = 0 does not give NaN."""
     assert not drift_exceeds(0.0, 0.0)
     assert not drift_exceeds(0.0, 1e-12)
     assert drift_exceeds(0.0, 1e-9)
@@ -507,13 +513,11 @@ def custom_slice_energy(x_s, u_s, species, params, e_out):  # compiled test kern
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_custom_potential_runs_through_every_strategy(strategy):
     """A CustomPotential equal to the Potential gives the same ΔV sequence and cache."""
-    system = make_system("open", 5)
-    params = make_params()
+    system, reference, st_ref = setup("open", 5, strategy, seed=7)
+    params = reference.params
     custom = CustomPotential(custom_particle_energy, custom_slice_energy, params)
-    reference = Potential(one_body, pair, params)
     runs = []
-    for potential in (custom, reference):
-        st = energy_setup(system, GRID, potential, strategy, seed=7)
+    for st in (energy_setup(system, GRID, custom, strategy, seed=7), st_ref):
         dvs = run_moves(system, st, params, 2_000, accept_prob=0.5, seed=8)
         runs.append((dvs, st))
     np.testing.assert_allclose(runs[0][0], runs[1][0], atol=1e-12, rtol=0)

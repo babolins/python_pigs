@@ -1,8 +1,8 @@
-"""Smoke tests for the Numba closure-factory pattern (ARCHITECTURE.md §5.1).
+"""Smoke tests for the Numba closure-factory pattern.
 
 A factory runs once in Python and returns a new ``@njit`` kernel that closes over the
 user's ``@njit`` functions; parameters are passed at run time, so changing them must not
-recompile. IMPLEMENTATION_PLAN step 0.2.
+recompile.
 """
 
 import re
@@ -95,7 +95,7 @@ def test_changing_params_does_not_recompile(x):
 
 
 def test_tuple_params_do_not_recompile(x):
-    """``params`` may be a tuple of arrays (ARCHITECTURE.md §5.1)."""
+    """``params`` may be a tuple of arrays."""
     kernel = make_total_energy(tuple_one_body, tuple_pair)
     w = np.array([1.0, 2.0, 3.0])
     first = kernel(x, (w, np.array([1.0])))
@@ -121,8 +121,8 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "pigs"
 
 def test_library_does_not_use_the_numba_disk_cache():
     """Numba's ``cache=True`` is invalidated only when the defining file changes, not when a
-    function it calls from another module does, so it can run stale machine code
-    (ARCHITECTURE.md §2). The library therefore never uses it."""
+    function it calls from another module does, so it can run stale machine code.
+    The library therefore never uses it."""
     offenders = [
         f"{path.relative_to(SRC)}:{n}"
         for path in sorted(SRC.rglob("*.py"))

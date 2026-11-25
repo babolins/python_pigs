@@ -1,4 +1,4 @@
-"""Tests for pigs.path.Path and PathView (IMPLEMENTATION_PLAN step 1.6)."""
+"""Tests for pigs.path.Path and PathView."""
 
 import math
 

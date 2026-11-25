@@ -33,7 +33,7 @@ def test_public_api_exports_rng_helpers():
 
 
 def test_seeding_follows_seed_sequence_spawn_keys():
-    """The documented derivation (ARCHITECTURE.md §8): SeedSequence(seed, spawn_key=(k,))."""
+    """The documented derivation: SeedSequence(seed, spawn_key=(k,))."""
     expected = np.random.PCG64DXSM(np.random.SeedSequence(2026, spawn_key=(3,)))
     assert np.array_equal(head(default_rng(2026, replica=3)), expected.random_raw(8))
     expected = np.random.PCG64DXSM(np.random.SeedSequence(2026))
@@ -57,7 +57,7 @@ def test_replicas_are_independent_streams(bit_generator):
 
 
 def test_seed_zero_is_a_valid_seed():
-    """Edge case: 0 is an ordinary seed, not a sentinel for "unseeded" (legacy B2)."""
+    """Edge case: 0 is an ordinary seed, not a sentinel for "unseeded"."""
     assert np.array_equal(head(default_rng(0)), head(default_rng(0)))
     assert not np.array_equal(head(default_rng(0)), head(default_rng(1)))
     assert np.array_equal(head(default_rng(0, replica=0)), head(default_rng(0, replica=0)))
@@ -175,7 +175,7 @@ def test_user_bit_generators_work_in_numba(bit_generator):
     draws = _draw(np.random.Generator(bit_generator(12345)), n, high)
     uniform, normal, ints = draws.T
 
-    # Ranges: random() is half-open [0, 1) (ARCHITECTURE.md §8); integers() excludes high.
+    # Ranges: random() is half-open [0, 1); integers() excludes high.
     assert np.all((uniform >= 0.0) & (uniform < 1.0))
     assert np.all(np.isfinite(normal))
     assert np.array_equal(ints, np.round(ints))

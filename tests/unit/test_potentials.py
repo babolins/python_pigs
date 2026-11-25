@@ -1,4 +1,4 @@
-"""Tests for the potential containers and composition (IMPLEMENTATION_PLAN step 3.1)."""
+"""Tests for the potential containers and composition."""
 
 import numpy as np
 import pytest

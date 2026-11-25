@@ -103,7 +103,7 @@ def test_longer_row_is_fine():
 
 
 def test_counts_are_python_ints():
-    arr = np.array([5, 3, 1], dtype=np.int64)
+    arr = np.array([5, 3, 1, 0], dtype=np.int64)
     stats = MoveStats("m", counts=arr)
     assert type(stats.attempts) is int
     assert type(stats.accepts) is int
@@ -150,6 +150,7 @@ def test_to_dict_is_plain_data_with_documented_keys():
         "attempts",
         "accepts",
         "negative_weights",
+        "coarse_dominated",
         "acceptance",
         "stage_attempts",
         "stage_accepts",
@@ -181,7 +182,7 @@ def test_round_trip():
 
 @pytest.mark.parametrize("big", [2**31 + 1, 2**32 + 5, 2**40 + 3, 2**62 - 1])
 def test_large_counts_survive_round_trip(big):
-    """Counts beyond 32 bits do not overflow (legacy B4: the Fortran counters did)."""
+    """Counts beyond 32 bits do not overflow (a 32-bit counter would)."""
     arr = np.zeros(counter_width(2), dtype=np.int64)
     arr[ATTEMPTS] = big
     arr[ACCEPTS] = big - 1

@@ -1,6 +1,6 @@
-"""Tests for ``jackknife`` and ``combine_replicas`` (IMPLEMENTATION_PLAN step 9.1).
+"""Tests for ``jackknife`` and ``combine_replicas``.
 
-Statistical assertions follow §0.2: fixed seeds, alpha = 1e-4 per family (Holm across the
+Statistical assertions use fixed seeds, alpha = 1e-4 per family (Holm across the
 assertions of one test), and independent replicas along an extra array axis so that many
 replicas cost one vectorised estimator call.
 """

@@ -1,4 +1,4 @@
-"""Tests for the trial wavefunction containers and composition (Phase 4, team A).
+"""Tests for the trial wavefunction containers and composition.
 
 The combined kernels are called directly on hand-written terms whose values are chosen so
 that each term's contribution can be told apart.

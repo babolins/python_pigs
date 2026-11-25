@@ -1,4 +1,4 @@
-"""Tests for the exact reference solutions (IMPLEMENTATION_PLAN §0.3, step 0.4).
+"""Tests for the exact reference solutions.
 
 Units: hbar = 1 and lambda = hbar^2 / 2m, so the harmonic oscillator V = k x^2 / 2 has
 omega = sqrt(2 lambda k).
@@ -470,7 +470,7 @@ def test_ar1_series_is_stationary_with_unit_variance(rng):
     assert abs(lag1.mean() - rho) < z * lag1.std() / np.sqrt(lag1.size)
 
 
-# ------------------------------------------------------ product grids (step 11.1)
+# ------------------------------------------------------ product grids
 
 
 def oscillator_rotor_tm(
@@ -606,7 +606,7 @@ def test_rotor_product_factorises_without_coupling():
 @pytest.mark.parametrize(
     ("action", "n_slices", "expected"),
     [
-        # Values from the dense np.kron kernel, before step 11.1.
+        # Values from the dense np.kron kernel, before the product-grid kernel.
         (
             EXTRAPOLATED,
             17,
@@ -664,7 +664,7 @@ def test_product_grid_rejects_unconverged_grids():
 
 
 def test_four_rotor_reference_is_fast():
-    """The step 11.3 reference size: 4 coupled rotors at B tau = 1/8 (34^4 ≈ 1.3e6 states),
+    """A larger reference size: 4 coupled rotors at B tau = 1/8 (34^4 ≈ 1.3e6 states),
     energy and the centre marginal within a few seconds."""
     alpha = [[0, 0.6, -0.4, 0.3], [0, 0, 0.5, -0.2], [0, 0, 0, 0.4], [0, 0, 0, 0]]
     start = time.perf_counter()

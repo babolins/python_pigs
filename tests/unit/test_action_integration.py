@@ -1,6 +1,6 @@
-"""Actions with the energy cache, and against the test reference (Phase 5, team D).
+"""Actions with the energy cache, and against the test reference.
 
-A Phase 6 move proposes positions on a range of slices, gets the energy changes from the
+A move proposes positions on a range of slices, gets the energy changes from the
 cache kernels (``delta``), forms ``v_new`` and asks the action for the log weight ratio,
 then ``commit``s. These tests do that by hand and compare the ratio with the action
 evaluated from scratch on ``v_slice`` before and after, using the block definitions of

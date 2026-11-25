@@ -1,4 +1,4 @@
-"""Thread safety and independence of simulations (IMPLEMENTATION_PLAN step 8.7).
+"""Thread safety and independence of simulations.
 
 Every simulation is a small system of trapped rotors in a field (``helpers.replica_worker``;
 the rotor propagator tables depend on ``B``). A module-level cache keeps the live
@@ -6,8 +6,8 @@ simulations so each configuration is compiled once. ``Replica`` counts the sweep
 simulation has run, so a test can compare it with a fresh run of the same length. Tests
 that advance a simulation in lockstep with its twin say so.
 
-Compile budget: 7 simulations (the two thread replicas, replica 1, the other-parameters
-simulation B, and three that exist only for the shared-generator tests) plus two spawned
+Compile budget: 6 simulations (the two thread replicas, replica 1, the other-parameters
+simulation B, and two that exist only for the shared-generator tests) plus two spawned
 processes.
 """
 
@@ -84,7 +84,10 @@ def thread_pair() -> tuple[Replica, Replica]:
 
 @functools.cache
 def replica_one() -> Replica:
-    """Replica 1 of the same configuration; never touched by the tests that need the twins."""
+    """Replica 1 of the same configuration; never touched by the tests that need the twins.
+    The twins exist first, so this build also checks that a simulation with its own
+    generator builds without any ``UserWarning`` while others are alive."""
+    thread_pair()
     return build_replica(replica=1)
 
 
@@ -139,11 +142,12 @@ def test_no_module_level_mutable_state():
     assert not np.array_equal(b.sim.path.x, a.sim.path.x)
 
 
-def timed_sweeps(reps: list[Replica], n: int) -> float:
-    """Wall time to run ``n`` sweeps on every replica, each in its own thread."""
+def timed_steps(reps: list[Replica], n: int) -> float:
+    """Wall time for every replica to run ``n`` move attempts in one compiled call
+    (``Simulation.step``), each in its own thread."""
     t0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(reps)) as pool:
-        for f in [pool.submit(advance_in_thread, r, n) for r in reps]:
+        for f in [pool.submit(rep.sim.step, n) for rep in reps]:
             f.result()
     return time.perf_counter() - t0
 
@@ -151,18 +155,24 @@ def timed_sweeps(reps: list[Replica], n: int) -> float:
 def test_kernels_release_gil():
     """Two threads running two simulations take clearly less than twice the time of one:
     the compiled kernels release the GIL. With the GIL held the ratio would be about 2
-    (it must be < 1.6). Sampling only is timed (compilation happened at construction).
-    The twins stay in lockstep: after each single timing, the second one catches up."""
+    (it must be < 1.6). Only compiled sampling is timed: one long ``step`` call per
+    thread, because a single sweep of this small system takes ~20 us, comparable to the
+    Python wrapper around it, which holds the GIL. ``step`` does not count sweeps, so the
+    twins are restored afterwards: other tests replay them from their sweep counts."""
     a, b = thread_pair()
-    n = 20  # guessed: about 0.5 s of sampling per run
+    saved = [a.sim.get_state(), b.sim.get_state()]
+    n = 200_000  # move attempts per call: about 0.1-0.2 s of sampling
     ratios = []
-    for _ in range(3):  # guessed: best of 3 attempts, the machine is shared
-        single = timed_sweeps([a], n)
-        b.advance(n)
-        double = timed_sweeps([a, b], n)
-        ratios.append(double / single)
-        if ratios[-1] < 1.6:  # guessed
-            break
+    try:
+        for _ in range(3):  # guessed: best of 3 attempts, the machine is shared
+            single = timed_steps([a], n)
+            double = timed_steps([a, b], n)
+            ratios.append(double / single)
+            if ratios[-1] < 1.6:  # guessed
+                break
+    finally:
+        a.sim.set_state(saved[0])
+        b.sim.set_state(saved[1])
     assert min(ratios) < 1.6, f"two-thread / one-thread time ratios: {ratios}"  # guessed
 
 
@@ -198,10 +208,12 @@ def test_shared_bit_generator_warns():
 
 def test_distinct_generators_do_not_warn():
     """Simulations with their own generators build without any UserWarning while others
-    are alive (checked on every build above through ``build_replica``; here once more
-    with replica 2 next to the twins)."""
-    thread_pair()
-    build_replica(replica=2)
+    are alive: ``replica_one`` was built next to the twins with ``UserWarning`` as an
+    error, and each simulation owns a distinct bit generator."""
+    a, b = thread_pair()
+    rep = replica_one()
+    generators = {id(r.sim.rng.bit_generator) for r in (a, b, rep)}
+    assert len(generators) == 3
 
 
 def test_generator_reusable_after_first_simulation_is_gone():

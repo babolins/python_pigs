@@ -31,7 +31,7 @@ _UNIFORM_PROPOSAL_SIGMA = math.sqrt(2.0 * math.pi)
 
 @njit(nogil=True)
 def safe_acos(c: float) -> float:
-    """``acos`` with its argument clamped to [-1, 1] (legacy B5)."""
+    """``acos`` with its argument clamped to [-1, 1]."""
     if c >= 1.0:
         return 0.0
     if c <= -1.0:
@@ -45,7 +45,7 @@ def angle_between(a: np.ndarray | Vec3, b: np.ndarray | Vec3) -> float:
 
     Computed as ``atan2(|a x b|, a . b)``, which is accurate everywhere, including near 0
     and pi where ``acos(a . b)`` loses half its digits, and never returns NaN for finite
-    input (the concern of legacy B5).
+    input.
     """
     c0 = a[1] * b[2] - a[2] * b[1]
     c1 = a[2] * b[0] - a[0] * b[2]
@@ -117,7 +117,7 @@ def rotate_about_axis(
 def rotation_matrix(axis: np.ndarray | Vec3, angle: float, out: np.ndarray) -> None:
     """3x3 matrix ``R`` of the right-handed rotation by ``angle`` about the unit vector
     ``axis``, so that ``R @ v`` is the rotated ``v``. This is ``R`` itself, *not* its
-    transpose (legacy B10). ``out`` has shape ``(3, 3)``."""
+    transpose. ``out`` has shape ``(3, 3)``."""
     k0, k1, k2 = axis[0], axis[1], axis[2]
     c = math.cos(angle)
     s = math.sin(angle)
@@ -186,7 +186,7 @@ def normalized_midpoint(a: np.ndarray | Vec3, b: np.ndarray | Vec3) -> Vec3:
 
     For antipodal inputs (``a + b = 0``) the midpoint is undefined; the result is then the
     vector ``e1`` of ``perpendicular_basis(a)``. That choice is deterministic and draws no
-    random numbers (legacy B12), so the reverse density of a bridge move is reproducible.
+    random numbers, so the reverse density of a bridge move is reproducible.
     """
     s0, s1, s2 = a[0] + b[0], a[1] + b[1], a[2] + b[2]
     n = math.sqrt(s0 * s0 + s1 * s1 + s2 * s2)

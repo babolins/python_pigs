@@ -3,19 +3,19 @@
     rho(cos g; tau) = sum_l (2l + 1) / (4 pi) * P_l(cos g) * exp(-B tau l (l + 1))
 
 This is a density on the sphere (``int rho dOmega = 1``) for the angle ``g`` between the
-two orientations of one link. The table and linear interpolation in ``cos(gamma)`` follow
-the legacy code (near the peak ``ln rho ~ -(1 - cos g) / (2 B tau)`` is linear in
-``cos g``), with two fixes:
+two orientations of one link. The table and linear interpolation in ``cos(gamma)`` are
+chosen because near the peak ``ln rho ~ -(1 - cos g) / (2 B tau)`` is linear in
+``cos g``. Two details matter:
 
-- the series is truncated at ``lmax ~ sqrt(cutoff / (B tau))``, not ``cutoff / (B tau)``
-  (legacy N1, P2);
+- the series is truncated at ``lmax ~ sqrt(cutoff / (B tau))``, not ``cutoff / (B tau)``;
 - for small ``B tau`` the alternating series cancels in the tails, leaving rounding noise
-  that the legacy hid with ``log(abs(.))``. Where the series cannot be trusted, ``ln rho``
+  that ``log(abs(.))`` would hide. Where the series cannot be trusted, ``ln rho``
   comes instead from an exact integral representation (:func:`log_density_integral`)
   that has no cancellation and is evaluated in the log domain, so it stays finite even
   where ``rho`` underflows.
 
-Everything here is independent of user code, so the compiled helpers are cached on disk.
+Everything here is independent of user code, so these helpers compile once per process and are
+shared by every simulation.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def _clamped(cos_gamma: ArrayLike) -> np.ndarray:
 def required_lmax(B_tau: float, cutoff: float = DEFAULT_EXPONENT_CUTOFF) -> int:
     """Smallest ``l`` with ``B tau l (l + 1) >= cutoff``.
 
-    This grows as ``sqrt(cutoff / (B tau))``; the legacy code used ``500 / (B tau)``.
+    This grows as ``sqrt(cutoff / (B tau))``, not as ``cutoff / (B tau)``.
     Raises ``ValueError`` unless ``B_tau`` and ``cutoff`` are finite and positive.
     """
     B_tau = _check_B_tau(B_tau)

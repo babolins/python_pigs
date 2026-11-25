@@ -1,4 +1,4 @@
-"""Trial wavefunction containers. See ARCHITECTURE.md §6.3.
+"""Trial wavefunction containers.
 
 A :class:`TrialWavefunction` is a Jastrow form with one- and two-body terms,
 ``ln Psi = sum_i f(x_i, u_i) + sum_{i<j} w(dr_ij, u_i, u_j)``. It mirrors
@@ -27,7 +27,7 @@ zeroed, so composed terms chain without temporaries; a single term may also assi
 
 The library builds the compiled ``log_ratio`` and ``kinetic_local`` kernels from these
 (:func:`pigs.trial.kernels.make_trial_kernels`), adds the potential at the end slice to
-form the local energy, and owns the mixed-estimator convention (legacy A5).
+form the local energy, and owns the mixed-estimator convention.
 :class:`CustomTrial` supplies those two kernels directly, for trial wavefunctions that
 are not one- plus two-body.
 """
@@ -251,6 +251,8 @@ class TrialWavefunction:
     validator
         Optional ``validator(system)`` that raises if the term does not fit the system.
 
+    Notes
+    -----
     ``A * B`` multiplies two trial wavefunctions (adds their ``ln Psi``); as for
     :class:`~pigs.potentials.base.Potential`, the product's ``params`` is the flat tuple
     of each term's ``params``. ``TrialWavefunction()`` has no terms and ``Psi = 1``.
@@ -332,12 +334,14 @@ class TrialWavefunction:
         """Check the trial against ``system``; raises ``ValueError`` (or whatever a term's
         validator raises).
 
-        With a translational DOF, every pair term needs ``cutoff <= L_min / 2``, so under
-        :class:`~pigs.boundary.PeriodicBox` an unbounded one is rejected. Then each term's
-        own validator runs.
+        Each term's own validator runs first (so its specific message wins). Then, with a
+        translational DOF, every pair term needs ``cutoff <= L_min / 2``, so under
+        :class:`~pigs.boundary.PeriodicBox` an unbounded one is rejected.
         """
         for k, t in enumerate(self.terms):
             label = f"trial term {k}" + (f" ({t.name!r})" if t.name else "")
+            if t.validator is not None:
+                t.validator(system)
             if system.translation is not None and t.pair is not None:
                 half = system.translation.boundary.min_periodic_length / 2
                 if t.cutoff > half:
@@ -345,8 +349,6 @@ class TrialWavefunction:
                         f"{label}: pair term has cutoff {t.cutoff} > L_min/2 = {half}; "
                         "give it a cutoff <= L_min/2"
                     )
-            if t.validator is not None:
-                t.validator(system)
 
 
 class ConstantTrial(TrialWavefunction):

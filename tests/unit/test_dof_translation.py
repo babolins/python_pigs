@@ -1,4 +1,4 @@
-"""Tests for pigs.dof.Translation kernels (IMPLEMENTATION_PLAN step 2.2).
+"""Tests for pigs.dof.Translation kernels.
 
 The DOF-independent contracts (symmetry of ``sample_near``, consistency of the bridge
 sampler and density, rigid invariance) are in test_dof_contracts.py.
@@ -97,7 +97,7 @@ def test_link_sigma_per_particle(open2):
 def test_end_proposal_from_neighbour_is_the_free_link(boundary, rng):
     """sample_near centred on a neighbour, with sigma = link_sigma(p, k), draws exactly
     from the free link: log_near_density - log_link is the same for every x, so the free
-    part of a path-end move cancels (bisection level 0, ARCHITECTURE.md §6.4).
+    part of a path-end move cancels (bisection level 0).
 
     Under periodic boundaries this holds while sigma << L (here L = 20). For sigma
     comparable to L the proposal density correctly includes periodic images that the
@@ -220,7 +220,7 @@ def test_sample_near_is_gaussian_displacement(open2, rng):
 
 
 def test_sample_rigid_is_gaussian_shift(open2, rng):
-    """Rigid shifts are N(0, sigma^2) per component, as in the legacy rigidmove_t."""
+    """Rigid shifts are N(0, sigma^2) per component."""
     _, kernels = open2
     sigma = 0.25
     shifts = rigid_sampler(kernels, 2)(sigma, rng, 30_000)

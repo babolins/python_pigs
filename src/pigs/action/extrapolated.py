@@ -13,7 +13,7 @@ The coefficients sum to 1, so ``exp(-tau a)`` factors out exactly:
 ``ln w = -tau a + ln(64/45 - 4/9 e^x + 1/45 e^y)`` with ``x = tau (a - b)`` and
 ``y = tau (a - c)``. The second term depends only on energy differences within the block,
 and its sign alone decides whether ``w > 0``. Evaluating it this way, with the largest
-exponential factored out, never overflows; the legacy code's direct form gave NaN once
+exponential factored out, never overflows; the direct form gives NaN once
 slice energies reached about 2e4 at tau = 0.01.
 
 Requires ``(M - 1) % 8 == 0``: diagonal observables are only physical at block boundaries
@@ -23,6 +23,7 @@ propagators), so the centre slice must be a block boundary.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -42,6 +43,7 @@ NegativePolicy = Literal["reject", "raise"]
 BLOCK_LINKS = 4
 #: Extrapolation coefficients for steps (tau, 2 tau, 4 tau).
 COEFFICIENTS = (64.0 / 45.0, -4.0 / 9.0, 1.0 / 45.0)
+LN_64 = math.log(64.0)
 
 
 @njit(nogil=True)
@@ -85,6 +87,15 @@ def block_log_weight(v: NDArray[np.float64], i: int, tau: float) -> tuple[float,
     return -tau * a + ln_f, True
 
 
+@njit(nogil=True)
+def block_coarse_dominated(v: NDArray[np.float64], i: int, tau: float) -> bool:
+    """Whether the block of slices ``i..i+4`` of ``v`` is coarse-dominated: its coarsest
+    term exceeds its finest, ``1/45 e^{-tau c} > 64/45 e^{-tau a}``, i.e.
+    ``tau (a - c) > ln 64``. Compiled (``@njit``)."""
+    _, _, a_minus_c = _differences(v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4])
+    return tau * a_minus_c > LN_64
+
+
 class ExtrapolatedAction(Action):
     """6th-order extrapolated action.
 
@@ -94,13 +105,24 @@ class ExtrapolatedAction(Action):
         What to do when a proposed configuration has a negative weight. ``"reject"`` (the
         default) rejects the move: ``log_ratio_full`` returns ``ok = False``. ``"raise"``
         raises ``RuntimeError``. A negative weight for the *current* configuration always
-        raises ``RuntimeError``, with the block's slices in the message (legacy B7).
+        raises ``RuntimeError``, with the block's slices in the message.
 
         ``"reject"`` samples ``max(w, 0)``: an approximation that is negligible at
         moderate time steps, where well-formed proposals are almost never negative. The
         fraction of negative weights is always reported in the move statistics; a
         fraction that is more than a rare event means the time step is too large for
         this action at these parameters.
+
+    Notes
+    -----
+    Limitation: the coarsest term of the block weight sees only the block's end slices
+    (``c = 2 (V0 + V4)``), so with a steep repulsive core (or hard spheres) interior beads
+    of a block can overlap while the end slices do not, and the action is then invalid.
+    A block is *coarse-dominated* when ``tau (a - c) > ln 64``, i.e. the coarsest term
+    exceeds the finest. The ``coarse_dominated`` move statistic counts the accepted
+    proposals that leave such a block among the blocks they changed; any nonzero count
+    means biased results, and ``Simulation`` warns when it exceeds 1e-3 of the accepts in
+    a block. Use ``PrimitiveAction`` or a smaller tau for such potentials.
 
     Raises
     ------
@@ -175,4 +197,22 @@ class ExtrapolatedAction(Action):
                 total += -tau * da + (ln_new - ln_old)
             return total, True
 
-        return ActionKernels(make_log_ratio_coarse(grid.tau, grid.n_slices), log_ratio_full)
+        @njit(nogil=True)
+        def coarse_dominated(
+            v_old: NDArray[np.float64], v_new: NDArray[np.float64], s0: int, s1: int
+        ) -> bool:
+            for b in range(max(0, (s0 - 1) // 4), min(n_blocks - 1, s1 // 4) + 1):
+                i = 4 * b
+                e0 = v_new[i] if s0 <= i <= s1 else v_old[i]
+                e1 = v_new[i + 1] if s0 <= i + 1 <= s1 else v_old[i + 1]
+                e2 = v_new[i + 2] if s0 <= i + 2 <= s1 else v_old[i + 2]
+                e3 = v_new[i + 3] if s0 <= i + 3 <= s1 else v_old[i + 3]
+                e4 = v_new[i + 4] if s0 <= i + 4 <= s1 else v_old[i + 4]
+                _, _, a_minus_c = _differences(e0, e1, e2, e3, e4)
+                if tau * a_minus_c > LN_64:
+                    return True
+            return False
+
+        return ActionKernels(
+            make_log_ratio_coarse(grid.tau, grid.n_slices), log_ratio_full, coarse_dominated
+        )

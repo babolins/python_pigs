@@ -6,7 +6,7 @@ one coordinate difference ``d`` in dimension ``a``, and ``wrap(x)`` (in place). 
 for every boundary. Every geometric quantity in the library (pair potentials,
 free-particle links, bridge midpoints, observables) goes through one of the two, so user
 code never handles periodicity. Hot kernels use ``min_image`` component by component, so
-they need no scratch vector (a heap allocation in Numba). See ARCHITECTURE.md §4.4.
+they need no scratch vector (a heap allocation in Numba).
 
 For Python-side code (initial conditions, observables), :meth:`Boundary.displacement` and
 :meth:`Boundary.wrapped` apply the same compiled kernels to arrays of coordinates,
@@ -69,7 +69,7 @@ def _compile(min_image: Callable, wrap: Callable, ndim: int) -> _Compiled:
 
 
 #: Guards the per-instance kernel memo. Compiled kernels are immutable, so once built
-#: they are shared freely, including between threads (ARCHITECTURE.md §9).
+#: they are shared freely, including between threads.
 _COMPILE_LOCK = threading.Lock()
 
 
@@ -228,8 +228,8 @@ class PeriodicBox(Boundary):
     Parameters
     ----------
     lengths
-        Box length per dimension (a scalar applies to all of them). Each must be > 0
-        (legacy B9); ``inf`` makes that dimension open, which gives slab or wire
+        Box length per dimension (a scalar applies to all of them). Each must be > 0;
+        ``inf`` makes that dimension open, which gives slab or wire
         geometries.
     """
 

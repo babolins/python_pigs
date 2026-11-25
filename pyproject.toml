@@ -14,6 +14,7 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
     "numba>=0.59",
+    "scipy>=1.15",  # sph_harm_y; pigs.analysis (feynman_spectrum); also exact references in tests
 ]
 
 [dependency-groups]
@@ -21,8 +22,12 @@ dev = [
     "pyright[nodejs]>=1.1.414",
     "pytest>=8",
     "ruff>=0.17.6",
-    "scipy>=1.11",  # reference solutions (exact diagonalisation) in physics tests
     "scipy-stubs>=1.15.3.0",
+]
+docs = [
+    "furo>=2025.12.19",
+    "myst-parser>=4.0.1",
+    "sphinx>=8.1.3",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -39,6 +44,8 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+# Temporary: legacy/ was removed from git but is still a read-only bind mount in the dev
+# container. Delete this line once the mount and the host folder are gone.
 extend-exclude = ["legacy"]
 
 [tool.ruff.lint]
@@ -62,7 +69,7 @@ allowed-confusables = ["–", "−", "×"]
 known-first-party = ["pigs", "helpers"]
 
 [tool.pyright]
-include = ["src", "tests", "examples"]
+include = ["src", "tests", "examples", "benchmarks"]
 pythonVersion = "3.10"
 venvPath = "."
 venv = ".venv"
@@ -74,4 +81,5 @@ executionEnvironments = [
     # The environment root is on the import path, so the shared helpers import as `helpers`.
     { root = "tests" },
     { root = "examples" },
+    { root = "benchmarks" },
 ]

@@ -1,7 +1,7 @@
 """pigs: Path Integral Ground State Monte Carlo for particles with translational and
 rotational degrees of freedom.
 
-See ARCHITECTURE.md in the repository root for the design. Everything re-exported here is
+Everything re-exported here is
 public API; anything else (in particular ``pigs._kernels``) is internal.
 """
 
@@ -19,6 +19,8 @@ from pigs.observables import (
     PairCorrelation,
     Polarization,
     RadialDensity,
+    RotationalPairCorrelation,
+    RotationalStructureFactor,
 )
 from pigs.path import Path, PathView, TimeGrid
 from pigs.potentials import (
@@ -39,6 +41,7 @@ from pigs.trial import (
     ExponentialTrial,
     FieldAlignedRotorTrial,
     GaussianTrial,
+    PairGaussianTrial,
     TrialWavefunction,
 )
 
@@ -69,6 +72,7 @@ __all__ = [
     "OpenBoundary",
     "OrientationHistogram",
     "PairCorrelation",
+    "PairGaussianTrial",
     "Path",
     "PathView",
     "PeriodicBox",
@@ -78,6 +82,8 @@ __all__ = [
     "QuarticTrap",
     "RadialDensity",
     "RigidMove",
+    "RotationalPairCorrelation",
+    "RotationalStructureFactor",
     "Simulation",
     "SingleBead",
     "System",

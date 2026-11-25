@@ -9,9 +9,9 @@ ARG DEBIAN_FRONTEND=noninteractive
 # expired signing keys, which makes apt-get update fail. We don't need them.
 RUN grep -rl yarnpkg /etc/apt/sources.list.d/ 2>/dev/null | xargs -r rm -f \
  && apt-get update && apt-get install -y --no-install-recommends \
-      gfortran build-essential cmake ninja-build pkg-config \
+      build-essential ninja-build pkg-config \
       clangd clang-format clang-tidy gdb ccache \
-      libopenblas-dev liblapack-dev libhdf5-dev \
+      libopenblas-dev liblapack-dev \
       iptables ipset bind9-dnsutils curl \
     && rm -rf /var/lib/apt/lists/*
 

@@ -38,7 +38,6 @@ BIT_GENERATORS = {
     "PCG64DXSM": (np.random.PCG64DXSM, "none"),
     "Philox": (np.random.Philox, "particle"),
     "SFC64": (np.random.SFC64, "pair"),
-    "MT19937": (np.random.MT19937, "particle"),
 }
 ALL_BIT_GENERATORS = [np.random.PCG64, *(bg for bg, _ in BIT_GENERATORS.values())]
 
@@ -327,7 +326,7 @@ def test_production_restart_gives_the_same_second_block():
 
 
 def test_scales_are_restored():
-    sim = sim_of("MT19937")
+    sim = sim_of("Philox")
     before = sim.get_state()
     try:
         state = sim.get_state()

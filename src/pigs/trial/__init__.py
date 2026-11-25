@@ -1,8 +1,13 @@
-"""Trial wavefunctions (they act only at the two path ends). See ARCHITECTURE.md §6.3."""
+"""Trial wavefunctions (they act only at the two path ends)."""
 
 from pigs.trial.base import ConstantTrial, CustomTrial, TrialWavefunction
 from pigs.trial.kernels import TrialKernels, make_trial_kernels
-from pigs.trial.library import ExponentialTrial, FieldAlignedRotorTrial, GaussianTrial
+from pigs.trial.library import (
+    ExponentialTrial,
+    FieldAlignedRotorTrial,
+    GaussianTrial,
+    PairGaussianTrial,
+)
 
 __all__ = [
     "ConstantTrial",
@@ -10,6 +15,7 @@ __all__ = [
     "ExponentialTrial",
     "FieldAlignedRotorTrial",
     "GaussianTrial",
+    "PairGaussianTrial",
     "TrialKernels",
     "TrialWavefunction",
     "make_trial_kernels",

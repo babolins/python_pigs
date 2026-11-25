@@ -150,7 +150,7 @@ def tensor_one_body(
 
 
 class HarmonicTrap(Potential):
-    """Isotropic harmonic trap ``V = k |x - center|^2 / 2`` (legacy ``k = m omega^2``).
+    """Isotropic harmonic trap ``V = k |x - center|^2 / 2``.
 
     ``center`` defaults to the origin; if given, its length must equal the dimension.
     Rejected (``ValueError`` from :meth:`validate`) under any periodic dimension: a
@@ -225,9 +225,9 @@ class DipoleDipole(Potential):
     ``V = C/(4 pi) * (ui.uj - 3 (ui.rhat)(uj.rhat)) / r^3``.
 
     The displacement of ``d`` spatial dimensions is embedded in the first ``d`` of the 3
-    components of the dipoles (so 2D positions with 3D dipoles work, as in the legacy
-    ``polarized_trapped_dipoles``). At ``r = 0`` the value is ``+inf`` (never NaN), so a
-    coincident pair is always rejected by a Metropolis test.
+    components of the dipoles (so 2D positions with 3D dipoles work).
+    At ``r = 0`` the value is ``+inf`` (never NaN), so a coincident pair is always rejected
+    by a Metropolis test.
 
     Under a periodic box :meth:`validate` raises: the interaction is long-ranged, and
     moving dipoles under periodic boundaries are not supported (silent truncation is not
@@ -265,10 +265,10 @@ class CouplingTensor(Potential):
     """Orientational couplings through a precomputed tensor:
     ``V = sum_{i<j} u_i^T S_ij u_j + sum_i u_i^T S_ii u_i``.
 
-    Covers lattice-pinned rotor models with precomputed lattice sums (the legacy
-    ``triangular_lattice`` problem). ``tensor`` has shape ``(N, N, 3, 3)`` with
-    ``S_ij = S_ji^T``. Positions are ignored, so translation is normally frozen. The
-    lattice sums are in the tensor, so the pair term is declared ``images="included"``.
+    Covers lattice-pinned rotor models with precomputed lattice sums.
+    ``tensor`` has shape ``(N, N, 3, 3)`` with ``S_ij = S_ji^T``. Positions are ignored, so
+    translation is normally frozen. The lattice sums are in the tensor, so the pair term is
+    declared ``images="included"``.
     """
 
     def __init__(self, tensor: ArrayLike) -> None:

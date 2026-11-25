@@ -12,6 +12,7 @@ import numpy as np
 from pigs.moves.base import (
     ACCEPTS,
     ATTEMPTS,
+    COARSE_DOMINATED,
     NEGATIVE_WEIGHTS,
     Move,
     MoveContext,
@@ -33,12 +34,14 @@ class SingleBead(Move):
        into the scratch buffer of the DOF (``x_new`` or ``u_new``). The proposal is
        symmetric (DOF contract 1), so there is no transition term.
     3. ``log_A`` is the sum of
+
        - the change of ``log_link(·, ·, p, 0)`` over the links ``(s-1, s)`` and
          ``(s, s+1)`` that exist;
        - the action term: ``dv = energy.delta(...)``, ``v_new[s] = v_slice[s] + dv`` and
          ``(dlogw, ok) = action.log_ratio_full(v_slice, v_new, s, s)``;
        - at ``s == 0`` or ``s == M - 1``, the trial ratio ``trial.log_ratio`` on that
          slice.
+
     4. If ``ok`` is ``False``, count a negative weight and reject without drawing.
        Otherwise accept if ``log(rng.random()) < log_A``, and then ``energy.commit``.
 
@@ -50,10 +53,13 @@ class SingleBead(Move):
         sample_near, bridge_sigma, log_link = dof.sample_near, dof.bridge_sigma, dof.log_link
         delta, commit = energy.delta, energy.commit
         log_ratio_full, log_ratio = context.action.log_ratio_full, trial.log_ratio
+        coarse_dominated = context.action.coarse_dominated
         dof_index = context.dof_index
         n_slices = context.grid.n_slices
 
-        @nb.njit(nogil=True)
+        # Inlined into the schedule's dispatch: a call boundary costs an atomic incref/decref
+        # on every array argument, i.e. on every move attempt.
+        @nb.njit(nogil=True, inline="always")
         def kernel(state: Any, scratch: Any, rng: Any, scale: float, counts: Any) -> None:
             counts[ATTEMPTS] += 1
             x, u, cache = state.x, state.u, state.cache
@@ -97,6 +103,8 @@ class SingleBead(Move):
                     cache, dv, scratch.pair_out, scratch.work,
                 )  # fmt: skip
                 counts[ACCEPTS] += 1
+                if coarse_dominated(cache.v_slice, scratch.v_new, s, s):
+                    counts[COARSE_DOMINATED] += 1
 
         return kernel
 

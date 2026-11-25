@@ -8,8 +8,8 @@ imported, so this runs as a separate process (see tests/unit/test_allocations.py
 It prints a JSON object ``{"<case>.<kernel>": allocations per call}``, with the DOF cases
 one energy case per cache strategy (``particle_energy``, ``delta``, ``commit``), and the
 ``log_ratio`` kernel of the built-in and a one- plus two-body trial, and the
-``log_ratio_coarse`` and ``log_ratio_full`` kernels of both actions, and the move kernels
-(SingleBead, Bisection and RigidMove; see :func:`move_cases`). Each kernel is
+``log_ratio_coarse``, ``log_ratio_full`` and ``coarse_dominated`` kernels of both actions,
+and the move kernels (SingleBead, Bisection and RigidMove; see :func:`move_cases`). Each kernel is
 called in a compiled loop of two different lengths; the difference in allocation counts,
 divided by the difference in length, cancels any one-off allocations in the loop itself.
 """
@@ -313,6 +313,7 @@ def action_cases() -> dict:
     for label, action in [("primitive", PrimitiveAction()), ("extrapolated", ExtrapolatedAction())]:
         kernels = action.build_kernels(grid)
         log_ratio_coarse, log_ratio_full = kernels.log_ratio_coarse, kernels.log_ratio_full
+        coarse_dominated = kernels.coarse_dominated
 
         @njit(nogil=True)
         def coarse(v_old, v_new, count, log_ratio_coarse=log_ratio_coarse):
@@ -330,6 +331,15 @@ def action_cases() -> dict:
                     total += ratio
             return total
 
+        @njit(nogil=True)
+        def dominated(v_old, v_new, count, coarse_dominated=coarse_dominated):
+            total = 0
+            for _ in range(count):
+                if coarse_dominated(v_old, v_new, 3, 11):
+                    total += 1
+            return total
+
+        result[f"action-{label}.coarse_dominated"] = count_per_call(dominated, v_old, v_new)
         result[f"action-{label}.log_ratio_coarse"] = count_per_call(coarse, v_old, v_new)
         result[f"action-{label}.log_ratio_full"] = count_per_call(full, v_old, v_new)
     return result
@@ -337,15 +347,15 @@ def action_cases() -> dict:
 
 def move_cases() -> dict:
     """Allocations per call of the move kernels on 3 interacting particles with
-    translation and rotation, M = 9: SingleBead for 2 DOFs x 2 actions, and Bisection
-    (levels 2) and RigidMove for 2 DOFs with the extrapolated action."""
+    translation and rotation, M = 9: SingleBead, Bisection (levels 2) and RigidMove for 2 DOFs,
+    all with the extrapolated action. The primitive action's kernels are measured in
+    :func:`action_cases`; the move kernels do not depend on which action they call."""
     system = System(3, translation=Translation(3, 0.5), rotation=LinearRotor(1.0))
     potential = HarmonicTrap(1.0) + DipoleDipole(1.0)
     trial = GaussianTrial(0.3) * FieldAlignedRotorTrial(0.5)
     rng = np.random.Generator(np.random.PCG64DXSM(4))
     cases = []
     for dof in ("translation", "rotation"):
-        cases.append((f"singlebead-{dof}-primitive", PrimitiveAction(), SingleBead(dof)))
         cases.append((f"singlebead-{dof}-extrapolated", ExtrapolatedAction(), SingleBead(dof)))
         cases.append((f"bisection-{dof}-extrapolated", ExtrapolatedAction(), Bisection(dof, 2)))
         cases.append((f"rigid-{dof}-extrapolated", ExtrapolatedAction(), RigidMove(dof, 0.1)))

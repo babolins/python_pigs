@@ -1,4 +1,4 @@
-"""Error estimation for correlated Monte Carlo time series (ARCH §6.7, LR A9).
+"""Error estimation for correlated Monte Carlo time series.
 
 Every function takes samples along axis 0 and treats any further axes as independent
 components (a multi-dimensional observable such as ``MixedEnergy``'s ``(N, 3)`` block

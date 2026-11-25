@@ -1,4 +1,4 @@
-"""Structural observables, normalised by the observable itself (legacy B13).
+"""Structural observables, normalised by the observable itself.
 
 Both histogram distances ``r`` into ``n_bins`` equal bins on ``[0, r_max]`` (distances
 beyond ``r_max`` are dropped) and divide each bin by its shell volume
@@ -68,8 +68,7 @@ class PairCorrelation(ObservableBase):
       box volume, so ``g -> 1`` for an ideal gas;
     - **otherwise** (open or partly open, e.g. a trapped cloud): ``g = counts / (n_pairs *
       shell)``, the pair-distance density: ``sum(g * shell)`` is the fraction of pairs
-      closer than ``r_max`` (1 if all are). This is the legacy normalisation with B13
-      fixed.
+      closer than ``r_max`` (1 if all are).
 
     :meth:`bind` raises ``ValueError`` for ``N < 2`` (no pairs) and if ``2 * window + 1``
     exceeds the number of slices.

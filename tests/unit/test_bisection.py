@@ -1,4 +1,4 @@
-"""Bisection mechanics (Phase 7, 7.1): construction, agreement with a Python oracle, what
+"""Bisection mechanics : construction, agreement with a Python oracle, what
 an attempt changes and counts, and the free-particle limit in which every stage accepts.
 
 The statistics of the move live in test_moves_detailed_balance.py. Here every attempt is
@@ -11,13 +11,14 @@ compiled attempt is compared with it: same path, cache, counters and rng state.
 
 import copy
 from functools import cache
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import numpy as np
 import pytest
 
 import pigs
 from helpers.harness import MoveSetup, move_setup, reset_path
+from helpers.shared_setups import M_B, ZERO_PATH, bisection_setup
 from helpers.stats import assert_counts_match
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.moves.base import (
@@ -37,7 +38,7 @@ M = 9
 # of acceptances and rejections at every stage, which is asserted.
 SCALES = (1.0, 2.5, 5.0)
 ATTEMPTS_PER_SCALE = 300
-CONFIGS = ("translation", "rotation", "extrapolated", "pair")
+CONFIGS = ("translation", "rotation", "extrapolated")
 
 
 def make_rng(seed: int) -> np.random.Generator:
@@ -57,13 +58,17 @@ def attempt(setup: MoveSetup, rng: np.random.Generator, scale: float) -> None:
 # ------------------------------------------------------------------------ setups
 
 
+def strategy_of(kind: str) -> Literal["pair", "particle"]:
+    return "pair" if kind == "extrapolated" else "particle"
+
+
 @cache
 def interacting(kind: str) -> MoveSetup:
     """3 particles in 3D (translation lam = [0.5, 0.5, 0], rotation B = 1), trap +
     dipole-dipole, one-body trials, M = 9. ``kind`` is one of CONFIGS:
-    translation L = 2, rotation L = 2, extrapolated translation L = 3 (M - 1 = 2**L, so
-    every attempt moves both path ends), and the translation L = 2 move with the
-    ``"pair"`` cache strategy."""
+    translation L = 2, rotation L = 2, and extrapolated translation L = 3 (M - 1 = 2**L,
+    so every attempt moves both path ends) with the ``"pair"`` cache strategy (the others
+    use ``"particle"``; the primitive x pair combination is not built here)."""
     system = pigs.System(
         3,
         translation=pigs.Translation(3, [0.5, 0.5, 0.0]),
@@ -80,20 +85,7 @@ def interacting(kind: str) -> MoveSetup:
         pigs.GaussianTrial(0.3) * pigs.FieldAlignedRotorTrial(0.5),
         ExtrapolatedAction() if extrapolated else PrimitiveAction(),
         move,
-        strategy="pair" if kind == "pair" else "particle",
-    )
-
-
-@cache
-def free_setup(n_slices: int, levels: int) -> MoveSetup:
-    """A free particle in 1D (V = 0, no trial): every bisection stage is accepted."""
-    return move_setup(
-        pigs.System(1, translation=pigs.Translation(1, 0.5)),
-        pigs.TimeGrid(1.0, n_slices),
-        pigs.HarmonicTrap(0.0),
-        pigs.ConstantTrial(),
-        PrimitiveAction(),
-        pigs.Bisection("translation", levels),
+        strategy=strategy_of(kind),
     )
 
 
@@ -441,12 +433,12 @@ def test_reject_changes_nothing_accept_changes_the_moved_beads_only(kind):
         untouched = [s for s in range(M) if s not in slices]
         assert np.array_equal(a.before["v_slice"][untouched], a.after["v_slice"][untouched])
         if k % 20 == 0:
-            assert_cache_consistent(setup, "pair" if kind == "pair" else "particle")
+            assert_cache_consistent(setup, strategy_of(kind))
     assert n_accepted >= 20 and n_rejected >= 20, (n_accepted, n_rejected)  # guessed
     if translation:
         assert n_frozen >= 1, "the lam = 0 particle was never selected and accepted"
         assert np.array_equal(setup.path.x[:, 2], frozen_x)
-    assert_cache_consistent(setup, "pair" if kind == "pair" else "particle")
+    assert_cache_consistent(setup, strategy_of(kind))
 
 
 @pytest.mark.parametrize("kind", CONFIGS)
@@ -492,14 +484,23 @@ def inferred_s0(before: np.ndarray, after: np.ndarray, n: int) -> int:
     return int(changed[0]) - 1
 
 
-@pytest.mark.parametrize(("n_slices", "levels", "n_attempts"), [(17, 3, 3000), (5, 1, 1500)])
-def test_free_particle_accepts_every_stage(n_slices, levels, n_attempts):
+@pytest.mark.parametrize(("levels", "n_attempts"), [(3, 3000), (1, 1500)])
+def test_free_particle_accepts_every_stage(levels, n_attempts):
     """V = 0 and exact free proposals: every stage of every attempt is accepted, stage 0
-    included, and runs exactly when the segment touches a path end."""
-    setup = reset_path(free_setup(n_slices, levels), seed=6)
+    included, and runs exactly when the segment touches a path end. Runs on the
+    oscillator build shared with the detailed-balance tests (M = 17) with the trap
+    constant and the trial alpha set to 0: V = 0 and a trial ratio of exactly 1."""
+    shared, _ = bisection_setup(levels)
+    setup = reset_path(
+        shared,
+        ZERO_PATH,
+        seed=6,
+        trial_params=pigs.GaussianTrial(0.0).params,
+        potential_params=pigs.HarmonicTrap(0.0).params,
+    )
     assert isinstance(setup, MoveSetup)
     n = 2**levels
-    n_starts = n_slices - n
+    n_starts = M_B - n
     rng = make_rng(7)
     starts = np.zeros(n_starts, dtype=int)
     counts = setup.counts
@@ -523,9 +524,9 @@ def test_free_particle_accepts_every_stage(n_slices, levels, n_attempts):
 
 
 def test_pair_strategy_cache_stays_consistent():
-    setup = fresh("pair", seed=8)
+    setup = fresh("extrapolated", seed=8)
     n_accepted = 0
-    for a in run_peeking(setup, "pair", seed=400):
+    for a in run_peeking(setup, "extrapolated", seed=400):
         if a.accepted:
             n_accepted += 1
             assert_cache_consistent(setup, "pair")

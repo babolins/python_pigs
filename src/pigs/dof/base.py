@@ -38,7 +38,7 @@ class DOFKernels(NamedTuple):
       link, so near and bridge moves leave it in place (up to rounding of the rotor
       midpoint), and only rigid moves, which keep a constant worldline constant, move it.
 
-    Contracts the generic moves rely on for detailed balance (ARCHITECTURE.md §6.1):
+    Contracts the generic moves rely on for detailed balance:
 
     1. ``sample_near`` is symmetric: the density of ``old -> new`` equals that of
        ``new -> old``. ``log_near_density`` is exactly its log density, including

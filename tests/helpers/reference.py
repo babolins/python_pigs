@@ -1,4 +1,4 @@
-"""Exact reference solutions for tests (IMPLEMENTATION_PLAN §0.3).
+"""Exact reference solutions for tests.
 
 These make most physics tests *exact at finite tau*: they describe the same discrete path
 distribution that ``pigs`` samples, so the only allowed discrepancy is statistical.
@@ -67,7 +67,7 @@ class ActionBlock:
 PRIMITIVE = ActionBlock("primitive", 1, ((1.0, (0.5, 0.5)),), link_multiple=2)
 
 #: 6th-order Zillich–Mayrhofer–Chin extrapolation of the trapezoid over blocks of 4 links:
-#: steps tau, 2 tau and 4 tau (``greens_function.f90:147-214``). Blocks start at slice 0.
+#: steps tau, 2 tau and 4 tau. Blocks start at slice 0.
 EXTRAPOLATED = ActionBlock(
     "extrapolated",
     4,

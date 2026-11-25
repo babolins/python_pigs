@@ -1,4 +1,4 @@
-"""Contracts every DOF must satisfy (IMPLEMENTATION_PLAN step 2.4, ARCHITECTURE.md §6.1).
+"""Contracts every DOF must satisfy.
 
 The generic moves rely on these for detailed balance; if one fails, the shared acceptance
 formulas silently sample the wrong distribution. Every test is parametrised over the DOF

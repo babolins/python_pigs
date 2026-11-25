@@ -1,6 +1,6 @@
-"""Tests for the full ``Simulation`` driver (IMPLEMENTATION_PLAN step 8.3).
+"""Tests for the full ``Simulation`` driver.
 
-One simulation is built for the whole module (compile budget, §0.6):
+One simulation is built for the whole module (compile budget):
 
 * ``sim_a``: two free particles in a small 1D periodic box with a frozen rotor (``B =
   [1, 0]``, so the second particle exercises the zero-kinetic-constant rule), a

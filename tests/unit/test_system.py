@@ -1,4 +1,4 @@
-"""Tests for pigs.system.System and the DOF configuration (IMPLEMENTATION_PLAN step 1.5)."""
+"""Tests for pigs.system.System and the DOF configuration."""
 
 import numpy as np
 import pytest
@@ -19,7 +19,7 @@ def test_scalar_parameters_broadcast():
 
 
 def test_per_particle_parameters_are_accepted():
-    """Arrays of length N give per-particle values: mixtures (legacy A6)."""
+    """Arrays of length N give per-particle values: mixtures."""
     system = System(
         3,
         translation=Translation(ndim=2, lam=[0.5, 0.25, 1.0]),
@@ -106,7 +106,7 @@ def test_negative_or_non_finite_parameters_raise(value):
 
 def test_zero_parameters_are_allowed():
     """Edge case: lam = 0 is the frozen-mass limit and is allowed here; a translation move on
-    it is rejected later, at schedule validation (step 7.5). Likewise for B = 0."""
+    it is rejected later, at schedule validation. Likewise for B = 0."""
     system = System(2, translation=Translation(ndim=1, lam=0.0), rotation=LinearRotor(B=[0.0, 1.0]))
     np.testing.assert_array_equal(translation_of(system).lam_array(2), [0.0, 0.0])
 

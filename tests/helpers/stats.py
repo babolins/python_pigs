@@ -1,4 +1,4 @@
-"""Statistical assertions for Monte Carlo tests (IMPLEMENTATION_PLAN §0.2).
+"""Statistical assertions for Monte Carlo tests.
 
 Conventions shared by every helper:
 

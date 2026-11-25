@@ -459,7 +459,7 @@ def test_shift_invariance(c):
 
 @pytest.mark.parametrize("offset", [3e4, 1e8, -1e8])
 def test_large_offsets_match_decimal_reference(offset):
-    """Energies at a large common offset (legacy overflowed near 2e4) give the decimal result."""
+    """Energies at a large common offset (a naive form overflows near 2e4): decimal result."""
     rng = np.random.default_rng(600)
     m, tau = 17, tau_of(17)
     for s0, s1 in [(0, 16), (2, 6), (8, 8), (4, 4)]:
@@ -472,8 +472,8 @@ def test_large_offsets_match_decimal_reference(offset):
         assert abs(d - want) <= tol(v_old, v_new, s0, s1, tau)
 
 
-def test_very_large_tau_v_where_legacy_underflows():
-    """tau V ~ 500 per slice (exp(-tau a) underflows in the legacy form): decimal result."""
+def test_very_large_tau_v_where_the_direct_form_underflows():
+    """tau V ~ 500 per slice (exp(-tau a) underflows in the direct form): decimal result."""
     rng = np.random.default_rng(700)
     m, beta = 9, 80.0  # tau = 10
     tau = tau_of(m, beta)

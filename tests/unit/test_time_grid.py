@@ -1,4 +1,4 @@
-"""Tests for pigs.path.TimeGrid (IMPLEMENTATION_PLAN step 1.4). Path and PathView are
+"""Tests for pigs.path.TimeGrid. Path and PathView are
 tested in test_path.py."""
 
 import re

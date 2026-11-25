@@ -1,4 +1,4 @@
-"""Tests for pigs._kernels.geometry (IMPLEMENTATION_PLAN step 1.2)."""
+"""Tests for pigs._kernels.geometry."""
 
 import math
 
@@ -31,7 +31,7 @@ AXIS_IDS = [f"{'+-'[j % 2]}{'xyz'[j // 2]}" for j in range(6)]
 
 
 def test_safe_acos_clamps():
-    """safe_acos(1 + 1e-15) == 0 and safe_acos(-1 - 1e-15) == pi, with no NaN (legacy B5)."""
+    """safe_acos(1 + 1e-15) == 0 and safe_acos(-1 - 1e-15) == pi, with no NaN."""
     assert safe_acos(1.0 + 1e-15) == 0.0
     assert safe_acos(-1.0 - 1e-15) == math.pi
     assert safe_acos(1.0) == 0.0
@@ -57,7 +57,7 @@ def rotated(v, axis, angle):
 
 
 def test_rotation_matrix_is_proper_rotation(rng):
-    """R is orthogonal with det +1 and rotates by +angle (not the transpose, legacy B10)."""
+    """R is orthogonal with det +1 and rotates by +angle (not the transpose)."""
     x, y, z = np.eye(3)
     r = matrix(z, math.pi / 2)
     np.testing.assert_allclose(r @ x, y, atol=1e-15)
@@ -242,7 +242,7 @@ def test_normalized_midpoint_generic(rng):
 
 @pytest.mark.parametrize("a", [*AXES, np.array([0.48, -0.6, 0.64])], ids=[*AXIS_IDS, "generic"])
 def test_normalized_midpoint_antipodal_is_deterministic(a):
-    """Antipodal inputs give a fixed unit vector perpendicular to a (legacy B12).
+    """Antipodal inputs give a fixed unit vector perpendicular to a.
 
     The kernel takes no generator, so by construction it draws no random numbers; the
     result is a pure function of ``a``, and the reverse transition density of a bridge move

@@ -12,6 +12,7 @@ from pigs._validation import as_count
 from pigs.moves.base import (
     ACCEPTS,
     ATTEMPTS,
+    COARSE_DOMINATED,
     NEGATIVE_WEIGHTS,
     STAGES,
     Move,
@@ -131,7 +132,7 @@ class Bisection(Move):
     the tails and the chain is not geometrically ergodic (Mengersen and Tweedie, Ann. Stat.
     24, 101, 1996): a bead far out in the tail is almost never moved again, so runs get
     stuck for long, irregular stretches that binning errors do not reveal (measured on the
-    harmonic oscillator in step 7.2). Wider proposals (``scale >= 1``) do not have this
+    harmonic oscillator). Wider proposals (``scale >= 1``) do not have this
     problem; to raise the acceptance, use fewer ``levels`` instead.
 
     Counters (``n_stages = L + 1``; column layout at :data:`~pigs.moves.base.ATTEMPTS`):
@@ -175,6 +176,7 @@ class Bisection(Move):
             context.action.log_ratio_coarse,
             context.action.log_ratio_full,
         )
+        coarse_dominated = context.action.coarse_dominated
         dof_index = context.dof_index
         levels = self.levels
         n = 2**levels
@@ -218,7 +220,9 @@ class Bisection(Move):
                 - log_link(z[s - h], z[s + h], p, k + 1)
             )
 
-        @nb.njit(nogil=True)
+        # Inlined into the schedule's dispatch: a call boundary costs an atomic incref/decref
+        # on every array argument, i.e. on every move attempt.
+        @nb.njit(nogil=True, inline="always")
         def kernel(state: Any, scratch: Any, rng: Any, scale: float, counts: Any) -> None:
             counts[ATTEMPTS] += 1
             cache = state.cache
@@ -292,7 +296,11 @@ class Bisection(Move):
                     return
                 counts[accepted_at + stage] += 1
 
-            # Every stage accepted: commit each moved slice with its own dv and pair row.
+            # Every stage accepted. The proposal is final, so test it for coarse-dominated
+            # blocks (v_slice is still the old energies); then commit each moved slice with its own
+            # dv and pair row.
+            if coarse_dominated(v_slice, v_new, s0, s1):
+                counts[COARSE_DOMINATED] += 1
             for s in range(s0, s1 + 1):
                 if (s0 < s < s1) or (s == 0 and moves_start) or (s == last and moves_end):
                     if dof_index == 0:

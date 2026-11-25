@@ -1,13 +1,13 @@
-"""Dipolar lattice sums by Ewald summation (IMPLEMENTATION_PLAN step 3.4, LEGACY_REVIEW N6).
+"""Dipolar lattice sums by Ewald summation.
 
 References used here, all independent of the Ewald code:
 
 - the Epstein zeta function of the triangular lattice, in closed form through Hurwitz zeta
-  functions (exact to rounding), and the plan's rounded value 11.034176;
+  functions (exact to rounding), and its rounded value 11.034176;
 - brute-force direct sums over a large disc (2D, plus the analytic continuum tail) or a
   large sphere (3D, averaged over the cutoff radius to suppress the lattice-point noise);
-- the legacy truncated sum of ``triangular_lattice.f90``, reproduced below as a positive
-  control. It exists only in this test (plan section 0.5).
+- a naive truncated sum (a disc of radius ``50 nmax``, as a straightforward direct sum
+  would use), reproduced below as a positive control. It exists only in this test.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ TRICLINIC = np.array([[1.0, 0.1, 0.0], [0.2, 1.1, 0.1], [0.1, 0.3, 0.9]])
 
 # sum' |R|^-3 over the unit triangular lattice: 6 zeta(3/2) L_{-3}(3/2), exact to rounding.
 EPSTEIN_TRIANGULAR = 6.0 * zeta(1.5) * 3.0**-1.5 * (zeta(1.5, 1.0 / 3.0) - zeta(1.5, 2.0 / 3.0))
-PLAN_TRIANGULAR = 11.034176  # IMPLEMENTATION_PLAN step 3.4, converged to 1e-6
+PLAN_TRIANGULAR = 11.034176  # converged to 1e-6
 
 
 # ---------------------------------------------------------------------------------------
@@ -105,8 +105,10 @@ def direct_sum_3d_spherical(r, lattice_vectors, rmax):
     return partial[index].mean(axis=0)
 
 
-def legacy_geometry(nmax):
-    """Sites and supercell vectors of ``triangular_lattice.f90`` (``gen_conf``/``init_problem``)."""
+def hexagonal_geometry(nmax):
+    """The 3 nmax^2 sites of a unit triangular lattice in a hexagon-shaped patch, and the
+    supercell vectors ``2 d u1``, ``2 d u2`` (``d = nmax sqrt(3)/2``) that tile the plane
+    with it."""
     e1, e2 = np.array([1.0, 0.0]), np.array([0.5, SQ3_2])
     sites = []
     for n1 in range(-nmax, nmax + 1):
@@ -119,11 +121,12 @@ def legacy_geometry(nmax):
     return np.array(sites), np.array([2.0 * d * u1, 2.0 * d * u2])
 
 
-def legacy_truncated_smat(sites, nmax, rcut=None):
-    """The legacy ``smat`` (``triangular_lattice.f90:206-245``) without ``c_dd / 4 pi``.
+def truncated_direct_smat(sites, nmax, rcut=None):
+    """The truncated direct-sum coupling matrix without ``c_dd / 4 pi``.
 
     A direct sum over the images ``2 d (n1 u1 + n2 u2)`` with ``|n1 + n2| <= mmax`` and
-    ``|v| <= rcut = 50 nmax``, the self image omitted. Physically incorrect (N6): it exists
+    ``|v| <= rcut = 50 nmax``, the self image omitted. Physically incorrect (the tail is
+    neglected), so it exists
     only as the positive control of the Ewald implementation.
     """
     d = nmax * SQ3_2
@@ -154,7 +157,7 @@ def legacy_truncated_smat(sites, nmax, rcut=None):
 def test_triangular_self_sum_matches_exact_epstein_value():
     s = dipolar_lattice_sum([0.0, 0.0], TRIANGULAR)
     assert s.shape == (3, 3)
-    # The plan's value is rounded to 1e-6; the closed form is the tighter reference.
+    # The quoted value is rounded to 1e-6; the closed form is the tighter reference.
     assert abs(EPSTEIN_TRIANGULAR - PLAN_TRIANGULAR) < 1e-6
     assert s[2, 2] == pytest.approx(EPSTEIN_TRIANGULAR, abs=1e-11)
     assert s[0, 0] == pytest.approx(-EPSTEIN_TRIANGULAR / 2.0, abs=1e-11)
@@ -457,7 +460,7 @@ def test_coupling_tensor_accepts_2d_sites_and_matches_3d_sites():
 def test_coupling_tensor_rows_sum_to_the_full_triangular_lattice():
     """Summed over the sites of the cell, the supercell images of ``j`` reassemble the whole
     unit triangular lattice: ``sum_{j != i} S_ij + 2 S_ii = sum' T / 4 pi * strength``."""
-    sites, vectors = legacy_geometry(2)
+    sites, vectors = hexagonal_geometry(2)
     strength = 4.0 * math.pi
     s = dipolar_coupling_tensor(sites, vectors, strength=strength)
     n = len(sites)
@@ -482,27 +485,27 @@ def test_coupling_tensor_3d_surface_terms():
 
 
 # ---------------------------------------------------------------------------------------
-# Positive control: the legacy truncation (LEGACY_REVIEW N6)
+# Positive control: the truncated direct sum
 # ---------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("nmax", [2, pytest.param(4, marks=pytest.mark.slow)])
-def test_legacy_truncated_sum_differs_by_the_predicted_tail(nmax):
-    """The legacy ``smat`` (disc of radius ``50 nmax``) falls short of the converged sum by the
+def test_truncated_direct_sum_differs_by_the_predicted_tail(nmax):
+    """The truncated sum (disc of radius ``50 nmax``) falls short of the converged sum by the
     continuum tail ``2 pi / (A r_cut)`` per block, i.e. by 0.66% (N = 12) or 0.33% (N = 48) of
     ``sum' r^-3`` once the blocks are summed over the cell."""
-    sites, vectors = legacy_geometry(nmax)
+    sites, vectors = hexagonal_geometry(nmax)
     n = len(sites)
     assert n == 3 * nmax**2
     rcut = 50.0 * nmax
     area = abs(np.linalg.det(vectors))
     assert area == pytest.approx(n * TRIANGULAR_CELL_AREA)
 
-    legacy = legacy_truncated_smat(sites, nmax)
+    truncated = truncated_direct_smat(sites, nmax)
     ewald = dipolar_coupling_tensor(sites, vectors, strength=4.0 * math.pi)
-    for i in range(n):  # the legacy matrix has no factor 1/2 on S_ii
+    for i in range(n):  # the truncated matrix has no factor 1/2 on S_ii
         ewald[i, i] *= 2.0
-    shortfall = ewald - legacy  # = the neglected tail, positive-definite along zz
+    shortfall = ewald - truncated  # = the neglected tail, positive-definite along zz
     tail = 2.0 * math.pi / (area * rcut)
 
     # Per block: tail * diag(-1/2, -1/2, 1) up to the lattice-point noise of the disc edge.
@@ -514,7 +517,7 @@ def test_legacy_truncated_sum_differs_by_the_predicted_tail(nmax):
     # about -0.66% (N = 12) and -0.33% (N = 48).
     converged = ewald[..., 2, 2].sum(axis=1)
     assert np.abs(converged - EPSTEIN_TRIANGULAR).max() < 1e-10
-    relative = (legacy[..., 2, 2].sum(axis=1) - converged) / converged
+    relative = (truncated[..., 2, 2].sum(axis=1) - converged) / converged
     predicted = -n * tail / EPSTEIN_TRIANGULAR
     assert predicted == pytest.approx(-0.0066 if nmax == 2 else -0.0033, abs=1e-4)
     assert np.abs(relative - predicted).max() < 1e-5
@@ -523,7 +526,7 @@ def test_legacy_truncated_sum_differs_by_the_predicted_tail(nmax):
 
 
 def test_48_site_lattice_is_fast():
-    sites, vectors = legacy_geometry(4)
+    sites, vectors = hexagonal_geometry(4)
     assert len(sites) == 48
     start = time.perf_counter()
     tensor = dipolar_coupling_tensor(sites, vectors, strength=1.0)

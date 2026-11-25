@@ -1,4 +1,4 @@
-"""Tests for pigs.dof.LinearRotor kernels (IMPLEMENTATION_PLAN step 2.3).
+"""Tests for pigs.dof.LinearRotor kernels.
 
 The DOF-independent contracts (symmetry of ``sample_near``, consistency of the bridge
 sampler and density, rigid invariance) are in test_dof_contracts.py.
@@ -88,7 +88,7 @@ def test_sample_near_density_matches_formula(rotor, sigma, centre, rng):
 @pytest.mark.parametrize("antipodal", [False, True])
 def test_bridge_samples_centred_on_midpoint(rotor, antipodal, rng):
     """sample_bridge rotates the normalised midpoint; for antipodal neighbours the
-    midpoint is the deterministic choice of normalized_midpoint (legacy B12)."""
+    midpoint is the deterministic choice of normalized_midpoint."""
     a = random_unit(rng)
     b = -a if antipodal else random_unit(rng)
     sigma = 0.3
@@ -201,8 +201,8 @@ def test_rigid_transform_is_proper_rotation(rotor, rng):
 
 @pytest.mark.parametrize("sigma", [0.2, 3.0])
 def test_rigid_rotation_angle_and_axis(rotor, sigma, rng):
-    """Rigid rotations: uniform axis and a half-normal angle truncated at pi (as the
-    legacy random_v_and_th), with sigma an absolute angle (legacy N4)."""
+    """Rigid rotations: uniform axis and a half-normal angle truncated at pi,
+    with sigma an absolute angle."""
     r = rigid_sampler(rotor, 9)(sigma, rng, 40_000).reshape(-1, 3, 3)
     angle = np.arccos(np.clip((np.trace(r, axis1=1, axis2=2) - 1) / 2, -1, 1))
     alpha = DEFAULT_ALPHA / 2

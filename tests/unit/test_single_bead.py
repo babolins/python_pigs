@@ -1,4 +1,4 @@
-"""SingleBead mechanics: what one attempt changes, counts and leaves alone (Phase 6, 6.2).
+"""SingleBead mechanics: what one attempt changes, counts and leaves alone.
 
 The statistics of the move live in test_moves_detailed_balance.py and
 test_single_bead_systems.py. Here every attempt is made from Python, one at a time, so
@@ -19,7 +19,6 @@ from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 from pigs.potentials.kernels import allocate_cache
 
 M = 9
-STRATEGIES = ("none", "particle", "pair")
 
 
 def make_rng(seed: int = 5) -> np.random.Generator:
@@ -93,8 +92,18 @@ def interacting_setup(dof: str, strategy: str, *, translation_only: bool = False
     return reset_path(_interacting_setup(dof, strategy, translation_only))  # type: ignore[return-value]  # a MoveSetup in, a MoveSetup out
 
 
-@pytest.mark.parametrize("strategy", STRATEGIES)
-@pytest.mark.parametrize("dof", ["translation", "rotation"])
+# Three strategies on translation, one on rotation: the strategy only changes the energy
+# kernels, which are DOF-agnostic and tested exhaustively in test_energy_kernels. The
+# (rotation, none) and (rotation, pair) combinations are not built here.
+ACCEPT_CASES = [
+    ("translation", "none"),
+    ("translation", "particle"),
+    ("translation", "pair"),
+    ("rotation", "particle"),
+]
+
+
+@pytest.mark.parametrize(("dof", "strategy"), ACCEPT_CASES)
 def test_accept_updates_one_bead_and_reject_changes_nothing(dof, strategy):
     setup = interacting_setup(dof, strategy)
     rng = make_rng()

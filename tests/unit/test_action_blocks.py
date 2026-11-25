@@ -255,7 +255,7 @@ def test_common_large_offset_matches_exact_reference(offset):
 
 
 @pytest.mark.parametrize("scale", [1e3, 1e5, 1e8])
-def test_underflowing_legacy_form_is_still_finite_and_exact(scale):
+def test_underflowing_direct_form_is_still_finite_and_exact(scale):
     """Large tau V (e^{-tau a} underflows to 0 in the direct form) still matches the reference."""
     tau = 1.0
     rng = np.random.default_rng(int(scale))

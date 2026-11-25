@@ -1,10 +1,10 @@
-"""Lattice sums by Ewald summation (IMPLEMENTATION_PLAN step 3.4, ARCHITECTURE §6.5).
+"""Lattice sums by Ewald summation.
 
 The sums of long-range interactions over periodic images are slowly convergent in two
 dimensions (the neglected tail of a direct sum decays as ``2 pi / (A r_cut)``, which is
-0.66% at N = 12 for the legacy cutoff, LEGACY_REVIEW N6) and only conditionally convergent
+0.66% at N = 12) and only conditionally convergent
 in three. Here they are computed by Ewald's method, with each series stopped by a bound
-on its *whole* neglected tail. There is no truncated or direct-sum-only mode (plan §0.5).
+on its *whole* neglected tail. There is no truncated or direct-sum-only mode.
 
 Public functions
 ----------------
@@ -75,7 +75,7 @@ which is a closed form in ``erfc`` after bounding ``f`` by a Gaussian times a co
 argument with the reciprocal lattice bounds the reciprocal tail. ``tol`` is relative to the
 natural scale of the sum, ``V^-1`` (3D) or ``A^-3/2`` (2D), so it does not depend on the
 unit of length. The truncation error is therefore bounded, not estimated from a single
-term (the legacy mistake).
+term.
 
 Extension to other orders
 -------------------------

@@ -1,8 +1,8 @@
-"""Tests for the built-in trial wavefunctions (Phase 4, team C).
+"""Tests for the built-in trial wavefunctions.
 
 The formula functions are tested directly (values, analytic derivatives, central
 differences computed here), then the classes, then the assembled kernels through
-``make_trial_kernels`` against the legacy Fortran formulas and exact ground states. The
+``make_trial_kernels`` against closed-form formulas and exact ground states. The
 references are re-implemented here from the formulas, not taken from the code under test.
 """
 
@@ -285,7 +285,7 @@ def test_gaussian_accepts_one_dimension_exponential_does_not():
     ExponentialTrial(1.0).validate(sys_of(2, ndim=2))
 
 
-# ------------------------------------------------------------- kernels, legacy formulas
+# ------------------------------------------------------------- kernels, closed-form formulas
 
 
 def build(trial, system):
@@ -305,8 +305,8 @@ def log_ratio(kernels, trial, x, u, p, xp, up):
     return kernels.log_ratio(x, u, p, xp, up, species, trial.params, work)
 
 
-def test_legacy_quartic_oscillator():
-    """quartic_oscillator.f90: kin = -2 a lam sum_i (2 a |x_i|^2 - 3), and
+def test_quartic_oscillator_formula():
+    """Quartic trap with a Gaussian trial: kin = -2 a lam sum_i (2 a |x_i|^2 - 3), and
     ln_trial = -a (|x_new|^2 - |x_old|^2)."""
     rng = np.random.default_rng(5)
     a, lam, n = 0.8, 0.6, 4
@@ -323,8 +323,8 @@ def test_legacy_quartic_oscillator():
     assert log_ratio(k, trial, x, u, 2, xp, NO_U) == pytest.approx(expected_lr, rel=1e-12)
 
 
-def test_legacy_iso_harmonic_oscillator():
-    """iso_harmonic_oscillator.f90: kin() sums both ends, a lam/2 sum_i (2/r_i1 + 2/r_iN
+def test_iso_harmonic_oscillator_formula():
+    """Isotropic oscillator trial: the kinetic term sums both ends, a lam/2 sum_i (2/r_i1 + 2/r_iN
     - 2a), which is the mean of the two ends' kinetic_local; ln_trial = -a (|x_new| - |x_old|)."""
     rng = np.random.default_rng(6)
     a, lam, n = 0.9, 0.7, 3
@@ -336,18 +336,18 @@ def test_legacy_iso_harmonic_oscillator():
     u = np.zeros((n, 0))
     r1 = np.linalg.norm(x1, axis=1)
     rn = np.linalg.norm(xn, axis=1)
-    legacy = a * lam / 2 * sum(2 / r1[i] + 2 / rn[i] - 2 * a for i in range(n))
+    expected = a * lam / 2 * sum(2 / r1[i] + 2 / rn[i] - 2 * a for i in range(n))
     lam_arr, B = np.full(n, lam), np.zeros(n)
     mean = 0.5 * (kinetic(k, trial, x1, u, lam_arr, B) + kinetic(k, trial, xn, u, lam_arr, B))
-    assert mean == pytest.approx(legacy, rel=1e-12)
+    assert mean == pytest.approx(expected, rel=1e-12)
     xp = rng.standard_normal(3)
     expected_lr = -a * (np.linalg.norm(xp) - r1[1])
     assert log_ratio(k, trial, x1, u, 1, xp, NO_U) == pytest.approx(expected_lr, rel=1e-12)
 
 
-def test_legacy_single_dipole():
-    """single_dipole.f90: kin = B a sum_i (2 u_z - a (1 - u_z^2)), and
-    ln_trial = a (u_new,z - u_old,z). It differs from the legacy B15 bug -B a^2."""
+def test_single_dipole_formula():
+    """kin = B a sum_i (2 u_z - a (1 - u_z^2)), and
+    ln_trial = a (u_new,z - u_old,z). Note the kinetic term is not the constant -B a^2."""
     rng = np.random.default_rng(7)
     a, B, n = 1.2, 0.5, 3
     trial = FieldAlignedRotorTrial(a)

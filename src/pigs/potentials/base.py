@@ -159,7 +159,7 @@ def _combine(terms: tuple[PotentialTerm, ...]) -> _Combined:
     ``pair_params(params)`` selects (the pair terms' own, as nested 2-tuples for a sum),
     and ``pair`` is their composition. A caller looping over pairs selects once, outside
     the loop: indexing a tuple of arrays inside the per-pair kernel costs atomic reference
-    counting on every pair (ARCHITECTURE.md §6.5).
+    counting on every pair.
     """
 
     def index(k: int) -> int | None:
@@ -217,7 +217,7 @@ class Potential:
         cutoff applies and :meth:`validate` never rejects it, under any boundary (with an
         open boundary there are no images, so the declaration holds vacuously).
         Long-range interactions are split into a short-range minimum-image part and an
-        image-summed long-range part, composed with ``+`` (ARCHITECTURE.md §6.5).
+        image-summed long-range part, composed with ``+``.
     validator
         Optional ``validator(system)`` that raises if the potential does not fit the
         system (called by :meth:`validate`).

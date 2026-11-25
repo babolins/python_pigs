@@ -1,4 +1,4 @@
-"""Tests for the built-in potentials (IMPLEMENTATION_PLAN step 3.4)."""
+"""Tests for the built-in potentials."""
 
 import math
 
@@ -42,7 +42,7 @@ def system(n=2, ndim=2, rotation=True, boundary=None):
 
 def test_harmonic_trap_values():
     assert one_body(HarmonicTrap(3.0), [1.0, 2.0, -2.0]) == pytest.approx(1.5 * 9.0)
-    # legacy iso_harmonic_oscillator: mass * omega^2 * sum(x^2) / 2 with k = m omega^2
+    # V = k sum(x^2) / 2 with k = m omega^2
     centred = HarmonicTrap(2.0, center=[1.0, -1.0])
     assert one_body(centred, [2.0, 1.0]) == pytest.approx(1.0 * (1.0 + 4.0))
     assert one_body(centred, [1.0, -1.0]) == 0.0
@@ -54,7 +54,7 @@ def test_quartic_trap_values():
 
 def test_external_field_values():
     u = np.array([0.6, 0.0, 0.8])
-    assert one_body(ExternalField(2.0), [], u) == pytest.approx(-1.6)  # legacy: -u_mf u_z
+    assert one_body(ExternalField(2.0), [], u) == pytest.approx(-1.6)  # V = -h u_z
     assert one_body(ExternalField(2.0, axis=X), [], u) == pytest.approx(-1.2)
 
 
@@ -68,7 +68,7 @@ def test_external_field_normalises_axis_and_rejects_zero():
 
 
 def test_dipole_dipole_values_2d_positions_3d_dipoles():
-    """Legacy polarized_trapped_dipoles: dr has 2 components, dipoles 3."""
+    """Dipoles in a plane: dr has 2 components, dipoles 3."""
     pot = DipoleDipole(4 * np.pi)  # C/(4 pi) = 1
     assert pair(pot, [2.0, 0.0], Z, Z) == pytest.approx(1 / 8)  # (1 - 0) / r^3
     assert pair(pot, [2.0, 0.0], X, X) == pytest.approx((1 - 3) / 8)  # head to tail

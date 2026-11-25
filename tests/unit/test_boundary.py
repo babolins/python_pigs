@@ -1,4 +1,4 @@
-"""Tests for pigs.boundary (IMPLEMENTATION_PLAN step 1.3)."""
+"""Tests for pigs.boundary."""
 
 import math
 
@@ -200,7 +200,7 @@ def test_all_infinite_box_behaves_as_open(rng):
     "lengths", [0.0, -1.0, math.nan, -math.inf, [1.0, 0.0], [1.0, math.nan, 2.0]]
 )
 def test_periodic_rejects_nonpositive_lengths(lengths):
-    """PeriodicBox raises for zero, negative or NaN lengths (legacy B9)."""
+    """PeriodicBox raises for zero, negative or NaN lengths."""
     with pytest.raises(ValueError, match="length"):
         PeriodicBox(lengths)
 
@@ -244,7 +244,7 @@ def make_link_kernel(displacement, wrap):
 
 
 def test_kernels_compose_in_factories(rng):
-    """The kernels are closure constants of other compiled kernels (ARCHITECTURE.md §5.1),
+    """The kernels are closure constants of other compiled kernels,
     which is how pair potentials, links and observables use them."""
     for boundary in (OpenBoundary(), PeriodicBox(LENGTHS)):
         kernels = boundary.build_kernels(3)

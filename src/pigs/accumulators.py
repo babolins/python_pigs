@@ -1,4 +1,4 @@
-"""Block averaging of observables (ARCHITECTURE.md §6.7)."""
+"""Block averaging of observables."""
 
 from __future__ import annotations
 

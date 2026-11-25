@@ -8,3 +8,4 @@ dist/
 build/
 .ruff_cache/
 .mypy_cache/
+docs/_build/

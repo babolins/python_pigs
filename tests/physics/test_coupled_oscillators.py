@@ -1,5 +1,4 @@
-"""Physics validation: two coupled 1D oscillators (the legacy ``int_1d_harmonic_oscillators``
-problem).
+"""Physics validation: two coupled 1D oscillators (``N = 2``, ``d = 1``).
 
 System: ``V = x1^2/2 + x2^2/2 + GAMMA^2 (x1 - x2)^2 / 2`` with ``m = 1`` (``lam = 1/2``).
 In the normal modes ``X = (x1 + x2)/sqrt 2`` and ``r = (x1 - x2)/sqrt 2`` it is two
@@ -132,7 +131,7 @@ def exact_e0() -> float:
 
 
 def test_ground_state_energy_formula():
-    """``HarmonicCluster.e0`` is the legacy formula ``(1 + sqrt(1 + 2 gamma^2)) / 2``."""
+    """``HarmonicCluster.e0`` is the formula ``(1 + sqrt(1 + 2 gamma^2)) / 2``."""
     assert CLUSTER.e0 == pytest.approx(exact_e0(), rel=1e-14)
     assert CLUSTER.omega_c == pytest.approx(1.0)
     assert CLUSTER.omega_r == pytest.approx(np.sqrt(1.0 + 2.0 * GAMMA**2))

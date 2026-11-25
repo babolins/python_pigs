@@ -1,6 +1,6 @@
 """Tests for pigs.analysis.statistics: binning_analysis and integrated_autocorrelation_time.
 
-Statistical tests follow IMPLEMENTATION_PLAN §0.2: fixed seeds, alpha = 1e-4, Holm across
+Statistical tests use fixed seeds, alpha = 1e-4, Holm across
 the family of assertions, and independent replicas (the columns of one array) as the only
 independent samples.
 """

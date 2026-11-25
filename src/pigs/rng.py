@@ -3,7 +3,7 @@
 The library does not implement a random number generator. Any
 :class:`numpy.random.Generator` is accepted (built on any NumPy ``BitGenerator``); Numba
 kernels draw from it directly. These helpers only choose a default and derive independent
-per-replica streams from a seed. See ARCHITECTURE.md §8.
+per-replica streams from a seed.
 
 A :class:`~pigs.simulation.Simulation` takes ownership of its generator: never share one
 generator between simulations running in different threads.
@@ -34,7 +34,7 @@ def default_rng(
         Root seed shared by all replicas of a study. ``None`` draws fresh OS entropy.
     replica
         Replica index. Streams for different replicas are independent by construction
-        (``SeedSequence(seed, spawn_key=(replica,))``), unlike the legacy seeding (B1, B2).
+        (``SeedSequence(seed, spawn_key=(replica,))``).
     bit_generator
         Bit generator class to use.
 
@@ -76,7 +76,7 @@ def as_generator(
     Raises
     ------
     TypeError
-        For any other input, including ``bool`` and the legacy ``RandomState``.
+        For any other input, including ``bool`` and the NumPy ``RandomState``.
     """
     if isinstance(rng, np.random.Generator):
         return rng

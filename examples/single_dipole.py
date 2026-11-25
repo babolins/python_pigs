@@ -1,57 +1,90 @@
-"""Ground state of a linear rotor in a field, V = -u cos(theta).
+"""Ground state of a single linear rotor in a field.
 
-Shows the intended API: a user-written potential and trial wavefunction, a user-chosen
-RNG, and user-side I/O (np.savez here; any format works). This will not run until the
-library is implemented.
+Hamiltonian ``H = B L^2 - u cos(theta)`` with ``B = hbar^2 / 2I = 1`` and field strength
+``u = 2`` (energies in units of ``B``). The trial wavefunction is
+``Psi_T = exp(a cos(theta))``.
+
+Shows the built-in ``ExternalField`` and ``FieldAlignedRotorTrial``, the
+``MixedEnergy``, ``OrientationHistogram`` and ``Polarization`` observables, error bars
+from ``pigs.analysis.binning_analysis``, a comparison with exact diagonalisation in a
+truncated ``l`` basis, and a checkpoint with ``get_state`` / ``set_state``.
+
+Run with ``uv run python examples/single_dipole.py [--quick]``.
 """
 
+import argparse
+
 import numpy as np
-from numba import njit
 
 import pigs
+from pigs.analysis import binning_analysis
 
-FIELD = 2.0  # u, in units of B
-A_WF = 1.0  # trial-function exponent
-
-
-@njit
-def field_coupling(x, u, p, species_p, params):
-    return -params[0] * u[2]
-
-
-@njit
-def log_ratio(x_end, u_end, p, xp, up, params):
-    return params[0] * (up[2] - u_end[p, 2])
+B = 1.0  # rotational constant
+FIELD = 2.0  # u
+A_WF = 1.0  # trial exponent a
+BETA = 8.0
+N_SLICES = 129  # tau = beta / (M - 1) = 1/16
+L_MAX = 40  # basis size of the exact reference
+SEED = 2026
 
 
-@njit
-def kinetic_local(x_end, u_end, lam, B, params):
-    a = params[0]
-    total = 0.0
-    for i in range(u_end.shape[0]):
-        c = u_end[i, 2]
-        total += B[i] * a * (2.0 * c - a * (1.0 - c * c))
-    return total
+def exact_energy(b: float, u: float, l_max: int) -> float:
+    """Lowest eigenvalue of ``b l(l+1) - u cos(theta)`` in the ``m = 0`` sector.
+
+    In the basis ``Y_l0``, ``<l+1| cos(theta) |l> = (l + 1) / sqrt((2l + 1)(2l + 3))``.
+    """
+    l = np.arange(l_max + 1)
+    off = (l[:-1] + 1) / np.sqrt((2 * l[:-1] + 1) * (2 * l[:-1] + 3))
+    h = np.diag(b * l * (l + 1.0)) - u * (np.diag(off, 1) + np.diag(off, -1))
+    return float(np.linalg.eigvalsh(h)[0])
 
 
-def main(seed: int = 1, replica: int = 0) -> None:
-    system = pigs.System(n_particles=1, rotation=pigs.LinearRotor(B=1.0))
+def error(series: np.ndarray) -> float:
+    """Statistical error of the mean of a correlated series (plateau of the binning)."""
+    return float(binning_analysis(series)[1].max())
+
+
+def main(quick: bool) -> None:
+    n_blocks, sweeps, n_burn = (100, 100, 300) if quick else (400, 200, 1000)
+
+    histogram = pigs.OrientationHistogram(n_bins=20)
     sim = pigs.Simulation(
-        system,
-        potential=pigs.Potential(one_body=field_coupling, params=np.array([FIELD])),
-        trial=pigs.TrialWavefunction(log_ratio, kinetic_local, params=np.array([A_WF])),
-        grid=pigs.TimeGrid(beta=8.0, n_slices=257),
-        action=pigs.ExtrapolatedAction(),
-        observables=[pigs.MixedEnergy(), pigs.OrientationHistogram(n_bins=50)],
-        rng=pigs.default_rng(seed, replica=replica),
-        initial=(np.zeros((1, 0)), np.array([[0.0, 0.0, 1.0]])),
+        pigs.System(n_particles=1, rotation=pigs.LinearRotor(B=B)),
+        potential=pigs.ExternalField(strength=FIELD),  # V = -u cos(theta)
+        trial=pigs.FieldAlignedRotorTrial(a=A_WF),
+        grid=pigs.TimeGrid(beta=BETA, n_slices=N_SLICES),
+        observables=[pigs.MixedEnergy(), histogram, pigs.Polarization()],
+        rng=pigs.default_rng(SEED),
     )
-    sim.equilibrate(1000, tune=True)
+    sim.equilibrate(n_burn, tune=True)
 
-    blocks = list(sim.run(n_blocks=200, sweeps_per_block=50))
-    energies = np.array([b.means["energy"] for b in blocks])
-    np.savez(f"single_dipole_{replica}.npz", energy=energies, state=sim.get_state())
+    # Run half the blocks, checkpoint, run the rest. Restoring the checkpoint into the same
+    # simulation makes it repeat the second half exactly.
+    first = list(sim.run(n_blocks // 2, sweeps))
+    checkpoint = sim.get_state()
+    second = list(sim.run(n_blocks - n_blocks // 2, sweeps))
+    sim.set_state(checkpoint)
+    replay = list(sim.run(n_blocks - n_blocks // 2, sweeps))
+    assert all(
+        np.array_equal(a.means["energy"], b.means["energy"])
+        for a, b in zip(second, replay, strict=True)
+    )
+
+    blocks = first + second
+    energy = np.array([b.means["energy"][2] for b in blocks])  # (V_c, T, E): take E
+    hist = np.mean([b.means["cos_theta"] for b in blocks], axis=0)
+    pol = np.array([b.means["polarization"] for b in blocks])
+
+    exact = exact_energy(B, FIELD, L_MAX)
+    err = error(energy)
+    print(f"E (mixed estimator) = {energy.mean():.5f} +- {err:.5f}")
+    print(f"E (exact)           = {exact:.5f}   z = {(energy.mean() - exact) / err:+.2f}")
+    centres = (histogram.bin_edges[:-1] + histogram.bin_edges[1:]) / 2
+    print(f"<cos(theta)> from the histogram = {np.sum(hist * centres) * 2 / hist.size:.3f}")
+    print(f"polarization = {pol.mean(axis=0).round(3)}")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--quick", action="store_true", help="short run (about 30 s)")
+    main(parser.parse_args().quick)

@@ -1,4 +1,4 @@
-"""Monte Carlo moves, each generic over the degree of freedom. See ARCHITECTURE.md §6.4."""
+"""Monte Carlo moves, each generic over the degree of freedom."""
 
 from pigs.moves.base import Move, MoveContext, MoveStats
 from pigs.moves.bisection import Bisection

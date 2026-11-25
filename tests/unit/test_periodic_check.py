@@ -1,4 +1,4 @@
-"""Tests for the periodic recomputation and renormalisation (IMPLEMENTATION_PLAN step 8.4).
+"""Tests for the periodic recomputation and renormalisation.
 
 Every ``check_interval`` sweeps the simulation projects the path (renormalising
 orientations) and recomputes the energy cache; the drift found is reported in
