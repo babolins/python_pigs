@@ -2,7 +2,10 @@
 
 ```
 pyproject.toml
+CMakeLists.txt            builds the C++ extension pigs._core (scikit-build-core, nanobind)
+cpp/                     C++ engine sources (module.cpp: the nanobind module)
 src/pigs/
+  include/pigs/            C++ headers shipped with the package (version.h: PIGS_ABI_VERSION)
   __init__.py              public API re-exports (pigs.__all__)
   system.py                System: particles, species, DOF configuration
   path.py                  TimeGrid, Path (arrays), PathView (read-only view)

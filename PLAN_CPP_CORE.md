@@ -49,11 +49,13 @@ the terms' params (backwards compatible).
 
 User-facing API (target shape):
 ```py
-pot = pigs.Potential(pair=lj_njit, params=np.array([1.0, 1.0]), cutoff=2.5)      # unchanged
+pot = pigs.Potential(pair=lj_njit, params=np.array([1.0, 1.0]), cutoff=2.5)  # unchanged
 cpp = pigs.Potential.from_cpp(SOURCE, params={"eps": 1.0, "sigma": 1.0}, cutoff=2.5)
 pot = cpp + pigs.HarmonicTrap(1.0)
-trial = pigs.TrialWavefunction.from_cpp(SOURCE, params={"b": 1.1}, cutoff=...) * pigs.GaussianTrial(0.2)
-cpp.params["eps"] = 2.0          # live, no recompile
+trial = pigs.TrialWavefunction.from_cpp(SOURCE, params={"b": 1.1}, cutoff=...) * pigs.GaussianTrial(
+    0.2
+)
+cpp.params["eps"] = 2.0  # live, no recompile
 ```
 SOURCE defines one struct with whichever of `one_body`, `pair` (scalar) or `pair_batch` (batched),
 and for trials `*_derivs`, it provides; pigs generates the params struct. Custom (many-body)

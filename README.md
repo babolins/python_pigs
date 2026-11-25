@@ -102,7 +102,9 @@ Open `docs/_build/html/index.html`.
 
 ## Installation
 
-Requirements: Python ≥ 3.10, NumPy ≥ 1.26, Numba ≥ 0.59, SciPy ≥ 1.15.
+Requirements: Python ≥ 3.10, NumPy ≥ 1.26, Numba ≥ 0.59, SciPy ≥ 1.15, a C++20 compiler
+(GCC ≥ 10 or Clang ≥ 13) and CMake ≥ 3.18. Installing builds the C++ extension `pigs._core`
+(see [building](docs/developer/building.md)).
 
 Using [uv](https://docs.astral.sh/uv/), recommended:
 
@@ -116,7 +118,7 @@ uv run pytest          # run the test suite
 Or with pip:
 
 ```bash
-pip install -e .                # library only
+pip install -e .                # library only (builds the C++ extension)
 pip install -e . pytest         # plus what the tests need
 ```
 

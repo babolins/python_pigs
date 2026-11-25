@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4", "numpy>=1.26"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "pigs"
@@ -19,19 +19,45 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "scikit-build-core>=0.10",  # build tools: pigs is built without isolation (see [tool.uv])
+    "nanobind>=2.4",
+    "numpy>=1.26",
     "pyright[nodejs]>=1.1.414",
     "pytest>=8",
     "ruff>=0.17.6",
     "scipy-stubs>=1.15.3.0",
 ]
 docs = [
+    "scikit-build-core>=0.10",  # the docs job syncs the project without the dev group
+    "nanobind>=2.4",
+    "numpy>=1.26",
     "furo>=2025.12.19",
     "myst-parser>=4.0.1",
     "sphinx>=8.1.3",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/pigs"]
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.18"  # the system cmake if new enough, else the PyPI wheel
+cmake.build-type = "Release"
+wheel.packages = ["src/pigs"]
+build-dir = "build/{wheel_tag}"  # persistent, so rebuilds are incremental
+editable.mode = "redirect"
+editable.rebuild = true  # `import pigs` rebuilds the extension after C++ edits
+editable.verbose = false
+sdist.include = ["/CMakeLists.txt", "/cpp"]
+
+[tool.uv]
+# A persistent build dir remembers the interpreter and nanobind paths of the build
+# environment, so the project is built in the venv, not in a throwaway isolated env.
+no-build-isolation-package = ["pigs"]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "CMakeLists.txt" },
+    { file = "cpp/**" },
+    { file = "src/pigs/include/**" },
+    { git = { commit = true } },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

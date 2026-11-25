@@ -50,6 +50,7 @@ api
 :caption: Development
 
 developer/layout
+developer/building
 developer/testing
 developer/conventions
 developer/benchmarks
