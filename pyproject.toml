@@ -44,9 +44,6 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-# Temporary: legacy/ was removed from git but is still a read-only bind mount in the dev
-# container. Delete this line once the mount and the host folder are gone.
-extend-exclude = ["legacy"]
 
 [tool.ruff.lint]
 select = [
