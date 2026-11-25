@@ -277,11 +277,55 @@ class EnergySetup(NamedTuple):
     """Everything an energy-kernel test needs, consistent with each other."""
 
     path: Path
-    kernels: EnergyKernels
+    kernels: Any  # EnergyKernels or CppEnergyKernels
     cache: EnergyCache  # filled by ``kernels.recompute``, so it matches ``path``
     species: np.ndarray
     work: np.ndarray  # scratch of length ``d`` for the kernels
     pair_out: np.ndarray  # scratch of length ``N`` for the kernels
+
+
+class CppEnergyKernels:
+    """The C++ ``Energy`` cache (``pigs._core.testing.Energy``) behind the call signatures of
+    :class:`EnergyKernels`, so one set of assertions runs on both backends.
+
+    ``params``, ``cache`` and ``work`` arguments are accepted and ignored: the parameters live
+    in the plugins and the cache arrays are shared with the ``Energy`` at :meth:`bind`.
+
+    The binding API (fixed by the tests): ``Energy(plugins: list, strategy: str, v_slice,
+    e_particle, pair)`` with methods ``particle_energy(x_s, u_s, p, xp, up, species, pair_out)``,
+    ``slice_energy(x_s, u_s, species, e_out)``, ``delta(x_s, u_s, s, p, xp, up, species,
+    pair_out)``, ``commit(x_s, u_s, s, p, xp, up, species, dv, pair_out)`` and
+    ``recompute(x, u, species) -> drift``.
+    """
+
+    def __init__(self, plugins: list, strategy: CacheStrategy, cache: EnergyCache | None = None):
+        self.plugins = plugins  # keeps the plugins (and their cfuncs) alive
+        self.strategy: CacheStrategy = strategy
+        self.energy: Any = None
+        if cache is not None:
+            self.energy = importlib.import_module("pigs._core").testing.Energy(
+                plugins, strategy, cache.v_slice, cache.e_particle, cache.pair
+            )
+
+    def bind(self, cache: EnergyCache, strategy: CacheStrategy | None = None) -> CppEnergyKernels:
+        """A new object sharing the plugins, with an ``Energy`` over ``cache``'s arrays (and
+        optionally another cache ``strategy``: the plugins do not depend on it)."""
+        return CppEnergyKernels(self.plugins, strategy or self.strategy, cache)
+
+    def particle_energy(self, x_s, u_s, p, xp, up, species, params, pair_out, work):
+        return self.energy.particle_energy(x_s, u_s, p, xp, up, species, pair_out)
+
+    def slice_energy(self, x_s, u_s, species, params, e_out, work):
+        return self.energy.slice_energy(x_s, u_s, species, e_out)
+
+    def delta(self, x_s, u_s, s, p, xp, up, species, params, cache, pair_out, work):
+        return self.energy.delta(x_s, u_s, s, p, xp, up, species, pair_out)
+
+    def commit(self, x_s, u_s, s, p, xp, up, species, params, cache, dv, pair_out, work):
+        self.energy.commit(x_s, u_s, s, p, xp, up, species, dv, pair_out)
+
+    def recompute(self, x, u, species, params, cache):
+        return self.energy.recompute(x, u, species)
 
 
 def energy_setup(
@@ -291,19 +335,31 @@ def energy_setup(
     strategy: CacheStrategy = "particle",
     *,
     seed: int = 0,
-    kernels: EnergyKernels | None = None,
+    kernels: Any = None,
+    backend: str = "numba",
 ) -> EnergySetup:
     """A random path for ``system`` with the energy kernels of ``potential`` and a cache
     for ``strategy`` already filled. Call the kernels with ``potential.params``.
 
+    ``backend="cpp"`` gives a :class:`CppEnergyKernels` over the Numba-exported plugin of
+    ``potential`` (same call signatures; ``params`` and ``work`` are ignored).
+
     Pass ``kernels`` (built for the same potential, boundary and strategy) to reuse their
     compilation across systems that differ only in ``N`` or the seed."""
     path = make_path(system, grid, seed=seed)
+    cache = allocate_cache(path, strategy)
     if kernels is None:
         boundary = system.translation.boundary if system.translation else OpenBoundary()
         boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
-        kernels = make_energy_kernels(potential, boundary_kernels, strategy)
-    cache = allocate_cache(path, strategy)
+        if backend == "cpp":
+            plugin = importlib.import_module("pigs._plugins").energy_plugin(
+                potential, boundary_kernels
+            )
+            kernels = CppEnergyKernels([plugin], strategy)
+        else:
+            kernels = make_energy_kernels(potential, boundary_kernels, strategy)
+    if isinstance(kernels, CppEnergyKernels):
+        kernels = kernels.bind(cache, strategy)
     species = system.species_array()
     kernels.recompute(path.x, path.u, species, potential.params, cache)
     return EnergySetup(

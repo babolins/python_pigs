@@ -71,8 +71,7 @@ nothing for that degree of freedom.
 
 Multiply trial wavefunctions with `*`, which adds their $\ln\Psi_T$. As for potentials, the
 `params` of a product is the tuple of the factors' `params` in order. Change its values in
-place, or reassign it before you construct the `Simulation` (a `Simulation` captures the
-object, so a later reassignment has no effect):
+place or by assignment (copied into the existing arrays, so a built `Simulation` sees it):
 
 ```python
 import numpy as np

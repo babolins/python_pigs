@@ -5,8 +5,21 @@ references are plain Python: they evaluate ``ln Psi = sum_i f + sum_{i<j} w`` (w
 own minimum image) and assemble the gradients and Laplacians of the kinetic sum themselves
 from the derivative functions, so a mistake in the kernels' loops, signs or boundary
 handling cannot hide in a shared helper. The cross-term test is closed-form.
+
+Every behaviour test runs on two backends: "numba" (``make_trial_kernels``) and "cpp" (the
+C++ ``Trial`` fed by the Numba-exported plugin). Binding API under test (phase B2, team T)::
+
+    plugin = pigs._plugins.trial_plugin(trial, boundary_kernels)   # keeps cfuncs/params alive
+    t = pigs._core.testing.Trial(plugin)
+    t.log_ratio(x_end, u_end, p, xp, up, species) -> float
+    t.kinetic_local(x_end, u_end, lam, B, species) -> float
+
+i.e. the TrialKernels signatures without ``params`` (read live from the plugin) and ``work``
+(internal). Arrays are C-contiguous float64 (``species`` int64); ``p`` is an int.
+``_Kernels`` below adapts both backends to this one signature.
 """
 
+import importlib
 import math
 from typing import Any
 
@@ -19,7 +32,7 @@ from pigs.boundary import Boundary, OpenBoundary, PeriodicBox
 from pigs.dof import LinearRotor, Translation
 from pigs.system import System
 from pigs.trial.base import ConstantTrial, CustomTrial, TrialWavefunction
-from pigs.trial.kernels import TrialKernels, make_trial_kernels
+from pigs.trial.kernels import make_trial_kernels
 
 # ------------------------------------------------------------- the terms under test
 
@@ -59,14 +72,15 @@ def pair(dr, ui, uj, i, j, species_i, species_j, params):  # compiled test kerne
     _, g, _, _, m = params
     r_sq = _dot(dr, dr)
     a = g[species_i, species_j] * (1.0 + 0.1 * (i + j))
-    return a * math.exp(-r_sq) + m * _dot(ui, uj) * math.exp(-0.5 * r_sq)
+    return a * math.exp(-r_sq) + m[0] * _dot(ui, uj) * math.exp(-0.5 * r_sq)
 
 
 @njit(nogil=True)
 def pair_derivs(
     dr, ui, uj, i, j, species_i, species_j, params, grad_dr, grad_ui, grad_uj
 ):  # compiled test kernel
-    _, g, _, _, m = params
+    _, g, _, _, m_ = params
+    m = m_[0]
     r_sq = _dot(dr, dr)
     a = g[species_i, species_j] * (1.0 + 0.1 * (i + j))
     e1, e2 = math.exp(-r_sq), math.exp(-0.5 * r_sq)
@@ -91,12 +105,12 @@ def singular_one_body_derivs(x, u, p, species_p, params, grad_x, grad_u):  # com
 
 
 def make_params(scale: float = 1.0) -> tuple:
-    """Species-dependent ``(k (2,), g (2, 2) symmetric, c (3,), h (2,), m)``."""
+    """Species-dependent ``(k (2,), g (2, 2) symmetric, c (3,), h (2,), m (1,))``."""
     k = scale * np.array([0.6, 1.4])
     g = scale * np.array([[0.7, -0.4], [-0.4, 1.3]])
     c = np.array([0.3, -0.5, 0.8])
     h = scale * np.array([0.5, -0.8])
-    return k, g, c, h, 0.9 * scale
+    return k, g, c, h, np.array([0.9 * scale])
 
 
 PARAMS = make_params()
@@ -192,12 +206,40 @@ def make_system(kind: str, n: int) -> System:
     return System(n, rotation=LinearRotor(rot), species=species)
 
 
+BACKENDS = ["numba", "cpp"]
+
+
+class _Kernels:
+    """One call signature for both backends (see the module docstring)."""
+
+    def __init__(self, backend: str, trial: Any, boundary_kernels: Any) -> None:
+        self.trial = trial
+        self.backend = backend
+        if backend == "numba":
+            self._k = make_trial_kernels(trial, boundary_kernels)
+        else:
+            plugin = importlib.import_module("pigs._plugins").trial_plugin(trial, boundary_kernels)
+            self._plugin = plugin  # the C++ object borrows the plugin's table
+            self._t = importlib.import_module("pigs._core").testing.Trial(plugin)
+
+    def log_ratio(self, x_end, u_end, p, xp, up, species) -> float:
+        if self.backend == "cpp":
+            return self._t.log_ratio(x_end, u_end, p, xp, up, species)
+        work = np.empty(x_end.shape[1])
+        return self._k.log_ratio(x_end, u_end, p, xp, up, species, self.trial.params, work)
+
+    def kinetic_local(self, x_end, u_end, lam, B, species) -> float:
+        if self.backend == "cpp":
+            return self._t.kinetic_local(x_end, u_end, lam, B, species)
+        return self._k.kinetic_local(x_end, u_end, lam, B, species, self.trial.params)
+
+
 _BUILT: dict = {}
 
 
-def built(variant: str, kind: str) -> tuple[TrialWavefunction, TrialKernels]:
-    """The test trial and its kernels, compiled once per (variant, boundary)."""
-    key = (variant, boundary_kind(kind))
+def built(variant: str, kind: str, backend: str) -> tuple[TrialWavefunction, _Kernels]:
+    """The test trial and its kernels, compiled once per (variant, boundary, backend)."""
+    key = (variant, boundary_kind(kind), backend)
     if key not in _BUILT:
         trial = TrialWavefunction(
             one_body if variant in ("one", "both") else None,
@@ -207,7 +249,7 @@ def built(variant: str, kind: str) -> tuple[TrialWavefunction, TrialKernels]:
             PARAMS,
         )
         boundary = BOUNDARIES[key[1]].build_kernels(3 if key[1] == "open" else 2)
-        _BUILT[key] = (trial, make_trial_kernels(trial, boundary))
+        _BUILT[key] = (trial, _Kernels(backend, trial, boundary))
     return _BUILT[key]
 
 
@@ -220,7 +262,8 @@ def configuration(system: System, seed: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 CASES = [
-    pytest.param(kind, n, variant, id=f"{kind}-N{n}-{variant}")
+    pytest.param(backend, kind, n, variant, id=f"{backend}-{kind}-N{n}-{variant}")
+    for backend in BACKENDS
     for kind in KINDS
     for n in (1, 2, 4)
     for variant in VARIANTS
@@ -229,19 +272,19 @@ CASES = [
 # ------------------------------------------------------------------------ log_ratio
 
 
-@pytest.mark.parametrize(("kind", "n", "variant"), CASES)
-def test_log_ratio_matches_brute_force_difference(kind, n, variant):
+@pytest.mark.parametrize(("backend", "kind", "n", "variant"), CASES)
+def test_log_ratio_matches_brute_force_difference(backend, kind, n, variant):
     """``log_ratio`` equals ``ln Psi(new) - ln Psi(old)`` evaluated term by term in Python,
     for every moved particle, with one-body only, pair only and both, open and periodic
     boundaries, species-dependent params, N = 1, 2, 4 and absent DOFs."""
     system = make_system(kind, n)
-    _, kernels = built(variant, kind)
-    species, work = system.species_array(), np.empty(system.ndim)
+    _, kernels = built(variant, kind, backend)
+    species = system.species_array()
     x, u = configuration(system, 1)
     x_new, u_new = configuration(system, 2)
     for p in range(n):
         xp, up = x_new[p].copy(), u_new[p].copy()
-        got = kernels.log_ratio(x, u, p, xp, up, species, PARAMS, work)
+        got = kernels.log_ratio(x, u, p, xp, up, species)
         x2, u2 = x.copy(), u.copy()
         x2[p], u2[p] = xp, up
         bk = boundary_kind(kind)
@@ -251,32 +294,34 @@ def test_log_ratio_matches_brute_force_difference(kind, n, variant):
         assert got == pytest.approx(expected, rel=1e-10, abs=1e-12)
 
 
-def test_log_ratio_leaves_inputs_unchanged():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_log_ratio_leaves_inputs_unchanged(backend):
     """``log_ratio`` writes nothing but ``work``: every other argument is unchanged."""
     system = make_system("periodic", 3)
-    _, kernels = built("both", "periodic")
+    _, kernels = built("both", "periodic", backend)
     species = system.species_array()
     x, u = configuration(system, 3)
     x_new, u_new = configuration(system, 4)
     xp, up = x_new[1].copy(), u_new[1].copy()
     before = [a.copy() for a in (x, u, xp, up, species)]
     params_before = [a.copy() for a in PARAMS[:4]]
-    kernels.log_ratio(x, u, 1, xp, up, species, PARAMS, np.empty(2))
+    kernels.log_ratio(x, u, 1, xp, up, species)
     for a, b in zip((x, u, xp, up, species), before, strict=True):
         np.testing.assert_array_equal(a, b)
     for a, b in zip(PARAMS[:4], params_before, strict=True):
         np.testing.assert_array_equal(a, b)
 
 
-def test_pair_across_box_edge_uses_minimum_image():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_pair_across_box_edge_uses_minimum_image(backend):
     """On a periodic line of length 4, particles at 0.1 and 3.9 are 0.2 apart: moving
     particle 0 to 0.3 changes the pair separation from 0.2 to 0.4 (not from 3.8 to 3.6)."""
     box = PeriodicBox(4.0)
     trial = TrialWavefunction(None, None, pair, pair_derivs, PARAMS)
-    kernels = make_trial_kernels(trial, box.build_kernels(1))
+    kernels = _Kernels(backend, trial, box.build_kernels(1))
     x, u = np.array([[0.1], [3.9]]), np.empty((2, 0))
     species = np.array([0, 1])
-    got = kernels.log_ratio(x, u, 0, np.array([0.3]), np.empty(0), species, PARAMS, np.empty(1))
+    got = kernels.log_ratio(x, u, 0, np.array([0.3]), np.empty(0), species)
     # Particle 0 sits at x_0 - x_1 = +0.2 (image of -3.8) before and 0.4 after the move.
     e = np.empty(0)
     expected = pair(np.array([0.4]), e, e, 0, 1, 0, 1, PARAMS) - pair(
@@ -289,30 +334,31 @@ def test_pair_across_box_edge_uses_minimum_image():
     assert abs(naive - expected) > 1e-3  # the test would notice a missing minimum image
 
 
-def test_constant_trial_has_zero_kernels():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_constant_trial_has_zero_kernels(backend):
     """``Psi = 1``: zero log ratio and zero kinetic energy, for any configuration."""
     system = make_system("open", 3)
-    kernels = make_trial_kernels(ConstantTrial(), OpenBoundary().build_kernels(3))
+    kernels = _Kernels(backend, ConstantTrial(), OpenBoundary().build_kernels(3))
     x, u = configuration(system, 5)
     species = system.species_array()
-    assert kernels.log_ratio(x, u, 1, x[0], u[0], species, None, np.empty(3)) == 0.0
-    assert kernels.kinetic_local(x, u, system.lam_array(), system.B_array(), species, None) == 0.0
+    assert kernels.log_ratio(x, u, 1, x[0].copy(), u[0].copy(), species) == 0.0
+    assert kernels.kinetic_local(x, u, system.lam_array(), system.B_array(), species) == 0.0
 
 
 # --------------------------------------------------------------------- kinetic_local
 
 
-@pytest.mark.parametrize(("kind", "n", "variant"), CASES)
-def test_kinetic_local_matches_brute_force_assembly(kind, n, variant):
+@pytest.mark.parametrize(("backend", "kind", "n", "variant"), CASES)
+def test_kinetic_local_matches_brute_force_assembly(backend, kind, n, variant):
     """``kinetic_local`` equals ``sum_i -lam_i (L_x + |G_x|^2) - B_i (L_u + |G_u|^2)``
     assembled in Python from the derivative functions, with per-particle ``lam`` and
     ``B``, pair gradients distributed with opposite signs and Laplacians added to both."""
     system = make_system(kind, n)
-    _, kernels = built(variant, kind)
+    _, kernels = built(variant, kind, backend)
     lam, B, species = system.lam_array(), system.B_array(), system.species_array()
     for seed in (6, 7):
         x, u = configuration(system, seed)
-        got = kernels.kinetic_local(x, u, lam, B, species, PARAMS)
+        got = kernels.kinetic_local(x, u, lam, B, species)
         expected = ref_kinetic(x, u, lam, B, species, PARAMS, boundary_kind(kind), **flags(variant))
         assert got == pytest.approx(expected, rel=1e-10, abs=1e-12)
 
@@ -343,7 +389,8 @@ def quad_pair_derivs(
     return -2.0 * params[1] * dr.shape[0], 0.0, 0.0
 
 
-def test_kinetic_cross_term_closed_form():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_kinetic_cross_term_closed_form(backend):
     """N = 2, ``F = -alpha (|x1|^2 + |x2|^2) - b |x1 - x2|^2`` in d dimensions. With
     ``dr = x1 - x2``::
 
@@ -357,7 +404,7 @@ def test_kinetic_cross_term_closed_form():
     lam = np.array([0.7, 0.2])
     params = np.array([alpha, b])
     trial = TrialWavefunction(quad_one, quad_one_derivs, quad_pair, quad_pair_derivs, params)
-    kernels = make_trial_kernels(trial, OpenBoundary().build_kernels(d))
+    kernels = _Kernels(backend, trial, OpenBoundary().build_kernels(d))
     x, u = np.random.default_rng(8).standard_normal((2, d)), np.empty((2, 0))
     species = np.zeros(2, dtype=np.int64)
     dr = x[0] - x[1]
@@ -365,7 +412,7 @@ def test_kinetic_cross_term_closed_form():
     g2 = -2 * alpha * x[1] + 2 * b * dr
     lap = -2 * alpha * d - 2 * b * d
     expected = -lam[0] * (lap + g1 @ g1) - lam[1] * (lap + g2 @ g2)
-    got = kernels.kinetic_local(x, u, lam, np.zeros(2), species, params)
+    got = kernels.kinetic_local(x, u, lam, np.zeros(2), species)
     assert got == pytest.approx(expected, rel=1e-12)
     # The cross term is a visible part of the result.
     separate = -lam[0] * (lap + 4 * alpha**2 * x[0] @ x[0] + 4 * b**2 * dr @ dr)
@@ -373,14 +420,15 @@ def test_kinetic_cross_term_closed_form():
     assert abs(expected - separate) > 1e-2
     # log_ratio, closed form: move particle 1.
     xp = np.array([0.2, -0.4, 0.9])
-    got_ratio = kernels.log_ratio(x, u, 1, xp, np.empty(0), species, params, np.empty(d))
+    got_ratio = kernels.log_ratio(x, u, 1, xp, np.empty(0), species)
     want = -alpha * (xp @ xp - x[1] @ x[1]) - b * (
         (x[0] - xp) @ (x[0] - xp) - (x[0] - x[1]) @ (x[0] - x[1])
     )
     assert got_ratio == pytest.approx(want, rel=1e-12)
 
 
-def test_zero_lam_and_zero_B_skip_infinite_laplacians():
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_zero_lam_and_zero_B_skip_infinite_laplacians(backend):
     """Particle 0 has infinite Laplacians (translation and rotation). With ``lam_0 = B_0 = 0``
     the total is finite and equals the sum over the other contributions (particle 0 still
     feeds the gradients of the others through the pair term); with ``lam_0 > 0`` the
@@ -388,18 +436,18 @@ def test_zero_lam_and_zero_B_skip_infinite_laplacians():
     construction."""
     system = make_system("open", 3)
     trial = TrialWavefunction(one_body, singular_one_body_derivs, pair, pair_derivs, PARAMS)
-    kernels = make_trial_kernels(trial, OpenBoundary().build_kernels(3))
+    kernels = _Kernels(backend, trial, OpenBoundary().build_kernels(3))
     species = system.species_array()
     x, u = configuration(system, 9)
     lam, B = np.array([0.0, 0.5, 0.9]), np.array([0.0, 1.0, 2.0])
-    got = kernels.kinetic_local(x, u, lam, B, species, PARAMS)
+    got = kernels.kinetic_local(x, u, lam, B, species)
     assert math.isfinite(got)
     expected = ref_kinetic(x, u, lam, B, species, PARAMS, "open")  # finite derivatives
     assert got == pytest.approx(expected, rel=1e-10)
     lam_on = np.array([0.5, 0.5, 0.9])
-    assert not math.isfinite(kernels.kinetic_local(x, u, lam_on, B, species, PARAMS))
+    assert not math.isfinite(kernels.kinetic_local(x, u, lam_on, B, species))
     B_on = np.array([1.0, 1.0, 2.0])
-    assert not math.isfinite(kernels.kinetic_local(x, u, lam, B_on, species, PARAMS))
+    assert not math.isfinite(kernels.kinetic_local(x, u, lam, B_on, species))
 
 
 # ------------------------------------------------------------------- other behaviour
@@ -427,11 +475,12 @@ def test_custom_trial_passes_straight_through():
     assert built_[1].py_func is user[1].py_func
 
 
-def test_params_reassignment_does_not_recompile():
+def test_params_reassignment_does_not_recompile():  # Numba-only: params are a call argument
     """``params`` is a runtime argument: new values of the same types reuse the compiled
     kernels, and the results follow the new values."""
     system = make_system("open", 3)
-    trial, kernels = built("both", "open")
+    trial = built("both", "open", "numba")[0]
+    kernels = make_trial_kernels(trial, OpenBoundary().build_kernels(3))
     species, work = system.species_array(), np.empty(3)
     lam, B = system.lam_array(), system.B_array()
     x, u = configuration(system, 10)
@@ -449,3 +498,33 @@ def test_params_reassignment_does_not_recompile():
     want_r = ln_psi(x2, u2, species, new, "open") - ln_psi(x, u, species, new, "open")
     assert r == pytest.approx(want_r, rel=1e-10, abs=1e-12)
     assert k == pytest.approx(ref_kinetic(x, u, lam, B, species, new, "open"), rel=1e-10)
+
+
+@njit(nogil=True)
+def scaled_ratio(x_end, u_end, p, xp, up, species, params, work):  # compiled test kernel
+    s = 0.0
+    for a in range(xp.shape[0]):
+        s += xp[a] * xp[a] - x_end[p, a] * x_end[p, a]
+    return params[0][0] * s + params[1][species[p]]
+
+
+@njit(nogil=True)
+def scaled_kinetic(x_end, u_end, lam, B, species, params):  # compiled test kernel
+    return params[0][0] * np.sum(x_end) - np.sum(lam) * params[1][0] + np.sum(B * u_end[:, 0])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_custom_trial_uses_its_params_and_arguments(backend):
+    """A ``CustomTrial`` with a tuple of params: both kernels see the arguments (including
+    ``species``, ``lam``, ``B``) and the params, on both backends."""
+    params = (np.array([0.7]), np.array([0.2, -1.3]))
+    trial = CustomTrial(scaled_ratio, scaled_kinetic, params=params)
+    kernels = _Kernels(backend, trial, OpenBoundary().build_kernels(3))
+    system = make_system("open", 3)
+    species, lam, B = system.species_array(), system.lam_array(), system.B_array()
+    x, u = configuration(system, 12)
+    xp = np.array([0.3, -0.2, 0.5])
+    got = kernels.log_ratio(x, u, 1, xp, u[1].copy(), species)
+    assert got == pytest.approx(0.7 * (xp @ xp - x[1] @ x[1]) + params[1][species[1]], rel=1e-12)
+    want = 0.7 * x.sum() - lam.sum() * 0.2 + (B * u[:, 0]).sum()
+    assert kernels.kinetic_local(x, u, lam, B, species) == pytest.approx(want, rel=1e-12)

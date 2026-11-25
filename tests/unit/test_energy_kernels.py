@@ -1,5 +1,12 @@
 """Tests for pigs.potentials.kernels: energy kernels, cache strategies, commit and drift.
 
+Every test that exercises the kernels runs on two backends through the ``backend`` fixture:
+the Numba ``EnergyKernels`` and the C++ ``Energy`` cache (``pigs._core.testing.Energy``)
+built from the Numba-exported plugin (``pigs._plugins.energy_plugin``), behind the same call
+signatures (``tests/helpers/harness.CppEnergyKernels``; see its docstring for the binding
+API). The C++ backend ignores the ``params``/``work``/``cache`` arguments. Tests of the
+plugins themselves are in ``test_energy_plugins.py``.
+
 The tests are deterministic (fixed seeds, exact agreement with a brute-force reference).
 The reference potential is written twice: as ``@njit`` functions for the kernels and as
 plain NumPy below, so a mistake in the kernels cannot hide in a shared helper. It depends
@@ -13,7 +20,7 @@ import numpy as np
 import pytest
 from numba import njit
 
-from helpers.harness import energy_setup, no_new_compilation
+from helpers.harness import BACKENDS, CppEnergyKernels, energy_setup, no_new_compilation
 from pigs.boundary import OpenBoundary, PeriodicBox
 from pigs.dof import LinearRotor, Translation
 from pigs.path import TimeGrid
@@ -28,6 +35,12 @@ from pigs.system import System
 
 STRATEGIES: list[CacheStrategy] = ["none", "particle", "pair"]
 GRID = TimeGrid(1.0, 5)
+
+
+@pytest.fixture(params=BACKENDS)
+def backend(request: pytest.FixtureRequest) -> str:
+    return request.param
+
 
 # ------------------------------------------------------------- the potential under test
 
@@ -149,15 +162,25 @@ def replay_for(kernels):
     return _REPLAYS[id(kernels)][1]
 
 
-def setup(kind, n, strategy: CacheStrategy = "particle", *, cutoff=math.inf, seed=0):
+def setup(
+    kind,
+    n,
+    strategy: CacheStrategy = "particle",
+    *,
+    cutoff=math.inf,
+    seed=0,
+    backend="numba",
+):
     """``(system, potential, EnergySetup)`` for the reference potential. The kernels are
     stateless (all mutable state lives in the returned ``EnergySetup``), so they are compiled
-    once per ``(kind, strategy, cutoff)``, which keeps the suite fast."""
+    once per ``(kind, strategy, cutoff)`` (the C++ plugin once per ``(kind, cutoff)``, as it
+    does not depend on the strategy), which keeps the suite fast."""
     system = make_system(kind, n)
-    key = kind, strategy, cutoff
+    key = backend, kind, "-" if backend == "cpp" else strategy, cutoff
     if key not in _COMPILED:
         potential = Potential(one_body, pair, make_params(), cutoff=cutoff)
-        _COMPILED[key] = potential, energy_setup(system, GRID, potential, strategy).kernels
+        st = energy_setup(system, GRID, potential, strategy, backend=backend)
+        _COMPILED[key] = potential, st.kernels
     potential, kernels = _COMPILED[key]
     return (
         system,
@@ -172,12 +195,12 @@ def setup(kind, n, strategy: CacheStrategy = "particle", *, cutoff=math.inf, see
 @pytest.mark.parametrize("cutoff", [math.inf, 1.5])
 @pytest.mark.parametrize("n", [1, 2, 5])
 @pytest.mark.parametrize("kind", KINDS)
-def test_particle_energy_matches_brute_force(kind, n, cutoff):
+def test_particle_energy_matches_brute_force(kind, n, cutoff, backend):
     """particle_energy equals the brute-force one-body plus pair sum; pair_out[j] holds each
     partner's term and pair_out[p] is left untouched. Covers open and periodic boundaries,
     species-dependent params, N = 1 (no pairs), N = 2, an absent translation or rotation
     (zero-width x or u) and pairs beyond a cutoff."""
-    system, potential, st = setup(kind, n, cutoff=cutoff)
+    system, potential, st = setup(kind, n, cutoff=cutoff, backend=backend)
     params = potential.params
     x_before, u_before = st.path.x.copy(), st.path.u.copy()
     rng = np.random.default_rng(1)
@@ -201,10 +224,10 @@ def test_particle_energy_matches_brute_force(kind, n, cutoff):
 @pytest.mark.parametrize("cutoff", [math.inf, 1.5])
 @pytest.mark.parametrize("n", [1, 2, 5])
 @pytest.mark.parametrize("kind", KINDS)
-def test_slice_energy_matches_brute_force(kind, n, cutoff):
+def test_slice_energy_matches_brute_force(kind, n, cutoff, backend):
     """slice_energy counts each pair once and fills e_out with the per-particle energies, so
     sum(e_out) = V_one + 2 V_pair."""
-    system, potential, st = setup(kind, n, cutoff=cutoff)
+    system, potential, st = setup(kind, n, cutoff=cutoff, backend=backend)
     params = potential.params
     for s in range(GRID.n_slices):
         x_s, u_s = st.path.x[s], st.path.u[s]
@@ -216,11 +239,11 @@ def test_slice_energy_matches_brute_force(kind, n, cutoff):
         assert e_out.sum() == pytest.approx(v_one.sum() + pairs.sum(), abs=1e-12)
 
 
-def test_pair_beyond_cutoff_contributes_nothing():
+def test_pair_beyond_cutoff_contributes_nothing(backend):
     """Two particles farther apart than the cutoff do not interact; closer ones do."""
     system = System(2, Translation(1, 0.5, OpenBoundary()), species=[0, 0])
     potential = Potential(pair=pair, params=make_params(), cutoff=1.0)
-    st = energy_setup(system, GRID, potential)
+    st = energy_setup(system, GRID, potential, backend=backend)
     x_s, u_s = np.array([[0.0], [0.5]]), np.zeros((2, 0))
     pair_out = np.full(2, np.nan)
     args = (x_s, u_s, 0, x_s[0], u_s[0], st.species, potential.params, pair_out, st.work)
@@ -234,7 +257,7 @@ def test_pair_beyond_cutoff_contributes_nothing():
 
 @pytest.mark.parametrize("kind", ["open", "periodic"])
 @pytest.mark.parametrize("which", ["one_body", "pair", "neither"])
-def test_potentials_without_a_term(kind, which):
+def test_potentials_without_a_term(kind, which, backend):
     """One-body-only, pair-only and empty potentials: V matches the reference."""
     system = make_system(kind, 4)
     params = make_params()
@@ -243,7 +266,7 @@ def test_potentials_without_a_term(kind, which):
         pair if which == "pair" else None,
         params,
     )
-    st = energy_setup(system, GRID, potential)
+    st = energy_setup(system, GRID, potential, backend=backend)
     for s in range(GRID.n_slices):
         v_one, pairs = ref_slice(
             system,
@@ -290,6 +313,15 @@ def run_moves(system, st, params, count, *, accept_prob, seed):
         xs = system.translation.boundary.wrapped(xs)
     accept = rng.uniform(size=count) < accept_prob
     dvs = np.empty(count)
+    if isinstance(st.kernels, CppEnergyKernels):  # a Python loop over the C++ calls
+        for k in range(count):
+            s, p = ss[k], ps[k]
+            x_s, u_s = st.path.x[s], st.path.u[s]
+            args = (x_s, u_s, s, p, xs[k], us[k], st.species)
+            dvs[k] = st.kernels.delta(*args, params, st.cache, st.pair_out, st.work)
+            if accept[k]:
+                st.kernels.commit(*args, params, st.cache, dvs[k], st.pair_out, st.work)
+        return dvs
     replay = replay_for(st.kernels)
     replay(
         st.path.x, st.path.u, st.species, params, st.cache, st.pair_out, st.work,
@@ -309,14 +341,14 @@ def assert_cache_matches_brute_force(system, st, params, cutoff):
 
 
 @pytest.mark.parametrize("kind", ["periodic", "open"])
-def test_cache_strategies_agree(kind):
+def test_cache_strategies_agree(kind, backend):
     """After 10^4 random accepted and rejected single-particle updates, "none", "particle" and
     "pair" give identical ΔV sequences (to 1e-12) and identical caches and paths, and all
     match a brute-force evaluation of the final path."""
     cutoff = 1.5
     results = {}
     for strategy in STRATEGIES:
-        system, potential, st = setup(kind, 6, strategy, cutoff=cutoff, seed=3)
+        system, potential, st = setup(kind, 6, strategy, cutoff=cutoff, seed=3, backend=backend)
         dvs = run_moves(system, st, potential.params, 10_000, accept_prob=0.5, seed=4)
         results[strategy] = (dvs, st)
         assert_cache_matches_brute_force(system, st, potential.params, cutoff)
@@ -341,18 +373,18 @@ def test_cache_strategies_agree(kind):
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-def test_commit_keeps_cache_consistent(strategy):
+def test_commit_keeps_cache_consistent(strategy, backend):
     """After 10^5 commits, recompute() reports a drift below 1e-10."""
-    system, potential, st = setup("periodic", 8, strategy, seed=5)
+    system, potential, st = setup("periodic", 8, strategy, seed=5, backend=backend)
     run_moves(system, st, potential.params, 100_000, accept_prob=1.0, seed=6)
     drift = st.kernels.recompute(st.path.x, st.path.u, st.species, potential.params, st.cache)
     assert drift < 1e-10
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-def test_recompute_detects_and_repairs_corruption(strategy):
+def test_recompute_detects_and_repairs_corruption(strategy, backend):
     """Positive control: a perturbed cache entry is reported as drift and fixed."""
-    _, potential, st = setup("open", 4, strategy)
+    _, potential, st = setup("open", 4, strategy, backend=backend)
     st.cache.v_slice[2] += 1e-3
     drift = st.kernels.recompute(st.path.x, st.path.u, st.species, potential.params, st.cache)
     assert drift == pytest.approx(1e-3, rel=1e-6)
@@ -369,8 +401,8 @@ def test_recompute_detects_and_repairs_corruption(strategy):
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-def test_delta_changes_neither_cache_nor_path(strategy):
-    system, potential, st = setup("periodic", 4, strategy)
+def test_delta_changes_neither_cache_nor_path(strategy, backend):
+    system, potential, st = setup("periodic", 4, strategy, backend=backend)
     x0, u0 = st.path.x.copy(), st.path.u.copy()
     caches = [a.copy() for a in st.cache]
     xs, us = random_moves(system, np.random.default_rng(0), 1)
@@ -385,9 +417,9 @@ def test_delta_changes_neither_cache_nor_path(strategy):
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-def test_commit_with_aliased_proposal(strategy):
+def test_commit_with_aliased_proposal(strategy, backend):
     """commit accepts xp, up that alias x_s[p], u_s[p] (a move written in place)."""
-    system, potential, st = setup("periodic", 3, strategy)
+    system, potential, st = setup("periodic", 3, strategy, backend=backend)
     x_s, u_s = st.path.x[0], st.path.u[0]
     x_s[1], u_s[1] = random_moves(system, np.random.default_rng(1), 1)[0][0], u_s[0]
     x_before = x_s.copy()
@@ -421,7 +453,7 @@ def counting_pair(dr, ui, uj, i, j, species_i, species_j, params):  # compiled t
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-def test_pair_call_counts(strategy):
+def test_pair_call_counts(strategy, backend):
     """With "particle", a proposal costs N - 1 pair calls and an accepted one 2(N - 1); "pair"
     pays N - 1 either way and "none" 2(N - 1) either way."""
     counter = np.zeros(1)
@@ -434,7 +466,7 @@ def test_pair_call_counts(strategy):
             "pair": (n - 1, 0),
         }[strategy]
         system = System(n, Translation(1, 0.5, OpenBoundary()))
-        st = energy_setup(system, GRID, potential, strategy, kernels=kernels)
+        st = energy_setup(system, GRID, potential, strategy, kernels=kernels, backend=backend)
         kernels = st.kernels
         counter[0] = 0.0
         x_s, u_s = st.path.x[2], st.path.u[2]
@@ -511,13 +543,13 @@ def custom_slice_energy(x_s, u_s, species, params, e_out):  # compiled test kern
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-def test_custom_potential_runs_through_every_strategy(strategy):
+def test_custom_potential_runs_through_every_strategy(strategy, backend):
     """A CustomPotential equal to the Potential gives the same ΔV sequence and cache."""
-    system, reference, st_ref = setup("open", 5, strategy, seed=7)
+    system, reference, st_ref = setup("open", 5, strategy, seed=7, backend=backend)
     params = reference.params
     custom = CustomPotential(custom_particle_energy, custom_slice_energy, params)
     runs = []
-    for st in (energy_setup(system, GRID, custom, strategy, seed=7), st_ref):
+    for st in (energy_setup(system, GRID, custom, strategy, seed=7, backend=backend), st_ref):
         dvs = run_moves(system, st, params, 2_000, accept_prob=0.5, seed=8)
         runs.append((dvs, st))
     np.testing.assert_allclose(runs[0][0], runs[1][0], atol=1e-12, rtol=0)
@@ -528,7 +560,8 @@ def test_custom_potential_runs_through_every_strategy(strategy):
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_changing_params_does_not_recompile(strategy):
-    """params is a runtime argument: new values (same types) reuse the compiled kernels."""
+    """params is a runtime argument: new values (same types) reuse the compiled kernels.
+    (Numba backend only; the C++ plugins read their params live: test_energy_plugins.py.)"""
     system, potential, st = setup("periodic", 4, strategy)
     xs, us = random_moves(system, np.random.default_rng(2), 1)
 
@@ -548,10 +581,109 @@ def test_changing_params_does_not_recompile(strategy):
         return e
 
     first = call(potential.params)
-    with no_new_compilation(*st.kernels, potential.one_body, potential.pair):  # type: ignore[arg-type]  # the kernels are dispatchers
+    with no_new_compilation(*st.kernels, potential.one_body, potential.pair):
         second = call(make_params(2.0))
     expected, _ = ref_particle(
         system, st.path.x[1], st.path.u[1], 0, xs[0], us[0], make_params(2.0)
     )
     assert second == pytest.approx(expected, abs=1e-12)
     assert second != pytest.approx(first)
+
+
+# ------------------------------------------------------------ sums, many-body potentials
+
+
+@njit(nogil=True)
+def trap(x, u, p, species_p, params):  # compiled test kernel: harmonic trap, no pair
+    e = 0.0
+    for a in range(x.shape[0]):
+        e += 0.5 * params[0] * x[a] * x[a]
+    return e
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+def test_sum_of_potentials_matches_the_combined_potential(strategy, backend):
+    """``pair-only + one-body-only`` equals the reference potential with both terms: same
+    ΔV sequence and caches."""
+    system = make_system("periodic", 5)
+    params = make_params()
+    pair_only = Potential(pair=pair, params=params)
+    one_only = Potential(one_body=one_body, params=params)
+    both = pair_only + one_only
+    runs = []
+    for pot in (both, Potential(one_body, pair, params)):
+        st = energy_setup(system, GRID, pot, strategy, seed=11, backend=backend)
+        runs.append((run_moves(system, st, pot.params, 1_000, accept_prob=0.5, seed=12), st))
+    np.testing.assert_allclose(runs[0][0], runs[1][0], atol=1e-12, rtol=0)
+    for a, b in zip(runs[0][1].cache, runs[1][1].cache, strict=True):
+        np.testing.assert_allclose(a, b, atol=1e-12, rtol=0)
+    assert_cache_matches_brute_force(system, runs[0][1], params, math.inf)
+
+
+def three_body_particle_energy(x_s, u_s, p, xp, up, species, params, pair_out):  # compiled below
+    # many-body: the energy of p depends on the product of its distances to all others, so
+    # pair_out[j] is NOT the change of j's energy (the strategies need "none")
+    e = 0.0
+    for j in range(x_s.shape[0]):
+        if j != p:
+            e += params[0] * math.exp(-np.sum((xp - x_s[j]) ** 2))
+            pair_out[j] = 0.0
+    return e + params[0] * math.exp(-np.sum(xp**2) * x_s.shape[0])
+
+
+def three_body_slice_energy(x_s, u_s, species, params, e_out):  # compiled below
+    n = x_s.shape[0]
+    total = 0.0
+    for p in range(n):
+        e_out[p] = params[0] * math.exp(-np.sum(x_s[p] ** 2) * n)
+        total += e_out[p]
+    for i in range(n):
+        for j in range(i):
+            v = params[0] * math.exp(-np.sum((x_s[i] - x_s[j]) ** 2))
+            e_out[i] += v
+            e_out[j] += v
+            total += v
+    return total
+
+
+def many_body_potential() -> CustomPotential:
+    potential = CustomPotential(
+        njit(nogil=True)(three_body_particle_energy),
+        njit(nogil=True)(three_body_slice_energy),
+        np.array([0.7]),
+    )
+    potential.pairwise = False
+    return potential
+
+
+def test_many_body_custom_potential_with_strategy_none(backend):
+    """A many-body CustomPotential works with "none": its ΔV equals the difference of the
+    brute-force slice energies. (Numba: no flag, every strategy is accepted.)"""
+    system = System(4, Translation(2, 0.5, OpenBoundary()))
+    potential = many_body_potential()
+    st = energy_setup(system, GRID, potential, "none", backend=backend)
+    rng = np.random.default_rng(0)
+    xs, us = random_moves(system, rng, 10)
+    for k in range(10):
+        s, p = int(rng.integers(GRID.n_slices)), int(rng.integers(4))
+        dv = st.kernels.delta(
+            st.path.x[s], st.path.u[s], s, p, xs[k], us[k], st.species, potential.params,
+            st.cache, st.pair_out, st.work,
+        )  # fmt: skip
+        e_out = np.empty(4)
+        v0 = st.kernels.slice_energy(
+            st.path.x[s], st.path.u[s], st.species, potential.params, e_out, st.work
+        )
+        x2 = st.path.x[s].copy()
+        x2[p] = xs[k]
+        v1 = st.kernels.slice_energy(x2, st.path.u[s], st.species, potential.params, e_out, st.work)
+        assert dv == pytest.approx(v1 - v0, abs=1e-12)
+
+
+@pytest.mark.parametrize("strategy", ["particle", "pair"])
+def test_many_body_custom_potential_rejects_pair_caches(strategy):
+    """The ABI's ``pairwise = 0`` (a CustomPotential with ``pairwise = False``) makes the C++
+    Energy raise ValueError for "particle" and "pair"."""
+    system = System(4, Translation(2, 0.5, OpenBoundary()))
+    with pytest.raises(ValueError, match=r"pairwise|many-body|none"):
+        energy_setup(system, GRID, many_body_potential(), strategy, backend="cpp")

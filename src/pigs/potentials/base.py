@@ -8,10 +8,11 @@ User functions must be ``@numba.njit``-compilable and have these signatures::
 ``x``/``u`` are the position (length d) and orientation (length 3, or 0 if absent) of one
 particle; ``dr`` is the minimum-image displacement ``x_i - x_j`` supplied by the boundary.
 ``pair`` must be symmetric under ``i <-> j`` (checked by
-:func:`pigs.testing.check_potential`, not on every call). ``params`` is any
-Numba-compatible object (float array, tuple of arrays, ...); it is passed at runtime, so
-changing parameter values (in place, e.g. ``params[0] = 2.0``) does not trigger
-recompilation.
+:func:`pigs.testing.check_potential`, not on every call). ``params`` is
+``None``, a float64 array, or a tuple of float64 arrays (other numeric values are
+converted; anything else raises ``TypeError``); it is passed at runtime, so changing
+values (in place, ``params[0] = 2.0``, or by assignment, which copies into the existing
+buffers) does not trigger recompilation.
 
 A :class:`Potential` exposes combined compiled kernels ``one_body`` and ``pair`` with the
 same signatures, taking the potential's ``params``; the energy layer
@@ -28,6 +29,7 @@ from numba import njit
 from numba.core.dispatcher import Dispatcher
 
 from pigs._errmodel import numpy_error_model
+from pigs._params import get_params, set_params
 from pigs.system import System
 
 
@@ -203,7 +205,8 @@ class Potential:
     pair
         Pair term, or ``None``.
     params
-        Runtime parameters passed to both functions.
+        Runtime parameters passed to both functions: ``None``, a float64 array (other
+        numeric values are converted), or a tuple of such arrays.
     name
         Optional label (used in diagnostics).
     cutoff
@@ -234,9 +237,10 @@ class Potential:
     params
         For one term, that term's ``params``; for a sum, the flat tuple of each term's
         ``params`` in order (term ``k`` receives ``params[k]``). Change values in place
-        (``pot.params[0] = 2.0``): nothing recompiles. A ``Simulation`` captures the
-        object at construction, so reassigning ``params`` only has an effect before it
-        is built.
+        (``pot.params[0] = 2.0``) or by assignment (``pot.params = (3.0, 4.0)``, copied into
+        the existing buffers; a different structure raises ``ValueError``): nothing
+        recompiles and a built ``Simulation`` sees the change. ``A + B`` references the
+        terms' own arrays, so ``A.params[0] = 2`` also changes the sum.
     name
         Label, or ``None``.
     has_one_body, has_pair
@@ -301,8 +305,13 @@ class Potential:
         params = self._term_params() + other._term_params()
         result = Potential()
         result._set_terms(terms, None)
-        result.params = params if len(terms) > 1 else (params[0] if terms else None)
+        result._params = params if len(terms) > 1 else (params[0] if terms else None)
         return result
+
+    _params: Any
+    params = property(get_params, set_params)
+    #: Always pairwise (one-body plus pair terms): every cache strategy applies.
+    pairwise = True
 
     def validate(self, system: System) -> None:
         """Check the potential against ``system``; raises ``ValueError`` (or whatever a
@@ -347,6 +356,9 @@ class CustomPotential:
     whole change in particle ``j``'s energy when ``p`` moves, which holds for pairwise
     interactions only; a genuinely many-body potential must use ``cache="none"``, which
     needs only ``particle_energy(new) - particle_energy(old) == ΔV``.
+
+    Pass ``pairwise=False`` for such a many-body potential: the cache strategies
+    ``"particle"`` and ``"pair"`` are then rejected by the C++ engine (``cache="none"`` only).
     """
 
     def __init__(
@@ -355,13 +367,18 @@ class CustomPotential:
         slice_energy: Callable,
         params: Any = None,
         name: str | None = None,
+        pairwise: bool = True,
     ) -> None:
         _check_dispatcher(particle_energy, "particle_energy")
         _check_dispatcher(slice_energy, "slice_energy")
         self.particle_energy = particle_energy
         self.slice_energy = slice_energy
+        self.pairwise = pairwise
         self.params = params
         self.name = name
+
+    _params: Any
+    params = property(get_params, set_params)
 
     def validate(self, system: System) -> None:
         """Nothing to check: the kernels are the user's responsibility."""

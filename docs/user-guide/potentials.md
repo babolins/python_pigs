@@ -99,8 +99,10 @@ print(len(total.params))  # 2: one entry per term
 
 Because the parameters are runtime arguments, a parameter scan does not recompile anything.
 Change the values in place (`total.params[0][0] = 2.0`), or assign `total.params` a new tuple
-before you construct the `Simulation`: a `Simulation` captures the `params` object when it
-is built, so reassigning `total.params` afterwards has no effect on it.
+of the same structure: the values are copied into the existing arrays, so a built `Simulation`
+sees either. A sum references its terms' own arrays, so changing `total.params` also changes
+the terms it was built from (and the other way round). Assigning a different structure
+raises `ValueError`: build a new `Potential`.
 
 ## Writing your own
 
@@ -159,9 +161,10 @@ Rules and tips:
 - **Put every parameter in `params`.** Numba freezes global variables at compile time, so
   changing a module-level constant afterwards silently has no effect. `params` is passed at
   call time, so you can change its values in place between runs (`soft.params[0, 0] = 2.0`)
-  without recompiling. Reassigning `soft.params` only works before you construct the
-  `Simulation`, which captures the object. It can be an array, a
-  tuple of arrays, or any other Numba-compatible value. Species tables go there too
+  without recompiling. Assigning `soft.params` copies into the existing arrays, so a built
+  `Simulation` sees it. It is `None`, a float64 array (other numbers are converted), or a
+  tuple of such arrays; its shape is fixed once built. A change of a potential's params between
+  sweeps is detected and the energies are recomputed automatically. Species tables go there too
   (`params[si, sj]` above).
 - **Division by zero gives `inf` or `nan`; it does not raise.** `pigs` recompiles your
   functions with Numba's `error_model="numpy"` (a division by zero in the default

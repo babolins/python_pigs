@@ -395,10 +395,11 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
   Python objects.
 - **Put every parameter in `params`.** Numba freezes global variables at compile time, so
   changing a global afterwards has no effect. Values in `params` are read at call time, so
-  change them in place (`pot.params[0] = 2.0`) without recompiling, or reassign `pot.params`
-  before you construct the `Simulation` (it captures the object at construction, so a later
-  reassignment does not reach it). `params` can be an array, a tuple of arrays, or any other
-  Numba-compatible value.
+  change them in place (`pot.params[0] = 2.0`) or assign `pot.params = ...` (copied into the
+  existing arrays, so a built `Simulation` sees it) without recompiling. `params` is `None`,
+  a float64 array (other numbers are converted), or a tuple of such arrays; the shape cannot
+  change after construction. Changing a potential's params between sweeps is detected and the
+  energies are recomputed automatically.
 - **Division by zero gives `inf` or `nan`, it does not raise.** `pigs` recompiles your functions
   with Numba's `error_model="numpy"`, and a move whose energy is not finite is rejected. Helper
   functions that you call and that divide should be declared
@@ -480,7 +481,7 @@ trial = pigs.GaussianTrial(0.2) * jastrow
 - **Composition and parameters.** Multiply trial wavefunctions with `*`; `params` then
   becomes a tuple, one entry per term, as for potentials. `ConstantTrial` has no terms and
   adds no entry, so `GaussianTrial * PairGaussianTrial * ConstantTrial` has two. Change
-  values in place, or reassign it before you construct the `Simulation`.
+  values in place or by assignment; a built `Simulation` sees both.
 - **Division by zero gives `inf` or `nan`, it does not raise** (your functions are recompiled
   with `error_model="numpy"`, and a non-finite proposal is rejected). Helpers that divide
   should be declared `@njit(error_model="numpy")`.

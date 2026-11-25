@@ -60,4 +60,6 @@ NB_MODULE(_core, m) {
     pigs::bind_translation(testing);
     pigs::bind_rotor(testing);
     pigs::bind_action(testing);
+    pigs::bind_energy(testing);
+    pigs::bind_trial(testing);
 }

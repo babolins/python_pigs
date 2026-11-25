@@ -79,6 +79,13 @@ class BlockResult:
     wall_time: float
 
 
+def _leaves(params: Any) -> list[Any]:
+    """The arrays (or ``None``) of a params structure, flattened."""
+    if isinstance(params, tuple):
+        return [leaf for p in params for leaf in _leaves(p)]
+    return [params]
+
+
 class Simulation:
     """A PIGS simulation.
 
@@ -240,6 +247,7 @@ class Simulation:
             potential.params,
             trial.params,
         )
+        self._snapshot_params()
         self._scratch = allocate_scratch(system, grid)
         self._view = self.path.view()
         for obs in self._observables:
@@ -282,7 +290,19 @@ class Simulation:
 
     def step(self, n: int) -> None:
         """Run ``n`` move attempts (for custom drivers). Does not count as a sweep."""
+        self._sync_potential_params()
         self._run_steps(self._state, self._scratch, self.rng, self._scales, n, self._counts)
+
+    def _snapshot_params(self) -> None:
+        """Remember the potential's parameter values the energy caches correspond to."""
+        self._params_snapshot = [np.array(a) for a in _leaves(self._state.potential_params)]
+
+    def _sync_potential_params(self) -> None:
+        """Recompute the energy caches if the potential's params changed since they were
+        computed (a sweep on stale caches would mix old and new physics)."""
+        live = _leaves(self._state.potential_params)
+        if any(not np.array_equal(a, b) for a, b in zip(live, self._params_snapshot, strict=True)):
+            self.recompute_energies()
 
     def equilibrate(
         self, n_sweeps: int, *, tune: bool = False, target_acceptance: float = 0.5
@@ -440,6 +460,7 @@ class Simulation:
 
     def measure(self) -> dict[str, np.ndarray]:
         """Evaluate every observable on the current path (one sample each)."""
+        self._sync_potential_params()
         return {obs.name: np.asarray(obs.measure(self._view)) for obs in self._observables}
 
     # -- inspection ----------------------------------------------------------------------
@@ -464,7 +485,9 @@ class Simulation:
     def recompute_energies(self) -> float:
         """Recompute every cached energy from scratch; return the largest drift found."""
         st = self._state
-        return self.energy_kernels.recompute(st.x, st.u, st.species, st.potential_params, st.cache)
+        drift = self.energy_kernels.recompute(st.x, st.u, st.species, st.potential_params, st.cache)
+        self._snapshot_params()
+        return drift
 
     # -- checkpointing -------------------------------------------------------------------
 
@@ -543,5 +566,6 @@ class Simulation:
         restore_rng_state(self.rng, str(state["rng"]))
         for key, arr in arrays.items():
             arr[...] = state[key]
+        self._snapshot_params()  # the restored caches correspond to the current params
         self._sweeps_since_check = int(state["sweeps_since_check"])
         self._blocks_done = int(state["blocks_done"])

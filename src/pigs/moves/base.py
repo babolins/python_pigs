@@ -81,9 +81,9 @@ class MoveState(NamedTuple):
     species: np.ndarray
     #: Energy cache of the path (shares ``v_slice`` and ``e_particle`` with the ``Path``).
     cache: EnergyCache
-    #: ``Potential.params`` (any Numba-compatible value, including ``None``).
+    #: ``Potential.params`` (``None``, a float64 array, or a tuple of arrays).
     potential_params: Any
-    #: ``TrialWavefunction.params`` (any Numba-compatible value, including ``None``).
+    #: ``TrialWavefunction.params`` (``None``, a float64 array, or a tuple of arrays).
     trial_params: Any
 
 

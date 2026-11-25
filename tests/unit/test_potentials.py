@@ -166,7 +166,8 @@ def test_sum_uses_reassigned_params():
     total = a + b
     total.params = (np.array([0.0]), np.array([2.0]))
     assert call_one(total) == pytest.approx(0.25)
-    assert call_one(total + a) == pytest.approx(0.25 + 0.5)
+    # params rule changed: assigning to `total` copies into a's and b's own buffers, so a is now 0
+    assert call_one(total + a) == pytest.approx(0.25 + 0.0)
 
 
 def test_add_non_potential_raises():

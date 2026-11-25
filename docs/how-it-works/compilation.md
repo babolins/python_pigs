@@ -88,14 +88,13 @@ recompile. `pigs` uses this on purpose for structure and avoids it for values:
   of bisection levels) are closed over by the kernels. They belong to the one build, are
   read-only afterwards, and are never shared through global state.
 - **Parameters are runtime arguments.** The `params` of a potential or trial function is an
-  argument of every call: any Numba-compatible value (a float array, a tuple of arrays, a
-  record). Changing a coupling constant, a trap frequency or a field strength therefore needs
+  argument of every call: `None`, a float64 array, or a tuple of float64 arrays. Changing a coupling constant, a trap frequency or a field strength therefore needs
   no recompile, and a scan over a parameter reuses the compiled kernels (by assigning new
   `params`, not by closing over a Python float). Precomputed tables, such as a lattice sum
-  stored in a `CouplingTensor`, are passed the same way. A `Simulation` captures the
-  `params` object when it is built, so change values in place (`pot.params[0] = 2.0`);
-  reassigning `pot.params` afterwards has no effect, and reassigning before the
-  `Simulation` is built is fine.
+  stored in a `CouplingTensor`, are passed the same way. Each potential owns its arrays:
+  change values in place (`pot.params[0] = 2.0`) or assign `pot.params = ...`, which copies
+  into the same arrays, so a built `Simulation` sees both; a different shape raises
+  `ValueError`.
 
 In your own potential, then, put anything you may want to vary in `params`, and treat module
 constants as frozen at the moment of the first call.

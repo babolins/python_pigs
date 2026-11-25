@@ -33,7 +33,9 @@ nanobind_add_module(_core NB_STATIC
   cpp/bind_translation.cpp
   cpp/bind_rotor.cpp
   cpp/rotor_propagator.cpp
-  cpp/bind_action.cpp)
+  cpp/bind_action.cpp
+  cpp/bind_energy.cpp
+  cpp/bind_trial.cpp)
 target_include_directories(_core PRIVATE src/pigs/include cpp "${NUMPY_INCLUDE}")
 target_link_libraries(_core PRIVATE "${NPYRANDOM}")
 

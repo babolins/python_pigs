@@ -42,6 +42,7 @@ from numba import njit
 from numba.core.dispatcher import Dispatcher
 
 from pigs._errmodel import numpy_error_model
+from pigs._params import get_params, set_params
 from pigs.potentials.base import (
     _check_dispatcher,
     _select,
@@ -243,7 +244,8 @@ class TrialWavefunction:
     pair, pair_derivs
         Pair term ``w`` and its derivatives; both or neither.
     params
-        Runtime parameters passed to every function of this term.
+        Runtime parameters passed to every function of this term: ``None``, a float64
+        array (other numeric values are converted), or a tuple of such arrays.
     name
         Optional label (used in diagnostics).
     cutoff
@@ -266,8 +268,9 @@ class TrialWavefunction:
         Flat tuple of :class:`TrialTerm`.
     params
         For one term, that term's ``params``; for a product, the flat tuple of each
-        term's ``params``. Change values in place without recompiling; a ``Simulation``
-        captures the object at construction, so reassign only before building it.
+        term's ``params``. Change values in place or by assignment (copied into the existing
+        buffers; a different structure raises ``ValueError``): nothing recompiles and a
+        built ``Simulation`` sees the change. ``A * B`` references the terms' own arrays.
     name
         Label, or ``None``.
     has_one_body, has_pair
@@ -331,8 +334,11 @@ class TrialWavefunction:
         params = self._term_params() + other._term_params()
         result = TrialWavefunction()
         result._set_terms(terms, None)
-        result.params = params if len(terms) > 1 else (params[0] if terms else None)
+        result._params = params if len(terms) > 1 else (params[0] if terms else None)
         return result
+
+    _params: Any
+    params = property(get_params, set_params)
 
     def validate(self, system: System) -> None:
         """Check the trial against ``system``; raises ``ValueError`` (or whatever a term's
@@ -391,6 +397,9 @@ class CustomTrial:
         self.params = params
         self.name = name
         self.validator = validator
+
+    _params: Any
+    params = property(get_params, set_params)
 
     def validate(self, system: System) -> None:
         """Run the validator, if any."""
