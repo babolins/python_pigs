@@ -20,6 +20,7 @@ from typing import NamedTuple
 import numpy as np
 from numba import njit
 
+from pigs._errmodel import numpy_error_model
 from pigs.boundary import BoundaryKernels
 from pigs.trial.base import CustomTrial, TrialWavefunction
 
@@ -55,7 +56,9 @@ def make_trial_kernels(
     with ``lam_i == 0`` (or ``B_i == 0``) are skipped.
     """
     if isinstance(trial, CustomTrial):
-        return TrialKernels(trial.log_ratio, trial.kinetic_local)
+        return TrialKernels(
+            numpy_error_model(trial.log_ratio), numpy_error_model(trial.kinetic_local)
+        )
 
     one_body = trial.one_body
     one_body_derivs = trial.one_body_derivs

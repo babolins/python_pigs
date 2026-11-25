@@ -34,8 +34,9 @@ def make_particle_energy(one_body, pair, displacement):
     return particle_energy
 ```
 
-Numba treats the closed-over functions as compile-time constants and inlines them, so the
-user's potential ends up inside the compiled move, with no indirect call. The library's own
+Numba treats the closed-over functions as compile-time constants and calls them directly,
+and LLVM inlines them (see [`nogil` and inlining](#nogil-and-inlining)), so the user's
+potential ends up inside the compiled move, with no indirect call. The library's own
 kernels are built the same way: a DOF's kernels close over its tables and the boundary, the
 action's over the grid, the energy kernels over the potential, the trial kernels over the
 trial terms, a move over all of these, and the schedule over the moves. Moves are compiled
@@ -91,7 +92,10 @@ recompile. `pigs` uses this on purpose for structure and avoids it for values:
   record). Changing a coupling constant, a trap frequency or a field strength therefore needs
   no recompile, and a scan over a parameter reuses the compiled kernels (by assigning new
   `params`, not by closing over a Python float). Precomputed tables, such as a lattice sum
-  stored in a `CouplingTensor`, are passed the same way.
+  stored in a `CouplingTensor`, are passed the same way. A `Simulation` captures the
+  `params` object when it is built, so change values in place (`pot.params[0] = 2.0`);
+  reassigning `pot.params` afterwards has no effect, and reassigning before the
+  `Simulation` is built is fine.
 
 In your own potential, then, put anything you may want to vary in `params`, and treat module
 constants as frozen at the moment of the first call.
@@ -110,6 +114,60 @@ this dominated a move. Selecting a pair term's parameters once per particle, ins
 inside the per-pair loop, removes the same overhead there. Inlining depends on code size and
 is fragile, so a change to a hot path should be re-measured (see
 [Benchmarks](../developer/benchmarks.md)).
+
+The library's own wrappers around the user's functions (`_select`, the one-body and pair
+term wrappers, the sums over terms, and the same in `pigs.trial`) are `forceinline=True`,
+not `inline="always"`. They differ in level. `inline="always"` inlines at Numba-IR level,
+before the optimiser, and `forceinline=True` marks the function `alwaysinline` for LLVM,
+which honours it in its first, cheap inlining pass, before Numba's reference-count pruner
+runs. Inlining the wrappers at IR level made the periodic case with a cutoff 2x slower: the
+cutoff branch inside the big move function stops the pruner from removing the
+increment/decrement pairs, leaving four atomic increments and four decrements per pair.
+LLVM-level inlining has no such regression and helps multi-term potentials. So do not put
+`inline="always"` on these wrappers.
+
+## The error model
+
+Numba's default error model is `"python"`: every float division can raise
+`ZeroDivisionError`. A function with that raise path keeps its array arguments alive across
+the call (an increment at entry, a decrement on each exit), and the pruner cannot remove the
+pairs when the callee has not been inlined. LLVM's cheap pass declined to inline the larger
+pair functions (rational, Lennard-Jones, dipolar), so each pair evaluation was a real call
+with 4 to 8 atomic operations, about 11 ns. A Gaussian has no division, so it was inlined and
+escaped the cost, which is why only some potentials were slow.
+
+`pigs` therefore recompiles the user's functions with `error_model="numpy"`, where float
+division by zero gives `inf` or `nan` and there is no raise path. This is
+`pigs._errmodel.numpy_error_model`, applied where the kernels are built: the one-body and
+pair functions of a `Potential`, the two kernels of a `CustomPotential`, and the terms of a
+`TrialWavefunction` and the kernels of a `CustomTrial`. It rebuilds the function from its
+Python source with all its other Numba options kept (`nogil`, `inline`, `forceinline`,
+`fastmath`, `boundscheck`) and caches the result per function. The containers keep the
+user's own dispatchers. Consequences:
+
+- **Division by zero no longer raises inside a sweep.** A proposal with a non-finite energy
+  is rejected (the acceptance test is `log(u) < log_a`, false for `nan` and `-inf`), so
+  `1 / r**2` at coincident particles acts as a hard core. A non-finite *initial* energy is
+  still an error: `Simulation` raises `ValueError` ("initial energy is not finite").
+- **Opt-out.** A function that declares `error_model` itself, with either value, is used as
+  written; `@njit(error_model="python")` keeps raising semantics and the cost. Functions with
+  `parallel=True` and self-recursive functions are also used as written.
+- **Helpers are not recompiled.** Only the function you pass in is. A helper that it calls
+  and that divides keeps its own raise path, so declare it `@njit(error_model="numpy")`.
+- **Globals are read at the recompilation.** The recompiled function reads module globals
+  when it is first compiled, like any first compile; it is a separate compile from the
+  original dispatcher, which the library never calls.
+- Built-in functions that divide (`dipole_dipole`, `dipole_dipole_fixed`,
+  `exponential_log_derivs`) declare `error_model="numpy"` themselves.
+
+Measured effect (translation `Bisection`, N = 64, ns per move, best of 7, aarch64 dev
+container, 2026-11-25, load average below 1 for these rows; the full tables are in
+`benchmarks/README.md`):
+rational pair under a trap 5638 to 886 (6.4x), trap plus cutoff Gaussian plus rational 7424
+to 1095, periodic Lennard-Jones 12524 to 3317, dipolar rotors 15720 to 2297, the built-in
+`DipoleDipole` 15940 to 2300. Gaussian cases are unchanged. A hand-written `CustomPotential` with
+divisions gains too (rational pair, 836 to 592), and the change costs no measurable compile time. About 1.2 to 1.8x to the best hand-fused kernel remains
+unexplained.
 
 No kernel allocates: a small array in Numba is a heap allocation that costs more than the
 arithmetic of a whole free link. The kernels take caller-owned scratch buffers and return

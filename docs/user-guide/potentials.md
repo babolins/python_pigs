@@ -97,8 +97,10 @@ total = pigs.HarmonicTrap(k=1.0) + pigs.ExternalField(strength=2.0)
 print(len(total.params))  # 2: one entry per term
 ```
 
-You can assign `total.params` a new tuple between runs. Because the parameters are
-runtime arguments, a parameter scan does not recompile anything.
+Because the parameters are runtime arguments, a parameter scan does not recompile anything.
+Change the values in place (`total.params[0][0] = 2.0`), or assign `total.params` a new tuple
+before you construct the `Simulation`: a `Simulation` captures the `params` object when it
+is built, so reassigning `total.params` afterwards has no effect on it.
 
 ## Writing your own
 
@@ -156,9 +158,19 @@ Rules and tips:
   seconds.
 - **Put every parameter in `params`.** Numba freezes global variables at compile time, so
   changing a module-level constant afterwards silently has no effect. `params` is passed at
-  call time, so you can change it between runs without recompiling. It can be an array, a
+  call time, so you can change its values in place between runs (`soft.params[0, 0] = 2.0`)
+  without recompiling. Reassigning `soft.params` only works before you construct the
+  `Simulation`, which captures the object. It can be an array, a
   tuple of arrays, or any other Numba-compatible value. Species tables go there too
   (`params[si, sj]` above).
+- **Division by zero gives `inf` or `nan`; it does not raise.** `pigs` recompiles your
+  functions with Numba's `error_model="numpy"` (a division by zero in the default
+  `"python"` model raises `ZeroDivisionError` and makes every call about 4 to 7 times slower;
+  see [Compilation](../how-it-works/compilation.md#the-error-model)). A move whose energy is
+  `inf` or `nan` is rejected, so `1 / r**2` at coincident particles is a hard core. Helper
+  functions that you call and that divide should be declared `@njit(error_model="numpy")`
+  themselves, because only the function you pass in is recompiled. Declare `error_model`
+  on your own function to opt out.
 - **Avoid allocating in `pair`.** It is called $O(N)$ times per move. `(dr * dr).sum()`
   creates a temporary array on every call; write a small loop as `dot` does. Avoid
   `np.dot`, which needs SciPy's BLAS in Numba.

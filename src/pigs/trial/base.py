@@ -41,6 +41,7 @@ from typing import Any, NamedTuple, cast
 from numba import njit
 from numba.core.dispatcher import Dispatcher
 
+from pigs._errmodel import numpy_error_model
 from pigs.potentials.base import (
     _check_dispatcher,
     _select,
@@ -68,11 +69,11 @@ class TrialTerm(NamedTuple):
 def _one_body_term(f: Callable, df: Callable, index: int | None) -> tuple[Callable, Callable]:
     select = _select(index)
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
         return f(x, u, p, species_p, select(params))
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def derivs(
         x: Any, u: Any, p: Any, species_p: Any, params: Any, grad_x: Any, grad_u: Any
     ) -> tuple[float, float]:
@@ -88,7 +89,7 @@ def _pair_term(
     cutoff_sq = cutoff * cutoff
     bounded = math.isfinite(cutoff)
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def beyond(dr: Any) -> bool:
         if not bounded:
             return False
@@ -97,7 +98,7 @@ def _pair_term(
             r_sq += dr[a] * dr[a]
         return r_sq > cutoff_sq
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def pair(
         dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
     ) -> float:
@@ -105,7 +106,7 @@ def _pair_term(
             return 0.0
         return f(dr, ui, uj, i, j, species_i, species_j, select(params))
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def derivs(
         dr: Any,
         ui: Any,
@@ -127,7 +128,7 @@ def _pair_term(
 
 
 def _sum_one_body_derivs(a: Callable, b: Callable) -> Callable:
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def derivs(
         x: Any, u: Any, p: Any, species_p: Any, params: Any, grad_x: Any, grad_u: Any
     ) -> tuple[float, float]:
@@ -139,7 +140,7 @@ def _sum_one_body_derivs(a: Callable, b: Callable) -> Callable:
 
 
 def _sum_pair_derivs(a: Callable, b: Callable) -> Callable:
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def derivs(
         dr: Any,
         ui: Any,
@@ -164,14 +165,14 @@ def _sum_pair_derivs(a: Callable, b: Callable) -> Callable:
     return derivs
 
 
-@njit(nogil=True)
+@njit(nogil=True, forceinline=True)
 def _zero_one_body_derivs(
     x: Any, u: Any, p: Any, species_p: Any, params: Any, grad_x: Any, grad_u: Any
 ) -> tuple[float, float]:
     return 0.0, 0.0
 
 
-@njit(nogil=True)
+@njit(nogil=True, forceinline=True)
 def _zero_pair_derivs(
     dr: Any,
     ui: Any,
@@ -210,12 +211,14 @@ def _combine(terms: tuple[TrialTerm, ...]) -> tuple[Dispatcher, Dispatcher, Disp
         return None if len(terms) == 1 else k
 
     ones = [
-        _one_body_term(t.one_body, t.one_body_derivs, index(k))
+        _one_body_term(
+            numpy_error_model(t.one_body), numpy_error_model(t.one_body_derivs), index(k)
+        )
         for k, t in enumerate(terms)
         if t.one_body is not None and t.one_body_derivs is not None
     ]
     pairs = [
-        _pair_term(t.pair, t.pair_derivs, t.cutoff, index(k))
+        _pair_term(numpy_error_model(t.pair), numpy_error_model(t.pair_derivs), t.cutoff, index(k))
         for k, t in enumerate(terms)
         if t.pair is not None and t.pair_derivs is not None
     ]
@@ -263,7 +266,8 @@ class TrialWavefunction:
         Flat tuple of :class:`TrialTerm`.
     params
         For one term, that term's ``params``; for a product, the flat tuple of each
-        term's ``params``. May be reassigned without recompiling.
+        term's ``params``. Change values in place without recompiling; a ``Simulation``
+        captures the object at construction, so reassign only before building it.
     name
         Label, or ``None``.
     has_one_body, has_pair

@@ -1,7 +1,7 @@
 """Built-in trial wavefunctions: one-body Jastrow terms with analytic derivatives.
 
 Each is a :class:`~pigs.trial.base.TrialWavefunction` with a float64 ``params`` array, so
-its values can change without recompiling, and they multiply with each other and with
+its values can change in place without recompiling, and they multiply with each other and with
 user terms (``GaussianTrial(0.5) * FieldAlignedRotorTrial(1.0)``). The formula functions
 are module-level ``@njit`` functions with the user signatures; they never allocate. The
 derivative functions ADD into ``grad_x`` / ``grad_u`` and return ``(lap_x, lap_u)``, the
@@ -66,7 +66,7 @@ def exponential_log(
     return -params[0] * math.sqrt(s)
 
 
-@njit(nogil=True)
+@njit(nogil=True, error_model="numpy")
 def exponential_log_derivs(
     x: np.ndarray,
     u: np.ndarray,

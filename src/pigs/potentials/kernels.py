@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import numpy as np
 from numba import njit
 
+from pigs._errmodel import numpy_error_model
 from pigs.potentials.base import CustomPotential
 
 if TYPE_CHECKING:
@@ -145,7 +146,8 @@ def make_energy_kernels(
 
     if isinstance(potential, CustomPotential):
         has_pair = True
-        user_particle_energy, user_slice_energy = potential.particle_energy, potential.slice_energy
+        user_particle_energy = numpy_error_model(potential.particle_energy)
+        user_slice_energy = numpy_error_model(potential.slice_energy)
 
         @njit(nogil=True, inline="always")
         def particle_energy(

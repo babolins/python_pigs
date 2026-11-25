@@ -1,5 +1,5 @@
 """Built-in potentials. Each returns a :class:`~pigs.potentials.base.Potential` whose
-parameters live in ``params`` (so they can be changed without recompiling).
+parameters live in ``params`` (so they can be changed in place without recompiling).
 
 The formula functions are plain module-level ``@njit`` functions that never allocate.
 """
@@ -65,7 +65,7 @@ def field(x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarr
     return -params[0] * (params[1] * u[0] + params[2] * u[1] + params[3] * u[2])
 
 
-@njit(nogil=True)
+@njit(nogil=True, error_model="numpy")
 def dipole_dipole(
     dr: np.ndarray,
     ui: np.ndarray,
@@ -91,7 +91,7 @@ def dipole_dipole(
     return params[0] / (4.0 * np.pi) * (uiuj - 3.0 * ui_dr * uj_dr / r2) / (r2 * math.sqrt(r2))
 
 
-@njit(nogil=True)
+@njit(nogil=True, error_model="numpy")
 def dipole_dipole_fixed(
     dr: np.ndarray,
     ui: np.ndarray,

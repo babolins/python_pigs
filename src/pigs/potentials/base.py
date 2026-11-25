@@ -10,7 +10,8 @@ particle; ``dr`` is the minimum-image displacement ``x_i - x_j`` supplied by the
 ``pair`` must be symmetric under ``i <-> j`` (checked by
 :func:`pigs.testing.check_potential`, not on every call). ``params`` is any
 Numba-compatible object (float array, tuple of arrays, ...); it is passed at runtime, so
-changing parameter values does not trigger recompilation.
+changing parameter values (in place, e.g. ``params[0] = 2.0``) does not trigger
+recompilation.
 
 A :class:`Potential` exposes combined compiled kernels ``one_body`` and ``pair`` with the
 same signatures, taking the potential's ``params``; the energy layer
@@ -26,6 +27,7 @@ from typing import Any, Literal, NamedTuple, cast
 from numba import njit
 from numba.core.dispatcher import Dispatcher
 
+from pigs._errmodel import numpy_error_model
 from pigs.system import System
 
 
@@ -55,14 +57,14 @@ def _select(index: int | None) -> Callable:
     ``index`` is a closure constant, so indexing a heterogeneous tuple compiles.
     """
     if index is None:
-        return njit(nogil=True)(lambda params: params)
-    return njit(nogil=True)(lambda params: params[index])
+        return njit(nogil=True, forceinline=True)(lambda params: params)
+    return njit(nogil=True, forceinline=True)(lambda params: params[index])
 
 
 def _one_body_term(f: Callable, index: int | None) -> Callable:
     select = _select(index)
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
         return f(x, u, p, species_p, select(params))
 
@@ -74,7 +76,7 @@ def _pair_term(f: Callable, cutoff: float) -> Callable:
     cutoff_sq = cutoff * cutoff
     bounded = math.isfinite(cutoff)
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def pair(
         dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
     ) -> float:
@@ -90,7 +92,7 @@ def _pair_term(f: Callable, cutoff: float) -> Callable:
 
 
 def _sum_one_body(a: Callable, b: Callable) -> Callable:
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
         return a(x, u, p, species_p, params) + b(x, u, p, species_p, params)
 
@@ -98,7 +100,7 @@ def _sum_one_body(a: Callable, b: Callable) -> Callable:
 
 
 def _sum_pair(a: Callable, b: Callable) -> Callable:
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def pair(
         dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
     ) -> float:
@@ -112,7 +114,7 @@ def _sum_pair(a: Callable, b: Callable) -> Callable:
 def _sum_pair_split(a: Callable, b: Callable) -> Callable:
     """Sum of two pair kernels; their ``params`` come as a 2-tuple ``(pa, pb)``."""
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def pair(
         dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
     ) -> float:
@@ -124,15 +126,15 @@ def _sum_pair_split(a: Callable, b: Callable) -> Callable:
 
 
 def _sum_select(a: Callable, b: Callable) -> Callable:
-    return njit(nogil=True)(lambda params: (a(params), b(params)))
+    return njit(nogil=True, forceinline=True)(lambda params: (a(params), b(params)))
 
 
-@njit(nogil=True)
+@njit(nogil=True, forceinline=True)
 def _zero_one_body(x: Any, u: Any, p: Any, species_p: Any, params: Any) -> float:
     return 0.0
 
 
-@njit(nogil=True)
+@njit(nogil=True, forceinline=True)
 def _zero_pair(
     dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
 ) -> float:
@@ -168,12 +170,12 @@ def _combine(terms: tuple[PotentialTerm, ...]) -> _Combined:
     one_body = _zero_one_body
     for k, t in enumerate(terms):
         if t.one_body is not None:
-            term = _one_body_term(t.one_body, index(k))
+            term = _one_body_term(numpy_error_model(t.one_body), index(k))
             one_body = term if one_body is _zero_one_body else _sum_one_body(one_body, term)
     pair_split, pair_params = _zero_pair, _select(None)
     for k, t in enumerate(terms):
         if t.pair is not None:
-            term, select = _pair_term(t.pair, t.cutoff), _select(index(k))
+            term, select = _pair_term(numpy_error_model(t.pair), t.cutoff), _select(index(k))
             if pair_split is _zero_pair:
                 pair_split, pair_params = term, select
             else:
@@ -182,7 +184,7 @@ def _combine(terms: tuple[PotentialTerm, ...]) -> _Combined:
                     _sum_select(pair_params, select),
                 )
 
-    @njit(nogil=True)
+    @njit(nogil=True, forceinline=True)
     def pair(
         dr: Any, ui: Any, uj: Any, i: Any, j: Any, species_i: Any, species_j: Any, params: Any
     ) -> float:
@@ -231,8 +233,10 @@ class Potential:
         Flat tuple of :class:`PotentialTerm`; ``(A + B) + C`` has three.
     params
         For one term, that term's ``params``; for a sum, the flat tuple of each term's
-        ``params`` in order (term ``k`` receives ``params[k]``). May be reassigned: the
-        combined kernels take it at call time, so nothing recompiles.
+        ``params`` in order (term ``k`` receives ``params[k]``). Change values in place
+        (``pot.params[0] = 2.0``): nothing recompiles. A ``Simulation`` captures the
+        object at construction, so reassigning ``params`` only has an effect before it
+        is built.
     name
         Label, or ``None``.
     has_one_body, has_pair

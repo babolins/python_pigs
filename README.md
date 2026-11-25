@@ -392,9 +392,17 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
 - Your functions must compile in Numba's nopython mode: NumPy arrays and scalars only, no
   Python objects.
 - **Put every parameter in `params`.** Numba freezes global variables at compile time, so
-  changing a global afterwards has no effect. Values in `params` can change between runs
-  without recompiling. `params` can be an array, a tuple of arrays, or any other
+  changing a global afterwards has no effect. Values in `params` are read at call time, so
+  change them in place (`pot.params[0] = 2.0`) without recompiling, or reassign `pot.params`
+  before you construct the `Simulation` (it captures the object at construction, so a later
+  reassignment does not reach it). `params` can be an array, a tuple of arrays, or any other
   Numba-compatible value.
+- **Division by zero gives `inf` or `nan`, it does not raise.** `pigs` recompiles your functions
+  with Numba's `error_model="numpy"`, and a move whose energy is not finite is rejected. Helper
+  functions that you call and that divide should be declared
+  `@njit(error_model="numpy")` too. To keep Python's raising behaviour, declare
+  `error_model="python"` on your own function (it is then slower; see
+  [Compilation](docs/how-it-works/compilation.md)).
 - Avoid allocating arrays inside `pair`, because it is called $O(N)$ times per move:
   array expressions such as `dr * dr` create a temporary on every call. Use loops, and
   avoid `np.dot`, which in Numba needs SciPy's BLAS.
@@ -469,8 +477,11 @@ trial = pigs.GaussianTrial(0.2) * jastrow
   Laplacian instead is an easy mistake; `pigs.testing.check_trial` catches it.
 - **Composition and parameters.** Multiply trial wavefunctions with `*`; `params` then
   becomes a tuple, one entry per term, as for potentials. `ConstantTrial` has no terms and
-  adds no entry, so `GaussianTrial * PairGaussianTrial * ConstantTrial` has two. It can be
-  reassigned without recompiling.
+  adds no entry, so `GaussianTrial * PairGaussianTrial * ConstantTrial` has two. Change
+  values in place, or reassign it before you construct the `Simulation`.
+- **Division by zero gives `inf` or `nan`, it does not raise** (your functions are recompiled
+  with `error_model="numpy"`, and a non-finite proposal is rejected). Helpers that divide
+  should be declared `@njit(error_model="numpy")`.
 - **Pair cutoffs.** A pair term can have a `cutoff`, beyond which it is zero. Under
   periodic boundaries the cutoff must be at most half the box. Make the term go smoothly
   to zero there, or the kink biases the energy.

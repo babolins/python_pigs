@@ -1,12 +1,18 @@
 """Time the compiled pigs translation Bisection (L = 3) against bisect.c (see README.md).
 
 uv run python benchmarks/numba_vs_c/driver.py [--moves 200000] [--reps 5] [--variants]
+    [--pair {gauss,rational}] [--no-cutoff]
+
+``--pair rational`` swaps the Gaussian for 5 / (1 + 2 r^2)^3 (a division, so it exercises the
+error model); ``--no-cutoff`` drops the pair cutoff (open boundary only, every partner in
+range). The C reference is Gaussian, so its column is printed for ``gauss`` only.
 """
 
 # ruff: noqa: E402  # the --inline patch of numba.njit must run before pigs is imported
 
 import argparse
 import ctypes
+import math
 import subprocess
 import sys
 import time
@@ -51,11 +57,27 @@ def pair_gauss(dr, ui, uj, i, j, si, sj, params):
     return params[0] * np.exp(-r2 * params[1])
 
 
+@njit(nogil=True)
+def pair_rational(dr, ui, uj, i, j, si, sj, params):
+    r2 = 0.0
+    for a in range(dr.shape[0]):
+        r2 += dr[a] * dr[a]
+    return params[0] / (1.0 + params[1] * r2) ** 3
+
+
+PAIR_PARAMS = {"gauss": [EPS, 1.0 / S2], "rational": [5.0, 2.0]}
+PAIRS = {"gauss": pair_gauss, "rational": pair_rational}
+OPTIONS = {"pair": "gauss", "cutoff": CUTOFF}  # set from the command line in main()
+
+
 def custom_potential(periodic: bool, box: float, unroll: bool) -> pigs.CustomPotential:
     """The same physics as the library Potential, written as the two CustomPotential kernels:
     no Potential composition, no displacement() call or scratch vector, no per-pair
     wrapper. ``unroll``: the dimension is the literal 3 instead of ``xp.shape[0]``."""
-    params = np.array([EPS, 1.0 / S2, CUTOFF**2, box, KTRAP])
+    rational = OPTIONS["pair"] == "rational"
+    p0, p1 = PAIR_PARAMS[OPTIONS["pair"]]
+    cutoff = OPTIONS["cutoff"]
+    params = np.array([p0, p1, np.inf if cutoff is None else cutoff**2, box, KTRAP])
 
     @njit(nogil=True)
     def particle_energy(x_s, u_s, p, xp, up, species, params, pair_out):
@@ -73,7 +95,12 @@ def custom_potential(periodic: bool, box: float, unroll: bool) -> pigs.CustomPot
                     if periodic:
                         d -= length * np.rint(d / length)
                     r2 += d * d
-                v = 0.0 if r2 > c2 else eps * np.exp(-r2 * inv)
+                if r2 > c2:
+                    v = 0.0
+                elif rational:
+                    v = eps / (1.0 + inv * r2) ** 3
+                else:
+                    v = eps * np.exp(-r2 * inv)
                 pair_out[j] = v
                 e += v
         return e
@@ -141,7 +168,11 @@ def build_pigs(n: int, periodic: bool, custom: str | None = None):
     """The pigs move; ``custom`` in (None, "runtime_d", "unrolled") picks the potential."""
     boundary = pigs.PeriodicBox([BOX[n]] * 3) if periodic else pigs.OpenBoundary()
     system = pigs.System(n, translation=pigs.Translation(3, LAM, boundary))
-    pair = pigs.Potential(pair=pair_gauss, params=np.array([EPS, 1.0 / S2]), cutoff=CUTOFF)
+    pair = pigs.Potential(
+        pair=PAIRS[OPTIONS["pair"]],
+        params=np.array(PAIR_PARAMS[OPTIONS["pair"]]),
+        cutoff=OPTIONS["cutoff"] or math.inf,
+    )
     potential = pair if periodic else pigs.HarmonicTrap(KTRAP) + pair
     if custom:
         potential = custom_potential(periodic, BOX[n], custom == "unrolled")
@@ -284,8 +315,14 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--inline", action="store_true", help="diagnostic: inline every pigs @njit")
     ap.add_argument("--variants", action="store_true", help="also time the diagnostic variants")
+    ap.add_argument("--pair", choices=sorted(PAIRS), default="gauss", help="pair term")
+    ap.add_argument("--no-cutoff", action="store_true", help="no pair cutoff (open boundary only)")
     ap.add_argument("--sizes", type=int, nargs="*", default=[8, 64])
     o = ap.parse_args()
+    OPTIONS["pair"] = o.pair
+    OPTIONS["cutoff"] = None if o.no_cutoff else CUTOFF
+    with_c = o.pair == "gauss"
+    boundaries = (False,) if o.no_cutoff else (False, True)  # a periodic box needs a cutoff
 
     def fmt(xs):
         return "/".join(f"{x:.2f}" for x in xs)
@@ -295,27 +332,28 @@ def main() -> None:
     print(f"\n{'N':>3} {'bc':>4} {'variant':<28} {'ns/move':>8} {'vs C':>6}  acceptance/stage 0-3")
     for n in o.sizes:
         moves = o.moves if n == 8 else o.moves // 4
-        for periodic in (False, True):
+        for periodic in boundaries:
             bc = "per" if periodic else "open"
             lib_runner, setup = pigs_runner(f"{label}, library potential", n, periodic)
-            runners = [lib_runner, c_runner("C", n, periodic, setup)]
+            runners = [lib_runner]
+            if with_c:
+                runners.append(c_runner("C", n, periodic, setup))
             if o.variants:
                 for custom in ("runtime_d", "unrolled"):
                     runners.append(
                         pigs_runner(f"{label}, custom pot {custom}", n, periodic, custom)[0]
                     )
-                for flags in (("-DRUNTIME_D",), ("-DSKIP_LOG1=1",) if periodic else ()):
-                    runners.append(c_runner(f"C {' '.join(flags)}", n, periodic, setup, *flags))
+                if with_c:
+                    for flags in (("-DRUNTIME_D",), ("-DSKIP_LOG1=1",) if periodic else ()):
+                        runners.append(c_runner(f"C {' '.join(flags)}", n, periodic, setup, *flags))
             measure(runners, moves, o.reps)
-            c_ns = runners[1].best
             for r in runners:
-                print(
-                    f"{n:3d} {bc:>4} {r.name:<28} {r.best:8.0f} {r.best / c_ns:6.2f}  "
-                    f"{fmt(r.acceptance())}"
-                )
-            drift = runners[1].drift
-            assert drift is not None
-            print(f"{'':9}(C cache drift after the run: {drift():.1e})")
+                ratio = f"{r.best / runners[1].best:6.2f}" if with_c else f"{'-':>6}"
+                print(f"{n:3d} {bc:>4} {r.name:<28} {r.best:8.0f} {ratio}  {fmt(r.acceptance())}")
+            if with_c:
+                drift = runners[1].drift
+                assert drift is not None
+                print(f"{'':9}(C cache drift after the run: {drift():.1e})")
 
 
 if __name__ == "__main__":

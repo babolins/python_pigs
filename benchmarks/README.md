@@ -43,6 +43,62 @@ Rerun (about a minute, needs gcc; do it on a quiet machine):
 `--moves` and `--reps` shorten it. The C libraries are built into `numba_vs_c/build/`
 (git-ignored).
 
+## Error model and forced inlining (2026-11-25)
+
+Same host (shared aarch64 dev container, Numba 0.68.1), same move as above (translation
+`Bisection`, L = 3, M = 33, d = 3, beta = 4, primitive action, `ConstantTrial`, "particle"
+cache), ns per attempted move, best of 7 with the variants interleaved in one process, load
+average 0.6 to 1.0 while measuring. Compare ratios, not absolute times. "Before" is the
+library with Numba's default error model and without `forceinline`; "after" recompiles the
+user's functions with `error_model="numpy"` and marks the library wrappers
+`forceinline=True`. The fused column is a hand-written `CustomPotential` with the literal
+dimension 3 (default error model).
+
+| case | N | before | after | fused |
+|------|---|-------:|------:|------:|
+| i: periodic Gauss, cutoff 1.5 | 8 / 64 / 256 | 542 / 962 / 2295 | 548 / 962 / 2284 | 628 / 966 / 2085 |
+| ii: open, trap, Gauss | 8 / 64 / 256 | 461 / 1236 / 2987 | 463 / 1236 / 2977 | 419 / 1073 / 2370 |
+| iii: open, trap, rational | 8 / 64 / 256 | 1415 / 5638 / 15548 | 364 / 886 / 2138 | 645 / 836 / 1550 |
+| iv: trap, Gauss (cutoff 1.5), rational `5/(1+2r^2)^3` | 8 / 64 | 1887 / 7424 | 473 / 1104 | 597 / 775 |
+| v: periodic Lennard-Jones, `dot` helper | 8 / 64 | 2127 / 12524 | 1245 / 3313 | 1374 / 3174 |
+| vi: rotors, dipolar + core + trap, rotation `Bisection` | 8 / 64 | 3138 / 15720 | 994 / 2312 | 1113 / 1937 |
+
+The built-in `DipoleDipole` with a core and a trap (rotation `Bisection`, N = 64) went from
+15940 to 2300. Cases v and vi start from random overlapping configurations, so only the
+ratios are meaningful; all variants agree on the initial energy and the acceptance.
+
+Trial wavefunctions (`log_ratio` of a rigid move, N = 64, open, ns per call; McMillan is the
+README example `-(b^2/r^2)^2.5`): McMillan 1492 to 813, Gaussian * McMillan 1523 to 812.
+`PairGaussianTrial` (no division) is unchanged, 191 to 183. A whole rigid move with McMillan
+goes from 3125 to 1770 ns, because only the two end slices evaluate the trial.
+
+Mechanism. Under the default error model every float division can raise
+`ZeroDivisionError`, and a function with a raise path keeps its array arguments alive across
+the call; Numba's reference-count pruner cannot remove those increment/decrement pairs when
+LLVM has not inlined the callee, and LLVM declines for the larger pair functions, so each pair
+paid about 11 ns of atomics (a Gaussian has no division and was inlined by luck).
+`error_model="numpy"` removes the raise path; on its own it accounts for nearly all of the
+gain (case iii: 5640 to 886 with nothing else changed). Inlining the wrappers at Numba-IR
+level (`inline="always"`) instead made case i 2x slower, because the cutoff branch defeats
+the pruner (four increments and four decrements per pair in the inner loop), while LLVM-level
+`forceinline=True` does not, and it helps the multi-term rotor case (vi, N = 8: 1537 to 990).
+
+What is not explained. The library chain is still 1.2 to 1.8x behind the best fused kernel
+once that kernel is recompiled the same way (iii 878 against 592, iv 1088 against 611, vi
+2306 against 1591, v 3323 against 2759, i 964 against 804). Candidates, none isolated: the
+run-time dimension in the displacement and its scratch vector (measured at 10 to 20 % in
+the Gaussian study above), the one-body chain, and indexing tuple parameters per pair.
+`fastmath` was measured and gives at most 2 to 3 %, so it is not used (it would also let
+no-NaN/no-inf assumptions reach the hard-core `inf` energies). Not measured: N = 256 for
+cases iv to vi, x86, other Numba versions. Compile time is unchanged within noise (cases i
+and vi, three fresh processes each).
+
+Rerun the dense and rational cases (open boundary, no cutoff; the C column is printed for
+the Gaussian only):
+
+    uv run python benchmarks/numba_vs_c/driver.py --pair rational --no-cutoff
+    uv run python benchmarks/numba_vs_c/driver.py --pair gauss --no-cutoff
+
 ## Performance baseline
 
 `baseline.py` reports sweeps per second of the default schedule on three systems (`sd`: one

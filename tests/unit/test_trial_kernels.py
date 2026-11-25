@@ -416,11 +416,15 @@ def custom_kinetic(x_end, u_end, lam, B, species, params):  # compiled test kern
 
 
 def test_custom_trial_passes_straight_through():
-    """For a ``CustomTrial`` the kernels are the user's own objects, not wrappers."""
+    """For a ``CustomTrial`` the kernels are the user's own functions, not wrappers."""
     trial = CustomTrial(custom_ratio, custom_kinetic)
     kernels = make_trial_kernels(trial, OpenBoundary().build_kernels(3))
-    assert kernels.log_ratio is custom_ratio
-    assert kernels.kinetic_local is custom_kinetic
+    # Compared by ``py_func``: the library recompiles the user's functions with the NumPy
+    # error model (see test_error_model.py), so the kernels are not the same dispatchers.
+    user: Any = (custom_ratio, custom_kinetic)  # dispatchers; the annotations hide their type
+    built_: Any = (kernels.log_ratio, kernels.kinetic_local)
+    assert built_[0].py_func is user[0].py_func
+    assert built_[1].py_func is user[1].py_func
 
 
 def test_params_reassignment_does_not_recompile():

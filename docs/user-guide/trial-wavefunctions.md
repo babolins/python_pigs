@@ -70,8 +70,9 @@ nothing for that degree of freedom.
 ## Combining trial wavefunctions
 
 Multiply trial wavefunctions with `*`, which adds their $\ln\Psi_T$. As for potentials, the
-`params` of a product is the tuple of the factors' `params` in order, and it can be
-reassigned without recompiling:
+`params` of a product is the tuple of the factors' `params` in order. Change its values in
+place, or reassign it before you construct the `Simulation` (a `Simulation` captures the
+object, so a later reassignment has no effect):
 
 ```python
 import numpy as np
@@ -106,6 +107,12 @@ rotor:
   the returned Laplacian is the Laplace-Beltrami operator ($-2\,\mathbf c\cdot\mathbf u$).
   The flat-space gradient and Laplacian of the same expression are a common mistake.
 - **Parameters** live in `params`, never in globals, for the reason given for potentials.
+- **Division by zero gives `inf` or `nan`; it does not raise.** `pigs` recompiles the
+  functions you pass in with Numba's `error_model="numpy"` (see
+  [Compilation](../how-it-works/compilation.md#the-error-model)), and a move whose
+  $\ln\Psi_T$ is not finite is rejected. A helper that you call and that divides (the
+  McMillan factor's `r2**-3.5` is a division) should be declared
+  `@njit(error_model="numpy")` itself. Declare `error_model` on your own function to opt out.
 
 An anharmonic one-body term and a McMillan pair Jastrow
 $w=-(b/r)^5$ (for which $\nabla w=5b^5r^{-7}\,\mathbf{dr}$ and
