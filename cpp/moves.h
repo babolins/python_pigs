@@ -1,7 +1,5 @@
-// Monte Carlo moves: ports of pigs/moves/{single_bead,bisection,rigid}.py (their docstrings
-// are the contract: same random draws in the same order, same counters, same energy / trial /
-// action calls; a rejected attempt changes neither the path nor the cache). Header-only and
-// Python-free.
+// Monte Carlo moves: single-bead, bisection and rigid. A rejected attempt changes neither the
+// path nor the cache. Header-only and Python-free.
 //
 // Each move is a class template over the DOF type and the action type, behind the small
 // virtual interface `Move::attempt` (one virtual call per attempt). The coordinate array a

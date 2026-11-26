@@ -1,6 +1,5 @@
-// Linear-rotor degree of freedom (a unit vector on S^2); port of pigs/dof/linear_rotor.py.
-// Holds the per-particle tables prepared by LinearRotor.prepare_tables; the per-bead methods
-// mirror the DOFKernels of the Numba DOF (same names and arguments). Vectors are length-3
+// Linear-rotor degree of freedom (a unit vector on S^2).
+// Holds the per-particle tables prepared by LinearRotor.prepare_tables. Vectors are length-3
 // pointers, `out` may alias an input, nothing allocates or throws. Python-free.
 #pragma once
 
@@ -36,17 +35,17 @@ public:
     std::size_t n_levels() const noexcept { return n_levels_; }
     std::size_t n_bins() const noexcept { return n_bins_; }
 
-    // port of linear_rotor.py: sample_near / _rotate_near. out may alias old.
+    // sample_near (out may alias old).
     void sample_near(const double* old, double sigma, Rng& rng, double* out) const noexcept {
         rotate_near(old, sigma, rng, out);
     }
-    // port of linear_rotor.py: sample_bridge.
+    // sample_bridge.
     void sample_bridge(const double* a, const double* b, double sigma, Rng& rng,
                        double* out) const noexcept {
         const Vec3 mid = normalized_midpoint(a, b);
         rotate_near(mid.data(), sigma, rng, out);
     }
-    // port of linear_rotor.py: log_near_density / _log_rotation_density.
+    // log_near_density.
     double log_near_density(const double* x, const double* centre, double sigma) const noexcept {
         return log_rotation_density(x, centre, sigma);
     }

@@ -1,6 +1,6 @@
 # API reference
 
-Everything documented here is public API; anything else, in particular `pigs._kernels`, is
+Everything documented here is public API; anything else, in particular `pigs._core`, is
 internal. The classes are all importable from the top-level `pigs` package, and are grouped
 as in `pigs.__all__`. For the ideas behind them see the [user guide](user-guide/concepts.md).
 

@@ -2,8 +2,9 @@
 
 `pigs` contains a C++ extension module, `pigs._core`, built with
 [scikit-build-core](https://scikit-build-core.readthedocs.io) and
-[nanobind](https://nanobind.readthedocs.io). Right now it only reports how it was built
-(`pigs._core.build_info()`, `pigs._core.ABI_VERSION`).
+[nanobind](https://nanobind.readthedocs.io). It is the whole Monte Carlo engine and the
+built-in physics terms (see [Architecture](../how-it-works/architecture.md)); the build
+reports itself through `pigs._core.build_info()` and `pigs._core.ABI_VERSION`.
 
 ## Requirements
 

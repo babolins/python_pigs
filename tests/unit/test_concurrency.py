@@ -119,7 +119,7 @@ def test_no_module_level_mutable_state():
     twin, which ran the same sweeps before B existed."""
     a, twin = thread_pair()
     taus = BETA / (N_SLICES - 1) * 2.0 ** np.arange(3)
-    table = importlib.import_module("pigs._core").testing.rotor_propagator_table
+    table = importlib.import_module("pigs._core").rotor_propagator_table
     tables_before = table(taus, 200).copy()
 
     twin.advance(N_SWEEPS)  # the control: no B built meanwhile

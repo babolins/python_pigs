@@ -191,7 +191,7 @@ class _Kernels:
     def __init__(self, trial: Any, boundary_kernels: Any) -> None:
         self.trial = trial
         self.plugin = importlib.import_module("pigs._plugins").trial_plugin(trial, boundary_kernels)
-        self._t = importlib.import_module("pigs._core").testing.Trial(self.plugin)
+        self._t = importlib.import_module("pigs._core").Trial(self.plugin)
 
         self.log_ratio = self._t.log_ratio
         self.kinetic_local = self._t.kinetic_local

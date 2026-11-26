@@ -148,7 +148,7 @@ class EnergySetup(NamedTuple):
 
 
 class CppEnergyKernels:
-    """The C++ ``Energy`` cache (``pigs._core.testing.Energy``) behind the call signatures of
+    """The C++ ``Energy`` cache (``pigs._core.Energy``) behind the call signatures of
     the old Numba energy kernels (``particle_energy``, ``slice_energy``, ``delta``, ``commit``,
     ``recompute``).
 
@@ -167,7 +167,7 @@ class CppEnergyKernels:
         self.strategy: CacheStrategy = strategy
         self.energy: Any = None
         if cache is not None:
-            self.energy = importlib.import_module("pigs._core").testing.Energy(
+            self.energy = importlib.import_module("pigs._core").Energy(
                 plugins, strategy, cache.v_slice, cache.e_particle, cache.pair
             )
 
@@ -209,11 +209,11 @@ def energy_plugins(potential: Potential | CustomPotential, system: System) -> li
 
 
 def cpp_trial(trial: TrialWavefunction | CustomTrial, system: System) -> Any:
-    """The C++ ``Trial`` (``pigs._core.testing.Trial``) over the plugins of ``trial``, with
+    """The C++ ``Trial`` (``pigs._core.Trial``) over the plugins of ``trial``, with
     methods ``log_ratio(x, u, p, xp, up, species)`` and ``kinetic_local(x, u, lam, B, species)``."""
     plugins = importlib.import_module("pigs._plugins")
     made = _as_list(plugins.trial_plugin(trial, _boundary_kernels(system), system.ndim))
-    return importlib.import_module("pigs._core").testing.Trial(made)
+    return importlib.import_module("pigs._core").Trial(made)
 
 
 def _build_plugins(
@@ -395,7 +395,7 @@ def _assemble(
     energy_plugins_, trial_plugins = plugins = _build_plugins(system, potential, trial)
     cache = allocate_cache(path, strategy)
     energy = _CppMoveEnergy(energy_plugins_, strategy, cache)
-    trial_adapter = _CppTrial(importlib.import_module("pigs._core").testing.Trial(trial_plugins))
+    trial_adapter = _CppTrial(importlib.import_module("pigs._core").Trial(trial_plugins))
     action_object = _cpp_action(action, grid)
     contexts = {
         dof: MoveContext(
@@ -415,13 +415,11 @@ def _assemble(
 
 def _cpp_action(action: Action, grid: TimeGrid) -> Any:
     """The C++ action object of ``action``."""
-    testing = importlib.import_module("pigs._core").testing
+    core = importlib.import_module("pigs._core")
     if isinstance(action, PrimitiveAction):
-        return testing.PrimitiveAction(grid.tau, grid.n_slices)
+        return core.PrimitiveAction(grid.tau, grid.n_slices)
     if isinstance(action, ExtrapolatedAction):
-        return testing.ExtrapolatedAction(
-            grid.tau, grid.n_slices, action.negative_policy == "raise"
-        )
+        return core.ExtrapolatedAction(grid.tau, grid.n_slices, action.negative_policy == "raise")
     raise TypeError(f"no C++ action for {type(action).__name__}")
 
 

@@ -1,4 +1,4 @@
-// Test bindings (pigs._core.testing) for rng.h, boundary.h and geometry.h.
+// Bindings for the tests (pigs._core.testing) for rng.h, boundary.h and geometry.h.
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/pair.h>
 

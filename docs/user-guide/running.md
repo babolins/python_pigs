@@ -20,8 +20,8 @@ sim = pigs.Simulation(
 
 {py:class}`pigs.Simulation` validates everything first: the potential and trial against
 the system, the action and every move against the grid, and the observable names for
-uniqueness. Then it builds the path, fills the energy cache, compiles the kernels (a few
-seconds the first time in a process) and finally binds the observables. Errors name the
+uniqueness. Then it builds the path, fills the energy cache, compiles your `@njit` or C++ terms (a few
+seconds the first time; built-in terms need none) and finally binds the observables. Errors name the
 offending setting; warnings flag a bridge that is wide against a periodic box, or a
 generator shared with another simulation.
 
@@ -211,9 +211,9 @@ Combine them with {py:func}`pigs.analysis.combine_replicas`.
 A simulation is single-threaded: there is no parallelism inside a sweep. Many simulations
 can run side by side:
 
-- **Processes** are the most robust choice. Each pays its own compilation time (seconds).
+- **Processes** are the most robust choice. Each pays its own compilation time for `@njit` terms (seconds; C++ terms come from the disk cache).
   Results are plain data, so they pickle.
-- **Threads** also work: the compiled kernels release the GIL and simulations share no
+- **Threads** also work: the engine releases the GIL during a sweep and simulations share no
   mutable state, so a thread per simulation scales until the cores run out. Python-level
   observables hold the GIL, so heavy ones favour processes.
 

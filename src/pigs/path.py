@@ -82,13 +82,6 @@ class TimeGrid:
         ``2**k <= n_slices - 1``. DOF kernels are built for levels ``0..max_level``."""
         return (self.n_slices - 1).bit_length() - 1
 
-    def level_tau(self, k: int) -> float:
-        """Time step at bisection spacing ``2**k``: ``2**k * tau``."""
-        k = as_int(k, "k")
-        if k < 0:
-            raise ValueError(f"bisection level k must be >= 0, got {k}")
-        return 2**k * self.tau
-
     def validate(self, *, link_multiple: int = 2, min_links: int = 1) -> None:
         """Raise ``ValueError`` unless ``n_slices - 1`` is a positive multiple of
         ``link_multiple`` and at least ``min_links``.
@@ -233,13 +226,6 @@ class Path:
     def view(self) -> PathView:
         """Read-only view for observables."""
         return PathView(self)
-
-    def copy_arrays(self) -> dict[str, np.ndarray]:
-        """Copies of all arrays, for :meth:`Simulation.get_state`."""
-        return {name: getattr(self, name).copy() for name in _ARRAYS}
-
-
-_ARRAYS = ("x", "u", "v_slice", "e_particle")
 
 
 def _configuration(value: object, name: str, m: int, n: int, width: int) -> np.ndarray:

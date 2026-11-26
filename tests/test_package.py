@@ -25,7 +25,6 @@ SUBMODULES = [
     "pigs.system",
     "pigs.testing",
     "pigs.trial",
-    "pigs._kernels.geometry",
 ]
 
 

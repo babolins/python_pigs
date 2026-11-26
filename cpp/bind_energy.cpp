@@ -1,5 +1,4 @@
-// Test bindings (pigs._core.testing.Energy) for energy.h: the cache over Numba-exported (or
-// other) energy plugins, called with NumPy arrays. The cache arrays are shared, not copied.
+// Bindings (pigs._core.Energy) for energy.h: the cache over energy plugins, called with NumPy arrays. The cache arrays are shared, not copied.
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>

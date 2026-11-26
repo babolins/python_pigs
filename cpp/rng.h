@@ -1,5 +1,5 @@
-// Random numbers from a NumPy bit generator (port of the draws the Numba kernels take from
-// a numpy.random.Generator). Python-free: see py_rng.h for obtaining the bitgen_t.
+// Random numbers from a NumPy bit generator (the draws of a
+// numpy.random.Generator). Python-free: see py_rng.h for obtaining the bitgen_t.
 #pragma once
 
 #include <algorithm>
@@ -21,7 +21,7 @@ public:
     // Standard normal: Generator.standard_normal().
     double normal() noexcept { return random_standard_normal(bitgen_); }
 
-    // Uniform integer in 0..n-1 from one uniform; port of pigs/moves/base.py random_index
+    // Uniform integer in 0..n-1 from one uniform
     // (the min guards against rounding up to n). Requires n >= 1.
     std::int64_t index(std::int64_t n) noexcept {
         return std::min(static_cast<std::int64_t>(uniform() * static_cast<double>(n)), n - 1);

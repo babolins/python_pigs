@@ -1,4 +1,4 @@
-// Test bindings (pigs._core.testing.TranslationDOF) for translation.h; the wrapper class is
+// Bindings (pigs._core.TranslationDOF) for translation.h; the wrapper class is
 // in py_translation.h.
 #include "py_translation.h"
 

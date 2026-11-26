@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 def dof_kernels(dof: Translation | LinearRotor, grid: TimeGrid, system: System) -> Any:
-    """The C++ kernels of ``dof`` for ``grid`` and ``system`` (a ``pigs._core.testing`` object
+    """The C++ kernels of ``dof`` for ``grid`` and ``system`` (a ``pigs._core`` object
     with the DOF's proposal, density, link and rigid-transform methods)."""
     from pigs.dof import LinearRotor, Translation
 
@@ -35,7 +35,7 @@ def dof_kernels(dof: Translation | LinearRotor, grid: TimeGrid, system: System) 
 
 
 def _translation_kernels(dof: Translation, grid: TimeGrid, system: System) -> Any:
-    """``pigs._core.testing.TranslationDOF`` for ``dof``. Raises ``ValueError`` unless
+    """``pigs._core.TranslationDOF`` for ``dof``. Raises ``ValueError`` unless
     ``ndim`` is 1, 2 or 3."""
 
     import numpy as np
@@ -46,15 +46,13 @@ def _translation_kernels(dof: Translation, grid: TimeGrid, system: System) -> An
     periodic = np.isfinite(lengths)
     box = np.where(periodic, lengths, 1.0)
     tables = [np.ascontiguousarray(t, dtype=np.float64) for t in dof.tables(grid, system)]
-    return importlib.import_module("pigs._core").testing.TranslationDOF(
-        dof.ndim, box, periodic, *tables
-    )
+    return importlib.import_module("pigs._core").TranslationDOF(dof.ndim, box, periodic, *tables)
 
 
 def _rotor_kernels(dof: LinearRotor, grid: TimeGrid, system: System) -> Any:
-    """``pigs._core.testing.LinearRotorDOF`` for ``dof`` (team T3)."""
+    """``pigs._core.LinearRotorDOF`` for ``dof``."""
 
-    core = importlib.import_module("pigs._core").testing
+    core = importlib.import_module("pigs._core")
 
     def build_table(B: float, taus: np.ndarray, n_bins: int) -> np.ndarray:
         return core.rotor_propagator_table(B * taus, n_bins)
@@ -64,11 +62,11 @@ def _rotor_kernels(dof: LinearRotor, grid: TimeGrid, system: System) -> Any:
 
 
 def _action_object(action: Action, grid: TimeGrid) -> Any:
-    """``pigs._core.testing`` action object for ``action`` on ``grid``."""
+    """``pigs._core`` action object for ``action`` on ``grid``."""
 
     from pigs.action import ExtrapolatedAction, PrimitiveAction
 
-    core = importlib.import_module("pigs._core").testing
+    core = importlib.import_module("pigs._core")
     if isinstance(action, PrimitiveAction):
         return core.PrimitiveAction(grid.tau, grid.n_slices)
     if isinstance(action, ExtrapolatedAction):
@@ -126,8 +124,7 @@ def build_engine(
     from pigs._assembly import boundary_of
     from pigs._plugins import energy_plugin, trial_plugin
 
-    core_module = importlib.import_module("pigs._core")
-    core = core_module.testing
+    core = importlib.import_module("pigs._core")
     specs = [_move_spec(move) for move in schedule.moves]
     if plugins is None:
         boundary = boundary_of(system).build_kernels(max(system.ndim, 1))
@@ -141,7 +138,7 @@ def build_engine(
     kernels = {
         name: None if dof is None else dof_kernels(dof, grid, system) for name, dof in dofs.items()
     }
-    return core_module.Engine(
+    return core.Engine(
         x=x,
         u=u,
         species=system.species_array(),

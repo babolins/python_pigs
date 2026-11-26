@@ -1,4 +1,4 @@
-// Test bindings (pigs._core.testing) for rotor_propagator.h and linear_rotor.h.
+// Bindings for rotor_propagator.h and linear_rotor.h.
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
 
@@ -76,20 +76,21 @@ NpArray map_array(const RoArr& c, F&& f) {
 
 }  // namespace
 
-void bind_rotor(nb::module_& m) {
-    // ---- propagator
-    m.def("required_lmax", &required_lmax, "B_tau"_a, "cutoff"_a = kDefaultExponentCutoff);
-    m.def("log_density_series", [](RoArr c, double B_tau, int lmax) {
+void bind_rotor(nb::module_& m, nb::module_& testing) {
+    // ---- propagator (series, integral and interpolation helpers: tests only)
+    nb::module_& t = testing;
+    t.def("required_lmax", &required_lmax, "B_tau"_a, "cutoff"_a = kDefaultExponentCutoff);
+    t.def("log_density_series", [](RoArr c, double B_tau, int lmax) {
         return map_array(c, [&](const double* in, std::size_t n, double* out) {
             log_density_series(in, n, B_tau, lmax, out);
         });
     }, "cos_gamma"_a, "B_tau"_a, "lmax"_a);
-    m.def("log_density_integral", [](RoArr c, double B_tau) {
+    t.def("log_density_integral", [](RoArr c, double B_tau) {
         return map_array(c, [&](const double* in, std::size_t n, double* out) {
             log_density_integral(in, n, B_tau, out);
         });
     }, "cos_gamma"_a, "B_tau"_a);
-    m.def("log_density", [](RoArr c, double B_tau, double cutoff) {
+    t.def("log_density", [](RoArr c, double B_tau, double cutoff) {
         return map_array(c, [&](const double* in, std::size_t n, double* out) {
             log_density(in, n, B_tau, out, cutoff);
         });
@@ -102,7 +103,7 @@ void bind_rotor(nb::module_& m) {
         const std::size_t nb_ = static_cast<std::size_t>(n_bins);
         return from_vector(rotor_propagator_table(B_taus.data(), k, nb_), {k, nb_});
     }, "B_tau_values"_a, "n_bins"_a);
-    m.def("interpolate", [](RoVec row, double cos_gamma) {
+    t.def("interpolate", [](RoVec row, double cos_gamma) {
         if (row.shape(0) < 2) throw nb::value_error("row must have at least 2 entries");
         return interpolate(row.data(), row.shape(0), cos_gamma);
     }, "row"_a, "cos_gamma"_a);

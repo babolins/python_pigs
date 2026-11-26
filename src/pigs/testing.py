@@ -12,7 +12,6 @@ from typing import Any
 
 import numpy as np
 
-from pigs._kernels.geometry import perpendicular_basis
 from pigs._plugins import energy_plugin, trial_plugin
 from pigs.boundary import OpenBoundary
 from pigs.potentials.base import CustomPotential, Potential
@@ -48,7 +47,7 @@ def check_potential(
     potential.validate(system)
     n = system.n_particles
     plugins = energy_plugin(potential, _boundary_kernels(system), system.ndim)
-    core = importlib.import_module("pigs._core").testing
+    core = importlib.import_module("pigs._core")
     energy = core.Energy(plugins, "none", np.zeros(1), np.zeros((1, n)), np.zeros((0, 0, 0)))
     for trial in range(n_trials):
         x, u = _random_configuration(system, rng, length_scale)
@@ -172,7 +171,7 @@ def check_trial(
             raise ValueError(f"{name} must be > 0, got {value}")
     trial.validate(system)
     boundary = system.translation.boundary if system.translation else OpenBoundary()
-    core = importlib.import_module("pigs._core").testing
+    core = importlib.import_module("pigs._core")
     engine_trial = core.Trial(trial_plugin(trial, _boundary_kernels(system), system.ndim))
     lam = system.lam_array()
     B = system.B_array()
@@ -293,7 +292,8 @@ def _finite_difference_kinetic(
                 total -= lam[i] * second_difference(i, wrap(plus), u[i], wrap(minus), u[i])
         if B[i] != 0.0 and system.orientation_width:
             c, s = math.cos(h), math.sin(h)
-            for e in perpendicular_basis(u[i]):
-                e = np.asarray(e)
+            e1 = np.cross(u[i], np.eye(3)[np.argmin(np.abs(u[i]))])
+            e1 /= np.linalg.norm(e1)
+            for e in (e1, np.cross(u[i], e1)):  # any orthonormal frame of the tangent plane
                 total -= B[i] * second_difference(i, x[i], c * u[i] + s * e, x[i], c * u[i] - s * e)
     return total

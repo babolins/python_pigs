@@ -125,7 +125,6 @@ class CppTerm(NamedTuple):
 
     name: str  # the struct's name
     source: str | None
-    images_included: bool = False  # a pair term that already sums the periodic images
     not_pairwise: bool = False  # a many-body CustomPotential
 
 
@@ -163,8 +162,6 @@ def _translation_unit(terms: list[CppTerm], family: str, ndim: int, periodic: bo
 
     def wrapped(k: int, t: CppTerm) -> str:
         name = f"pigs_user_{k}::{t.name}"
-        if t.images_included:
-            name = f"pigs::IncludedImages<{name}>"
         return f"pigs::NotPairwise<{name}>" if t.not_pairwise else name
 
     names = ", ".join(wrapped(k, t) for k, t in enumerate(terms))

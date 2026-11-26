@@ -1,7 +1,8 @@
 # pigs
 
 Path Integral Ground State (PIGS) Monte Carlo for particles with translational and
-rotational degrees of freedom, written in Python and compiled with Numba.
+rotational degrees of freedom, with a C++ engine and a Python interface. Potentials and trial wavefunctions are built in, or
+written in C++ or as Numba `@njit` functions.
 
 ```{toctree}
 :maxdepth: 2
@@ -34,7 +35,7 @@ how-it-works/method
 how-it-works/actions
 how-it-works/moves
 how-it-works/energy-cache
-how-it-works/compilation
+how-it-works/architecture
 how-it-works/random-numbers-and-concurrency
 ```
 

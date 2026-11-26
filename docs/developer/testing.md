@@ -75,9 +75,10 @@ tests run the same checks over every DOF.
 
 ## Keeping the fast suite fast
 
-Kernel compilation is negligible in a production run but dominates the test suite, because
-CI runs it on every push. Most of the time goes to compiling kernel chains (about a second
-or more per simulation), not to sampling. So tests compile as few kernels as possible.
+Compilation is negligible in a production run but dominates the test suite, because CI runs
+it on every push. The built-in components are precompiled; the time goes to Numba cfuncs for
+`@njit` terms and to the C++ compiler for user C++ terms (seconds each, cached on disk for
+the latter), not to sampling. So tests compile as few terms as possible.
 
 - Build one setup per *distinct* configuration (DOF, cache strategy, action, system shape,
   potential and trial structure) and share it across the tests of a module with
@@ -87,9 +88,9 @@ or more per simulation), not to sampling. So tests compile as few kernels as pos
   counters, scales and generator, with an optional new seed), so tests do not depend on the
   order in which they run.
 - Parameter values are runtime arguments, so vary them without recompiling (for move setups
-  `setup.state._replace(trial_params=...)`; kernels never close over values).
-- Kernels do not close over the path either: start a test from a fresh path with the same
-  compiled kernels.
+  `setup.state._replace(trial_params=...)`; the plugins read parameters live).
+- The engine does not own a path that must be rebuilt: start a test from a fresh path with
+  the same compiled terms.
 - Prefer hand-built paths to a `Simulation` for observables: write positions into the centre
   slice of a `Path` and measure. For an ideal gas the samples are exact and independent.
 - A configuration that only repeats a code path that another test already compiles needs a

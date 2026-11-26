@@ -4,8 +4,8 @@ A plugin's ``ctx`` is a C array of pointers to the parameter buffers. :func:`con
 from a term's ``params`` (``None``, a float64 array, or a tuple of those); :func:`make_rebuild`
 returns an ``@njit`` function that turns the context back into the same structure inside a
 ``numba.cfunc`` (``carray`` views with the shapes frozen in, values read at call time). So user
-kernels see exactly the ``params`` they would get from the Numba engine, and in-place changes
-need no recompilation.
+kernels see the ``params`` structure they were written for, and in-place changes need no
+recompilation.
 """
 
 from __future__ import annotations

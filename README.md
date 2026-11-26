@@ -6,9 +6,10 @@ degrees of freedom.**
 `pigs` computes exact (up to statistical and controlled time-step errors) ground-state
 properties of systems of bosons. Each particle can move in $d$ dimensions, rotate as a
 linear rotor, or both. Examples include polar molecules, dipolar gases and rotor
-lattices. You write the potential, trial wavefunction and observables in Python. The
-library compiles them into its Monte Carlo kernels with [Numba](https://numba.pydata.org),
-so there is no C or Fortran to write and nothing to rebuild when the physics changes.
+lattices. The Monte Carlo engine is C++ (built when you install the package). You write the
+potential, trial wavefunction and observables in Python, with Numba `@njit` functions to
+try an idea quickly, or in C++ that `pigs` compiles on first use for full speed; the
+common potentials and trial wavefunctions are built in.
 
 > **Status: functional, pre-release (v0.1 in development).** Simulations of translating
 > and rotating particles run end to end and are validated against exact results. v0.1 is
@@ -78,7 +79,7 @@ so there is no C or Fortran to write and nothing to rebuild when the physics cha
 
 **Engineering**
 
-- Each sweep runs as a single compiled call, and the compiled code releases the GIL.
+- The Monte Carlo loop is C++: a sweep is one call into the engine, which releases the GIL.
 - **Bring your own random number generator.** Any `numpy.random.Generator` works. The
   default is PCG64DXSM, with independent streams per replica.
 - **No I/O inside the library.** Results are NumPy arrays and plain Python objects, so
@@ -105,9 +106,10 @@ Open `docs/_build/html/index.html`.
 
 ## Installation
 
-Requirements: Python ≥ 3.10, NumPy ≥ 1.26, Numba ≥ 0.59, SciPy ≥ 1.15, a C++20 compiler
-(GCC ≥ 10 or Clang ≥ 13) and CMake ≥ 3.18. Installing builds the C++ extension `pigs._core`
-(see [building](docs/developer/building.md)).
+Requirements: Python ≥ 3.10, NumPy ≥ 1.26, Numba ≥ 0.59 (for `@njit` terms), SciPy ≥ 1.15, a
+C++20 compiler (GCC ≥ 10 or Clang ≥ 13) and CMake ≥ 3.18. Installing builds the C++ engine
+`pigs._core` (see [building](docs/developer/building.md)); the compiler is also used at run
+time for C++ terms that you write.
 
 Using [uv](https://docs.astral.sh/uv/), recommended:
 
@@ -409,7 +411,7 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
   functions that you call and that divide should be declared
   `@njit(error_model="numpy")` too. To keep Python's raising behaviour, declare
   `error_model="python"` on your own function (it is then slower; see
-  [Compilation](docs/how-it-works/compilation.md)).
+  [Architecture](docs/how-it-works/architecture.md)).
 - Avoid allocating arrays inside `pair`, because it is called $O(N)$ times per move:
   array expressions such as `dr * dr` create a temporary on every call. Use loops, and
   avoid `np.dot`, which in Numba needs SciPy's BLAS.
@@ -424,12 +426,16 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
   image sums by Ewald summation for a `CouplingTensor`.
 - For many-body terms or neighbour lists, use
   `pigs.CustomPotential(particle_energy, slice_energy, params)` and supply the two energy
-  kernels directly (see its docstring).
+  kernels directly (see its docstring), or `pigs.CustomPotential.from_cpp` in C++.
 - Check a new potential once:
   `pigs.testing.check_potential(pot, system, rng)`. It verifies pair symmetry and finite
   values.
 
-The first simulation in each process compiles your functions, which takes a few seconds.
+The first simulation in each process compiles your functions with Numba, which takes a few
+seconds. For production runs of a new potential, write it in C++ instead
+(`Potential.from_cpp`, see the user guide): it runs within 1.05 to 1.3 times the speed of
+hand-written C, against 1.3 to 1.5 for `@njit` (see
+[Architecture](docs/how-it-works/architecture.md)).
 
 ---
 
@@ -703,7 +709,7 @@ with ProcessPoolExecutor() as pool:
     results = list(pool.map(run_replica, range(16)))
 ```
 
-- **Threads also work.** The compiled kernels release the GIL, and simulations share no
+- **Threads also work.** The engine releases the GIL during a sweep, and simulations share no
   state.
 - **Cluster array jobs:** pass the array index as `replica`. Streams from the same seed
   and different replica numbers are independent.
@@ -762,11 +768,10 @@ short-range part. The interface and validation for such terms are already in v0.
 - **R2: the broken path and off-diagonal estimators** (for example one-body density
   matrices). Cut the path at the centre slice into two beads $c_L$, $c_R$ that carry half
   the action weight each; add open/close moves (worm-like) and fix the normalisation by
-  the fraction of time spent open or by a sum rule. Diagonal observables already declare
-  `requires_closed`, so they can be disabled or flagged while a cut is open rather than
-  silently biased.
+  the fraction of time spent open or by a sum rule. Diagonal observables then need a way to
+  be disabled or flagged while a cut is open rather than silently biased.
 - **R3: nonlinear rotors** (symmetric and asymmetric tops): a new degree of freedom with a
-  quaternion state, implementing the same kernel bundle (`pigs/dof/base.py`) and passing
+  quaternion state: a C++ DOF class in `cpp/` with the methods of the existing ones, passing
   `tests/unit/test_dof_contracts.py`.
 - **R4: neighbour lists and many-body potentials** beyond `CustomPotential`.
 
@@ -779,19 +784,14 @@ short-range part. The interface and validation for such terms are already in v0.
   them, with `benchmarks/deep_validation.py`, on a machine with more cores. Four of these
   modules first need the runner's convention (module-level `SEEDS` and
   `SWEEPS_PER_BLOCK`, `samples(config)` and `exact(config)`); see `benchmarks/README.md`.
-- **Numba against compiled code.** A translation bisection move runs at 1.4–1.65× the
-  time of the same move hand-written in C. Single-bead moves run at 0.75–1.3× the time of
-  the original Fortran code per attempt. Both figures depend on forcing Numba to inline
-  the hot kernels (`inline="always"`): a call between compiled functions pays atomic
-  reference counting on every array argument, which once made rotor moves 1.7–2.2× slower.
-  Re-measure (`benchmarks/`) whenever a hot path changes. If the gap grows or the tuning
-  becomes a burden, consider a C++ core for the move and energy loop, with user
-  potentials still compiled in from Python.
-- **Python overhead per sweep in small systems.** Each sweep is one compiled call, but
-  `Simulation.run` calls it, and measures the observables, from Python once per sweep.
-  For a single rotor a sweep takes about 7 µs of compiled work and about 15 µs of Python.
-  If small systems matter, measure every k sweeps, or run several sweeps per compiled
-  call between measurements.
+- **The batched (SIMD) pair form on x86.** The C++ engine is within 1.05 to 1.3 times the
+  speed of hand-written C on the aarch64 dev machine, where a SIMD batch has two lanes and the
+  batched and scalar forms are the same code. Measure it with AVX2 / AVX-512
+  (`benchmarks/run_x86.sh`) and decide whether xsimd pays.
+- **Python overhead per sweep in small systems.** `Simulation.run` calls the engine and
+  measures the observables from Python once per sweep, which costs 8 to 13 µs whatever the
+  size, so a one-particle sweep is mostly Python. If small systems matter, measure every k
+  sweeps, or move the built-in observables into the engine (see `benchmarks/README.md`).
 - **Higher-order actions with hard cores.** `ExtrapolatedAction` is not valid for steep
   repulsive cores (its `coarse_dominated` statistic detects this). A higher-order option
   that is valid there, such as a pair-product action, is future work.
@@ -808,26 +808,28 @@ src/pigs/
   simulation.py  system.py  path.py  boundary.py  rng.py  state.py  accumulators.py
   dof/           degrees of freedom (translation, linear rotor, rotor propagator)
   action/        primitive and extrapolated actions
-  potentials/    potential definitions, built-ins, energy-cache kernels
+  potentials/    potential definitions, built-ins (C++ terms), Numba term kernels
   trial/         trial wavefunctions
   moves/         bisection, single bead, rigid, schedule (configuration; the engine is C++)
   observables/   built-in observables
   analysis/      error analysis
   testing.py     contract checkers for user components
-  _kernels/      internal njit helpers
+  _cxx.py  _plugins.py  _cpp.py  _assembly.py   run-time C++ compiler, plugins, engine assembly
+  include/pigs/  C++ headers: the plugin ABI and the term API (shipped with the package)
+cpp/             the C++ engine (nanobind module pigs._core)
 tests/unit/      fast tests, one file per module
 tests/physics/   regression tests against exact results (marked slow)
-tests/helpers/   statistical assertions, exact reference solutions, kernel harness
+tests/helpers/   statistical assertions, exact reference solutions, shared setups
 examples/        user-facing scripts
 docs/            Sphinx documentation (MyST Markdown)
-benchmarks/      performance comparisons and the deep-validation runner (not run in CI)
+benchmarks/      engine against C, per-sweep overhead, deep validation (not run in CI)
 ```
 
 ### Design documentation
 
 The [documentation](#documentation) explains the design: *How it works* covers the PIGS
-method, the actions, the moves, the energy cache, how user code is compiled into the hot
-loop, and the RNG and concurrency rules; the *Development* pages cover the layout, the
+method, the actions, the moves, the energy cache, the architecture (the C++ engine, the plugin ABI and the
+three ways to write physics), and the RNG and concurrency rules; the *Development* pages cover the layout, the
 testing policy and the conventions.
 
 ### Tests
@@ -864,19 +866,19 @@ and on demand.
 
 ### Conventions
 
-- **Hot-path code is `@njit(nogil=True)`, without `cache=True`.** Numba's disk cache does
-  not notice changes to functions called from another module, so it can run stale code.
-  Kernels that close over user functions are built by factory functions (see the docs,
-  *How it works > Compilation*).
+- **The hot path is C++** (`cpp/`, `src/pigs/include/pigs/`) and allocates nothing per
+  attempt. Numba is used only for user `@njit` terms, never with `cache=True`: Numba's disk
+  cache does not notice changes to functions called from another module.
 - **No mutable module-level state.** Everything belongs to a `Simulation`; this is what
   makes the library thread-safe.
 - **Acceptance tests compare in log space** against `rng.random()`, which is in
   $[0, 1)$. Counters are `int64`.
 - **New moves need detailed-balance tests** (`tests/unit/test_moves_detailed_balance.py`)
   that check the sampled distribution against an exact one on a small system.
-- **New degrees of freedom** are C++ classes with the kernels listed in `DegreeOfFreedom`
-  (`pigs/dof/base.py`). Every move then works with them unchanged.
-- **New actions** are C++ classes with an `Action` configuration class
+- **New degrees of freedom** are C++ classes (in `cpp/`) with the kernels listed in
+  `DegreeOfFreedom` (`pigs/dof/base.py`) and a Python configuration class. Every move then
+  works with them unchanged.
+- **New actions** are C++ classes (in `cpp/`) with an `Action` configuration class
   (`pigs/action/base.py`), which must state their requirement on the number of slices in
   `validate`.
 

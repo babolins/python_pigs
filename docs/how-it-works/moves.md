@@ -34,7 +34,7 @@ So the free-propagator part of the acceptance is almost always close to 1, and t
 acceptance is determined by the potential and the trial function.
 
 The rotor's $\ln\rho$ table is tabulated once per distinct $B$ and level, for the simulation
-being built (see [Compilation](compilation.md)). Where the Legendre series is not trustworthy
+being built (see [Architecture](architecture.md)). Where the Legendre series is not trustworthy
 (its rounding error exceeds $10^{-10}$ of its value, which happens in the tails when
 $B\tau\lesssim0.2$), the value comes from an exact integral representation, evaluated in the
 log domain, so the table stays finite where $\rho$ underflows.

@@ -97,7 +97,7 @@ harmless.
 
 ## Sweeps
 
-A **sweep** is `steps_per_sweep` move attempts, run in one compiled call. With
+A **sweep** is `steps_per_sweep` move attempts, run in one call into the C++ engine. With
 `steps_per_sweep=None` the number is chosen so that every bead of every particle of every
 DOF is proposed about once: each move reports how many of its attempts would cover all
 (particle, bead) pairs of its DOF (for bisection $NM/(2^L-1)$, since an attempt proposes

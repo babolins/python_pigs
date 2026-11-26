@@ -12,6 +12,7 @@ subclass and an entry in ``CASES``.
 
 from __future__ import annotations
 
+import importlib
 import math
 from typing import Any
 
@@ -31,12 +32,12 @@ from helpers.harness import (
 )
 from helpers.sphere import from_polar, polar, random_unit
 from helpers.stats import DEFAULT_ALPHA, assert_counts_match, assert_symmetric_counts
-from pigs._kernels.geometry import normalized_midpoint
 from pigs.boundary import Boundary, PeriodicBox
 from pigs.dof import LinearRotor, Translation
 from pigs.path import TimeGrid
 from pigs.system import System
 
+core_testing = importlib.import_module("pigs._core").testing
 GRID = TimeGrid(beta=1.0, n_slices=17)  # tau = 1/16; levels k = 0..4
 N_PAIRS = 200_000
 N_BRIDGE = 100_000
@@ -138,7 +139,7 @@ class RotorCase(DOFCase):
         return [(a, b), (random_unit(rng), random_unit(rng)), (u, -u)]
 
     def midpoint(self, a, b):
-        return np.array(normalized_midpoint(a, b))
+        return np.array(core_testing.normalized_midpoint(a, b))
 
     def worldline(self, rng):
         u = self.centre + 0.3 * np.cumsum(rng.normal(size=(GRID.n_slices, 3)), axis=0)

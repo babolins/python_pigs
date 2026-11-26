@@ -1,4 +1,4 @@
-// The test-binding wrapper of Trial (pigs._core.testing.Trial). A header so that the engine
+// The test-binding wrapper of Trial (pigs._core.Trial). A header so that the engine
 // binding can use the Trial of a bound object.
 #pragma once
 

@@ -8,7 +8,7 @@ from pigs.path import TimeGrid
 
 
 def test_derived_quantities():
-    """tau = beta / (M - 1), center_slice = (M - 1) // 2, level_tau(k) = 2**k tau, and
+    """tau = beta / (M - 1), center_slice = (M - 1) // 2, and
     max_level is the largest k with 2**k <= M - 1; an int beta is stored as float."""
     for beta, m in [(1.0, 3), (2.5, 9), (10.0, 101), (0.3, 1025)]:
         grid = TimeGrid(beta, m)
@@ -16,9 +16,7 @@ def test_derived_quantities():
     for m, expected in [(3, 1), (5, 2), (7, 2), (9, 3), (15, 3), (17, 4), (259, 8)]:
         assert TimeGrid(1.0, m).max_level == expected, m
     grid = TimeGrid(1, 17)
-    assert type(grid.beta) is float and grid.level_tau(3) == 8 * grid.tau
-    with pytest.raises(ValueError, match="k"):
-        grid.level_tau(-1)
+    assert type(grid.beta) is float
 
 
 @pytest.mark.parametrize(

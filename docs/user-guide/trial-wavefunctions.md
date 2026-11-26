@@ -109,7 +109,7 @@ rotor:
 - **Parameters** live in `params`, never in globals, for the reason given for potentials.
 - **Division by zero gives `inf` or `nan`; it does not raise.** `pigs` recompiles the
   functions you pass in with Numba's `error_model="numpy"` (see
-  [Compilation](../how-it-works/compilation.md#the-error-model)), and a move whose
+  [Architecture](../how-it-works/architecture.md#njit-terms)), and a move whose
   $\ln\Psi_T$ is not finite is rejected. A helper that you call and that divides (the
   McMillan factor's `r2**-3.5` is a division) should be declared
   `@njit(error_model="numpy")` itself. Declare `error_model` on your own function to opt out.
@@ -205,7 +205,7 @@ pigs.testing.check_trial(trial, rotors, pigs.default_rng(1))
   in error messages.
 - **Other trial forms.** For a trial wavefunction that is not one-body plus two-body, use
   {py:class}`pigs.CustomTrial` `(log_ratio, kinetic_local, params)` and supply the two
-  compiled kernels yourself (see its docstring). It cannot be multiplied with other trial
+  `@njit` kernels yourself (see its docstring). It cannot be multiplied with other trial
   wavefunctions.
 
 ## Writing terms in C++

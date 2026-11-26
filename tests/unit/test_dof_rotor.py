@@ -24,7 +24,6 @@ from helpers.harness import (
 )
 from helpers.sphere import polar, random_unit
 from helpers.stats import DEFAULT_ALPHA, assert_hist_matches
-from pigs._kernels.geometry import normalized_midpoint
 from pigs.dof import LinearRotor
 from pigs.path import TimeGrid
 from pigs.system import System
@@ -36,7 +35,8 @@ FROZEN = 2
 N_BINS = 500
 
 Z = np.array([0.0, 0.0, 1.0])
-core = importlib.import_module("pigs._core").testing
+pigs_core = importlib.import_module("pigs._core")
+core = pigs_core.testing
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +46,7 @@ def rotor():
 
 
 def midpoint(a, b):
-    return np.array(normalized_midpoint(a, b))
+    return np.array(core.normalized_midpoint(a, b))
 
 
 def truncated_half_normal(sigma):
@@ -139,7 +139,7 @@ def test_log_link_is_table_lookup(rotor, rng):
     links = link_values(rotor)
     taus = GRID.tau * 2.0 ** np.arange(GRID.max_level + 1)
     for p in (0, 1, 3):
-        table = core.rotor_propagator_table(B[p] * taus, N_BINS)
+        table = pigs_core.rotor_propagator_table(B[p] * taus, N_BINS)
         for k in range(GRID.max_level + 1):
             expected = [core.interpolate(table[k], c) for c in np.sum(a * b, axis=1)]
             np.testing.assert_allclose(links(a, b, p, k), expected, rtol=0, atol=1e-14)

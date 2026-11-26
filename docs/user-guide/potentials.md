@@ -178,7 +178,7 @@ Rules and tips:
 - **Division by zero gives `inf` or `nan`; it does not raise.** `pigs` recompiles your
   functions with Numba's `error_model="numpy"` (a division by zero in the default
   `"python"` model raises `ZeroDivisionError` and makes every call about 4 to 7 times slower;
-  see [Compilation](../how-it-works/compilation.md#the-error-model)). A move whose energy is
+  see [Architecture](../how-it-works/architecture.md#njit-terms)). A move whose energy is
   `inf` or `nan` is rejected, so `1 / r**2` at coincident particles is a hard core. Helper
   functions that you call and that divide should be declared `@njit(error_model="numpy")`
   themselves, because only the function you pass in is recompiled. Declare `error_model`

@@ -1,4 +1,4 @@
-// The test-binding wrapper of Energy (pigs._core.testing.Energy): the cache over energy plugins,
+// The wrapper of Energy (pigs._core.Energy): the cache over energy plugins,
 // called with NumPy arrays; the cache arrays are shared, not copied. A header so that the engine
 // binding can build its own Energy over the same plugins and cache arrays.
 #pragma once

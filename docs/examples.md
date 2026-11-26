@@ -6,11 +6,11 @@ error bars from `pigs.analysis`. Run one from the repository root:
 
 ```bash
 uv run python examples/single_dipole.py            # full run, a few minutes at most
-uv run python examples/single_dipole.py --quick    # short run, about 30 s including compilation
+uv run python examples/single_dipole.py --quick    # short run, about 30 s
 ```
 
 The scripts take no other arguments and write no files. The first simulation in each process
-spends a few seconds compiling the Numba kernels. Units are stated in each docstring: the
+spends a few seconds compiling the Numba terms of the example, if it has any. Units are stated in each docstring: the
 rotational constant $B=\hbar^2/2I$ and $\lambda=\hbar^2/2m$ are in the same energy units as
 the potential, and energies are quoted per particle or per rotor where the printout says so.
 

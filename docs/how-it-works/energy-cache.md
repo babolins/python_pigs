@@ -14,30 +14,30 @@ The path stores, next to the coordinates:
 | `e_particle` | `(M, N)` | $e_s(p)=V_\text{ext}(p)+\sum_{j\ne p}v(p,j)$, the energy of each particle at each slice |
 
 and the optional `pair` array `(M, N, N)` of every pair term, empty unless the strategy
-is `"pair"`. The three arrays travel together as an `EnergyCache` argument of the energy
-kernels. `v_slice` and `e_particle` are the path's own arrays, not copies. The layout is
+is `"pair"`. The C++ `Energy` object works on these arrays. `v_slice` and `e_particle` are the path's own arrays, not copies. The layout is
 slice-major and C-contiguous: $\Delta V$ of one particle at one slice reads all $N$
 particles on that slice, so they should be adjacent in memory.
 
 ## $\Delta V$ and commit
 
-The energy kernels act on **one particle at one slice**. A move that changes many slices
-(bisection, rigid) calls them once per slice.
+The energy methods act on **one particle at one slice**, through the plugin's per-bead
+`particle_energy` call (see [Architecture](architecture.md)). A move that changes many
+slices (bisection, rigid) calls them once per slice.
 
-- `delta(x_s, u_s, s, p, xp, up, species, params, cache, pair_out, work)` returns
+- `delta(x_s, u_s, s, p, xp, up, species, pair_out, work)` returns
   $\Delta V=e(\text{new})-e_s(p)$. The old energy comes from the cache, so it takes
   $N-1$ pair evaluations (a cacheless evaluation would take $2(N-1)$). It leaves the new pair
   terms in `pair_out` and changes nothing else. The proposed coordinates of the moving
   particle are passed explicitly, and every other particle is read from the path.
-- `commit(..., cache, dv, pair_out, work)` accepts the proposal that `delta` just
+- `commit(..., dv, pair_out, work)` accepts the proposal that `delta` just
   evaluated. It updates `v_slice[s]` and `e_particle[s, p]` by `dv`, and the entries of
   all other particles $j$ by the change of their pair term with $p$; only then does it write
   the new coordinates into the path, because the old ones are still needed.
-- `recompute(x, u, species, params, cache)` rebuilds every entry from scratch and returns
+- `recompute(x, u, species, work)` rebuilds every entry from scratch and returns
   the largest absolute change.
 
-`pair_out` (length $N$) and `work` (length $d$, the displacement) are scratch arrays owned
-by the caller, so none of the kernels allocates.
+`pair_out` (length $N$) and `work` (small scratch) are scratch arrays owned
+by the caller, so nothing here allocates.
 
 ## Strategies
 

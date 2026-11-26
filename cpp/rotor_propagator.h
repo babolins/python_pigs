@@ -1,5 +1,4 @@
 // Free linear-rotor propagator ln rho(cos gamma; B tau), tabulated against cos(gamma).
-// Port of pigs/dof/rotor_propagator.py (same names, same formulas, same NaN/clamp behaviour).
 // Python-free; the table build is in rotor_propagator.cpp. Invalid arguments throw
 // std::invalid_argument (nanobind translates it to ValueError).
 #pragma once
@@ -34,7 +33,7 @@ std::vector<double> rotor_propagator_table(const double* B_taus, std::size_t n_t
                                            std::size_t n_bins);
 
 // Linear interpolation in `row` (n >= 2 evenly spaced points over [-1, 1], ends included);
-// cos_gamma is clamped to [-1, 1]; NaN gives NaN. Port of rotor_propagator.interpolate.
+// cos_gamma is clamped to [-1, 1]; NaN gives NaN.
 inline double interpolate(const double* row, std::size_t n, double cos_gamma) noexcept {
     if (cos_gamma >= 1.0) return row[n - 1];
     if (cos_gamma != cos_gamma) return cos_gamma;

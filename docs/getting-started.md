@@ -2,8 +2,8 @@
 
 ## Installation
 
-`pigs` needs Python 3.10 or newer. It depends on NumPy, Numba and SciPy. Clone the
-repository, then install it with [uv](https://docs.astral.sh/uv/) (recommended):
+`pigs` needs Python 3.10 or newer. It depends on NumPy, Numba and SciPy, and building it needs a C++20 compiler and CMake. Clone the
+repository, then install it (this builds the C++ engine) with [uv](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
 git clone <repository-url> python_pigs
@@ -21,8 +21,9 @@ pip install -e .
 Building these docs needs the `docs` dependency group:
 `uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/html`.
 
-The first simulation in each Python process compiles its kernels with Numba, which takes
-a few seconds. Later simulations in the same process reuse what they can.
+The engine is compiled when you install. Built-in potentials and trial wavefunctions need
+nothing more; your own `@njit` functions are compiled by Numba the first time a simulation
+uses them (a few seconds), and your own C++ terms by the system compiler (cached on disk).
 
 ## A first simulation
 

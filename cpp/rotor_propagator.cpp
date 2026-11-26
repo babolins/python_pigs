@@ -1,4 +1,4 @@
-// Port of pigs/dof/rotor_propagator.py: _series, _integral, required_lmax, table build.
+// Free linear-rotor propagator: series, integral, required_lmax and the table build.
 #include "rotor_propagator.h"
 
 #include <algorithm>

@@ -1,5 +1,4 @@
-// The schedule: a weighted set of moves and the sweep dispatch (port of
-// MoveSchedule.build_runner in pigs/moves/schedule.py). Python-free.
+// The schedule: a weighted set of moves and the sweep dispatch Python-free.
 #pragma once
 
 #include <cstddef>

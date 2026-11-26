@@ -53,12 +53,6 @@ def test_path_layout_is_slice_major_contiguous(system):
             assert arr.dtype == np.float64
             assert arr.flags.c_contiguous and arr.flags.writeable
         assert path.grid is GRID and path.system is system
-    path = make_path(system, GRID)
-    arrays = path.copy_arrays()
-    assert set(arrays) == {"x", "u", "v_slice", "e_particle"}
-    for name, arr in arrays.items():
-        np.testing.assert_array_equal(arr, getattr(path, name))
-        assert not np.shares_memory(arr, getattr(path, name))
 
 
 # ------------------------------------------------------------------- initial conditions

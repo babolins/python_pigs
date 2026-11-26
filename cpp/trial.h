@@ -1,7 +1,7 @@
 // Trial wavefunction: the engine's view of a PigsTrialTerm (pigs/abi.h). Python-free; the plugin
 // (a Numba cfunc table or compiled C++) is owned by whoever builds the Trial.
 //
-// Mirrors pigs/trial/kernels.py: log_ratio is ln Psi(new) - ln Psi(old) for end-slice particle p
+// log_ratio is ln Psi(new) - ln Psi(old) for end-slice particle p
 // moving to (xp, up); kinetic_local is sum_i (-lam_i nabla_i^2 + B_i L_i^2) Psi / Psi.
 #pragma once
 

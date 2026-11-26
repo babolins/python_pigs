@@ -79,7 +79,7 @@ public:
         const bool has_t = !translation_.is_none(), has_r = !rotation_.is_none();
         if (has_t) {
             if (!nb::isinstance<PyTranslationDOF>(translation_))
-                throw nb::type_error("translation must be a testing.TranslationDOF or None");
+                throw nb::type_error("translation must be a TranslationDOF or None");
             t_ = nb::cast<PyTranslationDOF*>(translation_);
             if (static_cast<std::int64_t>(t_->d()) != d_)
                 throw nb::value_error("x.shape[2] must equal the ndim of the translation DOF");
@@ -88,7 +88,7 @@ public:
         }
         if (has_r) {
             if (!nb::isinstance<LinearRotorDOF>(rotation_))
-                throw nb::type_error("rotation must be a testing.LinearRotorDOF or None");
+                throw nb::type_error("rotation must be a LinearRotorDOF or None");
             r_ = nb::cast<LinearRotorDOF*>(rotation_);
             if (w_ != 3) throw nb::value_error("u.shape[2] must be 3 with a rotation DOF");
         } else if (w_ != 0) {
@@ -105,12 +105,12 @@ public:
             action_ref_ = a;
             action_slices = a->n_slices();
         } else {
-            throw nb::type_error("action must be a testing.PrimitiveAction or ExtrapolatedAction");
+            throw nb::type_error("action must be a PrimitiveAction or ExtrapolatedAction");
         }
         if (action_slices != M_) throw nb::value_error("the action's n_slices must equal M");
 
         if (!nb::isinstance<PyEnergy>(energy_obj_))
-            throw nb::type_error("energy must be a testing.Energy");
+            throw nb::type_error("energy must be a Energy");
         auto* e = nb::cast<PyEnergy*>(energy_obj_);
         if (e->n_slices() != M_ || e->n_particles() != N_)
             throw nb::value_error("the energy cache does not match the path (M, N)");
@@ -118,7 +118,7 @@ public:
         if (nb::isinstance<nb::list>(trial_obj_))  // a list of trial plugins
             trial_obj_ = nb::type<PyTrial>()(trial_obj_);
         if (!nb::isinstance<PyTrial>(trial_obj_))
-            throw nb::type_error("trial must be a testing.Trial");
+            throw nb::type_error("trial must be a Trial");
         auto* tr = nb::cast<PyTrial*>(trial_obj_);
         state_ = std::make_unique<State>(x_.data(), u_.data(), species_.data(), e->v_slice_data(),
                                          M_, N_, d_, w_, energy_.get(), tr->trial());

@@ -1,4 +1,4 @@
-// Test bindings (pigs._core.testing.Trial) for trial.h: a Trial built from a Python plugin object
+// Bindings (pigs._core.Trial) for trial.h: a Trial built from a Python plugin object
 // (pigs._plugins.trial_plugin) whose `address` is that of a PigsTrialTerm struct.
 #include "py_trial.h"
 

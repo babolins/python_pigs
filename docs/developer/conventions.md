@@ -1,6 +1,6 @@
 # Conventions
 
-## The four checks
+## The five checks
 
 Every change has to pass the checks that CI runs (`.github/workflows/ci.yml`); their
 configuration is in `pyproject.toml`.
@@ -10,6 +10,7 @@ uv run ruff check              # lint (`--fix` applies the safe fixes)
 uv run ruff format --check     # formatting (`uv run ruff format` applies it)
 uv run pyright                 # type check: src, tests and examples
 uv run pytest -m "not slow"    # the fast tests
+uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/html   # the docs
 ```
 
 Fix failures; do not suppress them. CI runs the tests on Python 3.10, 3.12 and 3.14, so the
@@ -51,13 +52,14 @@ uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/htm
 
 ## Hot-path code
 
-- Kernels are `@njit(nogil=True)`, never `cache=True` (see [Compilation](../how-it-works/compilation.md)).
-- A kernel does not allocate: it takes caller-owned scratch buffers, and returns small
-  vectors as tuples. Acceptance tests compare in log space against `rng.random()`, which is in
+- The hot path is C++ (`cpp/`, `src/pigs/include/pigs/`). Numba is only for user `@njit` terms,
+  never with `cache=True` (see [Architecture](../how-it-works/architecture.md)).
+- A kernel does not allocate: it takes caller-owned scratch buffers. Acceptance tests compare in log space against `rng.random()`, which is in
   $[0,1)$, and counters are `int64`.
 - No mutable module-level state: everything belongs to a `Simulation`. What is shared is
   immutable, or built under a lock.
-- Values that a user may scan are runtime arguments (`params`), never closure constants.
+- Values that a user may scan are live parameters (`params`), read at call time, never
+  compiled-in constants.
 
 ## Extending the library
 
@@ -95,5 +97,5 @@ uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/htm
   quantity with a conventional symbol keeps it, even when it is a capital letter in a function
   that is otherwise `snake_case` (`B`, `L`, `M`, `N`); ruff's `E741` is disabled for `l`, which
   is the angular momentum quantum number.
-- A name with a leading underscore is internal, and a module with one (`_kernels`, `_assembly`)
+- A name with a leading underscore is internal, and a module with one (`_core`, `_assembly`)
   is not part of the API.

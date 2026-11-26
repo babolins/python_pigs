@@ -1,9 +1,9 @@
-// Actions: port of pigs/action/{base,primitive,extrapolated}.py.
+// The primitive and extrapolated actions.
 //
 // Both actions return log weight ratios ln(W_new / W_old) = -(S_new - S_old) over the slices
 // s0..s1 (inclusive). `v_old` is the path's slice energies (length M), `v_new` holds the proposed
-// energies on s0..s1 only (other entries are never read). Errors are thrown where the Numba
-// kernels raise: std::invalid_argument (-> ValueError) and std::runtime_error (-> RuntimeError).
+// energies on s0..s1 only (other entries are never read). Errors: std::invalid_argument (-> ValueError)
+// and std::runtime_error (-> RuntimeError).
 #pragma once
 
 #include <algorithm>
@@ -32,7 +32,6 @@ struct Differences {
     double a, a_minus_b, a_minus_c;
 };
 
-// port of extrapolated.py: _differences
 inline Differences differences(double v0, double v1, double v2, double v3, double v4) {
     const double ends = 0.5 * (v0 + v4);
     return {ends + v1 + v2 + v3, v1 - v2 + v3 - ends, v1 + v2 + v3 - 3.0 * ends};
@@ -40,7 +39,7 @@ inline Differences differences(double v0, double v1, double v2, double v3, doubl
 
 }  // namespace action_detail
 
-// port of extrapolated.py: log_shape. (ln f, true) for f = 64/45 - 4/9 e^x + 1/45 e^y if f > 0,
+// log_shape: (ln f, true) for f = 64/45 - 4/9 e^x + 1/45 e^y if f > 0,
 // else (-inf, false).
 inline LogWeight log_shape(double x, double y) {
     using namespace action_detail;
@@ -50,7 +49,7 @@ inline LogWeight log_shape(double x, double y) {
     return {-kInf, false};
 }
 
-// port of extrapolated.py: block_log_weight (block of slices i..i+4 of v).
+// block_log_weight: block of slices i..i+4 of v.
 inline LogWeight block_log_weight(const double* v, std::int64_t i, double tau) {
     using namespace action_detail;
     const Differences d = differences(v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4]);
@@ -59,13 +58,13 @@ inline LogWeight block_log_weight(const double* v, std::int64_t i, double tau) {
     return {-tau * d.a + f.value, true};
 }
 
-// port of extrapolated.py: block_coarse_dominated, tau (a - c) > ln 64.
+// block_coarse_dominated: tau (a - c) > ln 64.
 inline bool block_coarse_dominated(const double* v, std::int64_t i, double tau) {
     const auto d = action_detail::differences(v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4]);
     return tau * d.a_minus_c > std::log(64.0);
 }
 
-// port of primitive.py: make_log_ratio_coarse (shared by every action).
+// Coarse-grid log ratio, shared by every action.
 inline double log_ratio_coarse(const double* v_old, const double* v_new, std::int64_t s0,
                                std::int64_t s1, std::int64_t k, double tau, std::int64_t n_slices) {
     const std::int64_t last = n_slices - 1;
@@ -88,7 +87,7 @@ inline double log_ratio_coarse(const double* v_old, const double* v_new, std::in
     return -(static_cast<double>(h) * tau) * total;
 }
 
-// port of primitive.py: PrimitiveAction.
+// The primitive action.
 class PrimitiveAction {
 public:
     PrimitiveAction(double tau, std::int64_t n_slices) : tau_(tau), n_slices_(n_slices) {}
@@ -111,7 +110,7 @@ private:
     std::int64_t n_slices_;
 };
 
-// port of extrapolated.py: ExtrapolatedAction.build_kernels.
+// The extrapolated action.
 class ExtrapolatedAction {
 public:
     ExtrapolatedAction(double tau, std::int64_t n_slices, bool raise_on_negative)

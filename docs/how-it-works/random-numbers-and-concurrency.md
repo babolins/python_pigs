@@ -31,7 +31,7 @@ rngs = pigs.spawn_rngs(2026, 4)  # one per replica; replica k == default_rng(202
 Whether the replicas are threads or processes does not matter: each takes its own generator.
 The per-replica results are combined with `pigs.analysis.combine_replicas`.
 
-## How the kernels use the generator
+## How the engine uses the generator
 
 - Every acceptance test draws `rng.random()`, which is in $[0,1)$, and compares in log space,
   `log(u) < log_A`. This avoids both $\ln 0$ and the overflow of an exponential.
@@ -61,12 +61,13 @@ or many processes.
 - **There is no mutable module-level state.** The rotor tables, caches and statistics all
   belong to the `Simulation`, and what is shared between simulations is immutable. The only
   deliberate exceptions are the lock-guarded registry of generators above, and the memo
-  of each boundary's compiled kernels, which is built under a lock and never modified once
-  built.
-- **The kernels release the GIL.** Every compiled kernel is `nogil=True`, so simulations in
-  separate threads really run in parallel. Numba's compiler lock makes the concurrent
-  *first-time* compilation of several simulations safe.
-- **Processes.** Each process compiles its own kernels once. With the `spawn` start method
+  of each boundary's Numba kernels (for `@njit` terms), which is built under a lock and never
+  modified once built.
+- **The engine releases the GIL** for each call that runs steps, so simulations in separate
+  threads really run in parallel. Numba's compiler lock makes the concurrent *first-time*
+  compilation of `@njit` terms safe, and C++ terms are compiled under a file lock, once.
+- **Processes.** Each process compiles its own `@njit` terms once (C++ terms are shared
+  through the disk cache). With the `spawn` start method
   nothing depends on state inherited by a fork.
 
 One `Simulation` object must not be driven from two threads at once (`sweep`, `run`,

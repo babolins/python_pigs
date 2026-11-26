@@ -2,7 +2,7 @@
 rotational degrees of freedom.
 
 Everything re-exported here is
-public API; anything else (in particular ``pigs._kernels``) is internal.
+public API; anything else (in particular ``pigs._core``) is internal.
 """
 
 from pigs._cxx import CompileError

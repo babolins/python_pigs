@@ -1,4 +1,4 @@
-"""The C++ free-rotor propagator table (``pigs._core.testing``) against closed forms.
+"""The C++ free-rotor propagator table (``pigs._core``) against closed forms.
 
     rho(cos g; B tau) = sum_l (2l + 1) / (4 pi) P_l(cos g) exp(-B tau l (l + 1))
 
@@ -16,7 +16,8 @@ import pytest
 from numpy.polynomial.legendre import leggauss
 from scipy.special import eval_legendre
 
-core: Any = importlib.import_module("pigs._core").testing
+pigs_core: Any = importlib.import_module("pigs._core")
+core: Any = pigs_core.testing
 CUTOFF = 40.0
 
 
@@ -57,9 +58,9 @@ def test_invalid_arguments_raise():
             core.required_lmax(0.1, bad)
     for bad in ([], [0.1, 0.0], [0.1, -1.0], [math.nan], [math.inf]):
         with pytest.raises(ValueError, match="B_tau"):
-            core.rotor_propagator_table(np.array(bad, dtype=np.float64), 10)
+            pigs_core.rotor_propagator_table(np.array(bad, dtype=np.float64), 10)
     with pytest.raises(ValueError, match="n_bins"):
-        core.rotor_propagator_table(np.array([0.1]), 1)
+        pigs_core.rotor_propagator_table(np.array([0.1]), 1)
 
 
 @pytest.mark.parametrize("B_tau", [1e-4, 1e-2, 1.0, 10.0])
@@ -98,7 +99,7 @@ def test_composition(B_tau):
 def test_table_is_finite_and_monotone(B_tau):
     """The table is finite everywhere (also where rho underflows) and decreases with the
     angle; rounding noise from a series summed too far would make it non-monotone."""
-    table = core.rotor_propagator_table(np.array([B_tau]), 2000)[0]
+    table = pigs_core.rotor_propagator_table(np.array([B_tau]), 2000)[0]
     assert np.all(np.isfinite(table))
     assert np.all(np.diff(table) >= -1e-14 * np.abs(table[1:]))
     if B_tau == 20.0:  # every l > 0 term is below exp(-40): uniform
@@ -130,7 +131,7 @@ def test_table_rows_and_interpolation(rng):
     the nodes, linear between them, clamps |cos gamma| > 1, propagates NaN, and follows the
     density to the linear-interpolation error bound h^2/8 max|f''|."""
     n_bins, B_tau = 500, 0.01
-    y = core.rotor_propagator_table(np.array([B_tau, 2 * B_tau]), n_bins)
+    y = pigs_core.rotor_propagator_table(np.array([B_tau, 2 * B_tau]), n_bins)
     c = np.linspace(-1, 1, n_bins)
     h = c[1] - c[0]
     for k, bt in enumerate((B_tau, 2 * B_tau)):
@@ -149,5 +150,5 @@ def test_table_rows_and_interpolation(rng):
     bins = np.clip(((points + 1) / h).astype(int), 1, 497)
     bound = h**2 / 8 * np.maximum(second[bins - 1], second[np.minimum(bins, 497)]) * 1.5
     assert np.all(np.abs(got - core.log_density(points, B_tau)) <= bound + 1e-12)
-    two = core.rotor_propagator_table(np.array([0.5]), 2)[0]  # n_bins = 2: the end points
+    two = pigs_core.rotor_propagator_table(np.array([0.5]), 2)[0]  # n_bins = 2: the end points
     assert core.interpolate(two, 0.0) == pytest.approx(two.mean(), abs=1e-15)

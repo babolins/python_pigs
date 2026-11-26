@@ -1,4 +1,4 @@
-// Unit-vector and rotation helpers; port of pigs/_kernels/geometry.py (same names).
+// Unit-vector and rotation helpers.
 // Vectors are length-3 arrays (`const double*` in, `Vec3` out); kernels that write to `out`
 // read their inputs first, so `out` may alias an input. No allocation, no exceptions:
 // the samplers require sigma >= 0 (not NaN), which callers validate.

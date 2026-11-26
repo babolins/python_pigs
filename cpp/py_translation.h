@@ -1,4 +1,4 @@
-// The test-binding wrapper of TranslationDOF (pigs._core.testing.TranslationDOF): the
+// The test-binding wrapper of TranslationDOF (pigs._core.TranslationDOF): the
 // (D, Boundary) instantiation type-erased behind a small virtual adapter. A header so that the
 // engine binding can use the C++ instance of a bound object (and instantiate moves on it).
 #pragma once

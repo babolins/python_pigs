@@ -28,7 +28,8 @@ are not run by CI.
   every compared component, pooled over seeds. It is for the long campaigns that do not fit
   in CI.
 - **Speed against the reference Fortran implementation**
-  (`benchmarks/README.md`). A comparison at equal numbers of Monte Carlo steps.
+  (`benchmarks/README.md`). A comparison at equal numbers of Monte Carlo steps, measured
+  before the C++ engine.
 
 Benchmarks need a quiet machine: run one timed process at a time, and compare ratios from one
 interleaved run, not absolute times between sessions.

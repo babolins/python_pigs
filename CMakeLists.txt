@@ -18,7 +18,7 @@ execute_process(
 list(APPEND CMAKE_PREFIX_PATH "${nb_dir}")
 find_package(nanobind CONFIG REQUIRED)
 
-# NumPy headers and libnpyrandom.a (statically linked; used from phase B1 on).
+# NumPy headers and libnpyrandom.a (statically linked, for the RNG).
 execute_process(
   COMMAND "${Python_EXECUTABLE}" -c
     "import numpy, os; print(numpy.get_include()); print(os.path.join(os.path.dirname(numpy.__file__), 'random', 'lib'))"

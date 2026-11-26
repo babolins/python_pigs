@@ -50,9 +50,6 @@ class ObservableBase:
 
     name: str = ""
     shape: tuple[int, ...] = ()
-    #: Set to ``False`` for observables that remain valid on open (cut) paths; reserved
-    #: for the future broken-path support.
-    requires_closed: bool = True
 
     def bind(self, simulation: Simulation, system: System, grid: TimeGrid) -> None:
         """Hook called once before sampling."""

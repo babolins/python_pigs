@@ -26,15 +26,16 @@ from pigs.path import TimeGrid
 EPS = float(np.finfo(np.float64).eps)
 BETA = 2.0
 _C = (Decimal(64) / 45, Decimal(-4) / 9, Decimal(1) / 45)
-testing: Any = importlib.import_module("pigs._core").testing
+core: Any = importlib.import_module("pigs._core")
+testing: Any = core.testing
 
 
 def prim(m: int) -> Any:
-    return testing.PrimitiveAction(BETA / (m - 1), m)
+    return core.PrimitiveAction(BETA / (m - 1), m)
 
 
 def ext(m: int, beta: float = BETA, raise_on_negative: bool = False) -> Any:
-    return testing.ExtrapolatedAction(beta / (m - 1), m, raise_on_negative)
+    return core.ExtrapolatedAction(beta / (m - 1), m, raise_on_negative)
 
 
 def tau_of(m: int, beta: float = BETA) -> float:

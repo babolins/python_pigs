@@ -1,5 +1,4 @@
-// Energy cache over physics plugins (ABI: pigs/abi.h); port of the cache logic of
-// pigs/potentials/kernels.py (delta, commit, recompute). Header-only and Python-free.
+// Energy cache over physics plugins (ABI: pigs/abi.h); header-only and Python-free.
 //
 // An Energy sums one or more PigsEnergyTerm plugins. The three cache arrays belong to the
 // caller (the path) and are referenced, not copied: v_slice (M,), e_particle (M, N) and

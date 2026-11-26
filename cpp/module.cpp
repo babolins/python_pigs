@@ -1,4 +1,5 @@
-// pigs._core: the C++ engine. Phase B0 only reports how the module was built.
+// pigs._core: the C++ engine (Engine, its components, the built-in physics terms) and, in the
+// submodule pigs._core.testing, bindings of internals that only the tests call.
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
 
@@ -58,11 +59,11 @@ NB_MODULE(_core, m) {
     nb::module_ testing = m.def_submodule(
         "testing", "Bindings of engine internals, for the tests only (not a public API).");
     pigs::bind_basics(testing);
-    pigs::bind_translation(testing);
-    pigs::bind_rotor(testing);
-    pigs::bind_action(testing);
-    pigs::bind_energy(testing);
-    pigs::bind_trial(testing);
+    pigs::bind_translation(m);
+    pigs::bind_rotor(m, testing);
+    pigs::bind_action(m, testing);
+    pigs::bind_energy(m);
+    pigs::bind_trial(m);
     pigs::bind_builtins(m);
     pigs::bind_engine(m);
 }

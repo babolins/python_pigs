@@ -1,4 +1,4 @@
-// Test bindings for phase B1, team "action" (see cpp/bindings.h).
+// Bindings of the actions (pigs._core) and of the extrapolated-action helpers (testing).
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/pair.h>
@@ -18,7 +18,7 @@ namespace {
 
 using Vec = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
-// Checks the Numba kernels leave to indexing: the arrays must cover every slice.
+// The arrays must cover every slice.
 void check_len(const Vec& v, std::int64_t n, const char* name) {
     if (static_cast<std::int64_t>(v.shape(0)) != n)
         throw std::invalid_argument(std::string(name) + " must have length n_slices");
@@ -55,7 +55,7 @@ void bind_methods(nb::class_<A>& cls) {
 
 }  // namespace
 
-void bind_action(nb::module_& m) {
+void bind_action(nb::module_& m, nb::module_& testing) {
     nb::class_<PrimitiveAction> prim(m, "PrimitiveAction");
     prim.def(nb::init<double, std::int64_t>(), nb::arg("tau"), nb::arg("n_slices"));
     bind_methods(prim);
@@ -65,14 +65,14 @@ void bind_action(nb::module_& m) {
             nb::arg("raise_on_negative"));
     bind_methods(ext);
 
-    m.def(
+    testing.def(
         "log_shape",
         [](double x, double y) {
             const LogWeight r = log_shape(x, y);
             return std::make_pair(r.value, r.ok);
         },
         nb::arg("x"), nb::arg("y"));
-    m.def(
+    testing.def(
         "block_log_weight",
         [](Vec v, std::int64_t i, double tau) {
             if (i < 0 || i + 4 >= static_cast<std::int64_t>(v.shape(0)))
@@ -81,7 +81,7 @@ void bind_action(nb::module_& m) {
             return std::make_pair(r.value, r.ok);
         },
         nb::arg("v"), nb::arg("i"), nb::arg("tau"));
-    m.def(
+    testing.def(
         "block_coarse_dominated",
         [](Vec v, std::int64_t i, double tau) {
             if (i < 0 || i + 4 >= static_cast<std::int64_t>(v.shape(0)))

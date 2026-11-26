@@ -3,8 +3,6 @@
 Vectors are 1-D float64 arrays of length 3; ``rotation_matrix`` and ``rotate_about_axis``
 fill the writable ``out`` (``out`` may alias ``v``); ``rng`` is a ``numpy.random.Generator``.
 The truncated samplers raise ``ValueError`` (mentioning "sigma") for NaN or negative sigma.
-Of the Numba helpers in ``pigs._kernels.geometry`` only ``perpendicular_basis`` is still
-used (by ``pigs.testing``); it shares the frame test with the C++ one.
 """
 
 import importlib
@@ -15,7 +13,6 @@ import numpy as np
 import pytest
 
 from helpers.sphere import random_unit
-from pigs._kernels.geometry import perpendicular_basis
 
 core = importlib.import_module("pigs._core").testing
 
@@ -111,13 +108,10 @@ def test_rotations(g, rng):
     np.testing.assert_array_equal(v, expected)
 
 
-@pytest.mark.parametrize(
-    "basis", [core.perpendicular_basis, perpendicular_basis], ids=["cpp", "numba"]
-)
-def test_perpendicular_basis_is_right_handed_orthonormal(basis, rng):
+def test_perpendicular_basis_is_right_handed_orthonormal(rng):
     """(u, e1, e2) is a right-handed orthonormal frame, also for u along +-z and x."""
     for u in [*AXES, *random_unit(rng, 100)]:
-        e1, e2 = basis(u)
+        e1, e2 = core.perpendicular_basis(u)
         frame = np.array([u, e1, e2])
         np.testing.assert_allclose(frame @ frame.T, np.eye(3), atol=2e-15)
         assert np.linalg.det(frame) == pytest.approx(1.0)

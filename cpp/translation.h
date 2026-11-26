@@ -1,5 +1,4 @@
-// Translational degree of freedom in D dimensions; port of pigs/dof/translation.py (the
-// DOFKernels of Translation.build_kernels). Header-only, Python-free, no allocation in the
+// Translational degree of freedom in D dimensions; header-only, Python-free, no allocation in the
 // per-bead methods. Every method works one coordinate at a time through min_image and reads a
 // component before writing it, so `out` may alias any input.
 #pragma once
@@ -15,7 +14,7 @@
 namespace pigs {
 
 // Periodic images are added to the bridge density while their weight relative to the minimum
-// image exceeds exp(-40) (port of _IMAGE_EXPONENT).
+// image exceeds exp(-40).
 inline constexpr double kImageExponent = 40.0;
 
 // Tables are row-major (n_particles, n_levels): sigma = sqrt(lam 2^k tau),
@@ -46,13 +45,11 @@ public:
     std::size_t n_levels() const noexcept { return levels_; }
     std::size_t n_particles() const noexcept { return levels_ ? sigma_.size() / levels_ : 0; }
 
-    // port of pigs/dof/translation.py: sample_near
     void sample_near(const double* old, double sigma, Rng& rng, double* out) const noexcept {
         for (int i = 0; i < D; ++i) out[i] = old[i] + sigma * rng.normal();
         boundary_.wrap(out);
     }
 
-    // port of pigs/dof/translation.py: log_near_density
     double log_near_density(const double* x, const double* centre, double sigma) const noexcept {
         if (sigma == 0.0) return 0.0;
         const double inv = 0.5 / (sigma * sigma);
@@ -62,7 +59,6 @@ public:
         return total;
     }
 
-    // port of pigs/dof/translation.py: sample_bridge
     void sample_bridge(const double* a, const double* b, double sigma, Rng& rng,
                        double* out) const noexcept {
         for (int i = 0; i < D; ++i) {
@@ -72,7 +68,6 @@ public:
         boundary_.wrap(out);
     }
 
-    // port of pigs/dof/translation.py: log_bridge_density
     double log_bridge_density(const double* x, const double* a, const double* b,
                               double sigma) const noexcept {
         if (sigma == 0.0) return 0.0;
@@ -85,13 +80,11 @@ public:
         return total;
     }
 
-    // port of pigs/dof/translation.py: bridge_sigma, link_sigma
     double bridge_sigma(std::size_t p, std::size_t k) const noexcept { return sigma_[p * levels_ + k]; }
     double link_sigma(std::size_t p, std::size_t k) const noexcept {
         return link_sigma_[p * levels_ + k];
     }
 
-    // port of pigs/dof/translation.py: log_link
     double log_link(const double* a, const double* b, std::size_t p, std::size_t k) const noexcept {
         const double coef = link_coef_[p * levels_ + k];
         if (coef == 0.0) return 0.0;
@@ -103,22 +96,19 @@ public:
         return -coef * s;
     }
 
-    // port of pigs/dof/translation.py: sample_rigid (transform has D entries)
     void sample_rigid(double sigma, Rng& rng, double* transform) const noexcept {
         for (int i = 0; i < D; ++i) transform[i] = sigma * rng.normal();
     }
 
-    // port of pigs/dof/translation.py: apply_rigid
     void apply_rigid(const double* transform, const double* x, double* out) const noexcept {
         for (int i = 0; i < D; ++i) out[i] = x[i] + transform[i];
         boundary_.wrap(out);
     }
 
-    // port of pigs/dof/translation.py: project
     void project(double* x) const noexcept { boundary_.wrap(x); }
 
 private:
-    // port of pigs/dof/translation.py: log_gaussian_component. Log density, up to a
+    // Log density, up to a
     // constant, of a wrapped Gaussian at minimum-image offset q in dimension i;
     // inv = 1 / (2 sigma^2).
     double log_gaussian_component(double q, int i, double inv) const noexcept {
