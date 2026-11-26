@@ -2,123 +2,155 @@
 
 Informational measurements and long-running checks. Nothing here runs in CI, and none of it
 is a pass/fail test; the tests that guard correctness live in `tests/`. The host that produced
-the numbers below was a shared Apple/aarch64 dev container whose speed drifts by up to 2x
+the numbers below was a shared aarch64 dev container whose speed drifts by up to 2x
 between sessions, so compare ratios measured in one run, never absolute times.
 
-## Numba vs hand-written C
+## Engine vs hand-written C
 
-`numba_vs_c/` times the compiled pigs translation `Bisection` (L = 3, M = 33, d = 3,
-primitive action, `ConstantTrial`, "particle" cache) against `bisect.c`, the same move written
-by hand in C (gcc -O3 -march=native, the potential inlined), both starting from the same
-equilibrated path and timed interleaved. Pair term `2 exp(-r^2/0.5)` with cutoff 1.5, plus
-`HarmonicTrap(1)` under open boundaries; periodic box 3 (N = 8) or 6 (N = 64). Acceptance
-agrees with C at every stage.
+`engine_vs_c/` times the C++ engine's translation `Bisection` (L = 3, M = 33, d = 3,
+beta = 4, primitive action, `ConstantTrial`, "particle" cache) against `bisect.c`, the same
+move written by hand in C (gcc -O3 -march=native, the potential inlined), both from the same
+equilibrated path. Pair term `2 exp(-r^2/0.5)` with cutoff 1.5, plus `HarmonicTrap(1)` (open)
+or a periodic box of 3 (N = 8), 6 (N = 64) or 9.5 (N = 256). Each pigs variant is a
+`Simulation` with a one-move schedule, timed with the engine's `attempt` (a C++ loop, no Python
+per attempt), interleaved with C, best of 7 (2026-11-26, shared aarch64 container, 4
+performance cores, GCC 12.2, xsimd 2 lanes). The acceptance of every stage agrees with C within
+noise, and the energy-cache drift after the run is at most 2e-11 in every variant (C's equals
+it).
 
-Ratio pigs / C, ns per attempted move (interleaved runs, 2026-11-23):
+Variants: **a** `@njit` pair (the prototyping path), **b** user C++ pair, batched form, **c**
+user C++ pair, scalar form, **d** user C++ pair and trap in one fused module (open only).
+Open boundaries add the built-in `HarmonicTrap` as a second plugin (not in d). ns per attempt
+(ratio to C):
+
+| N   | boundary | a: @njit    | b: C++ batched | c: C++ scalar | d: fused    | C    |
+|-----|----------|------------:|---------------:|--------------:|------------:|-----:|
+| 8   | open     | 347 (1.34)  | 288 (1.11)     | 302 (1.17)    | 278 (1.07)  | 259  |
+| 8   | periodic | 484 (1.30)  | 410 (1.10)     | 409 (1.10)    |             | 373  |
+| 64  | open     | 727 (1.45)  | 529 (1.06)     | 568 (1.14)    | 562 (1.12)  | 500  |
+| 64  | periodic | 890 (1.31)  | 786 (1.16)     | 785 (1.15)    |             | 680  |
+| 256 | periodic | 2158 (1.35) | 2105 (1.31)    | 2095 (1.31)   |             | 1602 |
+
+Before the row was made lean (several passes: displacements per dimension with a runtime
+stride, compaction of the partners into buffers, a scatter; then a separate serial loop summing
+`pair_out`), the C++ columns were 412 / 461 (N = 8 open), 818 / 888 and 818 (N = 64 open),
+2480 / 2485 (N = 256 periodic), slower than `@njit` for the open systems and N = 256. The
+row is now one fused pass per partner (displacement, cutoff, term, accumulation into `out[j]` and
+into the energy, no buffers; compile-time dimension), which beats `@njit` everywhere. Repeats
+agree to a few percent (the scalar open column is the noisiest). The batched form goes through
+the gather and compaction path only where a SIMD batch has 4 or more lanes (x86 AVX2 /
+AVX-512; `run_x86.sh` measures it); with 1 or 2 lanes it uses the fused pass too, so b and c are
+the same code here. The remaining gap to C is the minimum-image division (C does the same) and
+the generic pair plumbing. The serial `e += pair_out[j]` loop was worth 15 % at N = 256 on its
+own.
+
+Lennard-Jones (fcc start, periodic, cutoff 2.5, density 0.8, lam 0.05, so N = 108 and 256: a
+box of 64 at this density is smaller than twice the cutoff). ns per attempt, ratio to the
+batched C++ term, and the plugin call `particle_energy` alone (a C loop over the same path, no
+engine):
+
+| N   | @njit        | C++ batched  | C++ scalar   | particle_energy: @njit / batched / scalar |
+|-----|-------------:|-------------:|-------------:|-------------------------------------------:|
+| 108 | 1656 (1.32)  | 1255 (1.00)  | 1263 (1.01)  | 504 / 268 / 278 ns                         |
+| 256 | 2472 (1.23)  | 2003 (1.00)  | 1983 (0.99)  | 948 / 716 / 713 ns                         |
+
+The batched and scalar forms are equal here: aarch64 NEON has two lanes. With
+`PIGS_CXXFLAGS=-DPIGS_NO_SIMD` the batched term is unchanged within noise (N = 256: 2006), so
+xsimd does not pay on this machine; the x86 script measures that on AVX2 / AVX-512.
+`particle_energy` is 30 to 40 % of an LJ attempt at N = 108.
+
+`vmath.h` (xsimd) against libm, arrays of 4096, ns per element and the largest error in ulp
+(`engine_vs_c/vmath_bench.cpp`): exp 1.1 against 1.5 (0.76 ulp), log 1.55 against 1.49 (0.58),
+sqrt 0.25 against 0.50 (exact), erfc 2.0 to 2.9 against 2.5 to 6.1 (measured before the change below). xsimd's erfc is inaccurate:
+up to 30 ulp on [0, 1] and 3.4e4 ulp (relative 8e-12) on [1, 3], against 2.5 ulp for libm. So
+`pigs::erfc` of a batch now applies `std::erfc` to each lane (exp, log and sqrt stay xsimd); the
+table's xsimd erfc column is the unused raw routine.
+
+Rerun (about 2 minutes; a quiet machine; needs gcc):
+
+    uv run python benchmarks/engine_vs_c/driver.py                # the tables
+    uv run python benchmarks/engine_vs_c/driver.py --quick        # about 30 s
+    benchmarks/run_x86.sh                                         # all of it, to results/*.md
+
+### FMA contraction in `_core`
+
+`_core` is built with `-ffp-contract=off` (added when results had to match Numba bit for bit).
+The Gaussian tables above, rebuilt with contraction allowed (twice each, ratio to C, same
+interleaved driver) differ by at most 2 % from the build without it (for example N = 64 open,
+batched: 1.64, 1.70 off; 1.64, 1.69 on), which is within the run-to-run spread. And three fast
+tests fail with contraction on (`test_periodic_minimum_image[cpp]`,
+`test_periodic_wrap_into_box[cpp]`, `test_angle_between`): the exact antisymmetry of the minimum
+image, `wrap(x + nL) == wrap(x)` and `angle_between(a, a) == 0` depend on it. So the flag stays;
+`-DPIGS_FMA=ON` (CMake option) builds without it, for measuring on x86, where a fused
+multiply-add is more likely to matter. User C++ terms compiled at run time always use the
+compiler's default (contraction allowed).
+
+## Overhead per sweep for small systems
+
+`sweep_overhead.py`: `Simulation.run` with the default schedule and `MixedEnergy` +
+`CenterPotential`, trapped particles with a Gaussian pair, microseconds per sweep (2026-11-26,
+after the fix below). Steps per sweep is the default (about N M / 7 bisection attempts).
+
+| N  | M  | steps | total | engine `run_steps` | params check | measure | rest |
+|----|----|------:|------:|-------------------:|-------------:|--------:|-----:|
+| 1  | 17 | 3     | 9.0   | 0.7 (8 %)          | 2.4          | 3.8     | 2.0  |
+| 1  | 65 | 9     | 10.3  | 2.1 (21 %)         | 2.4          | 3.7     | 2.0  |
+| 4  | 17 | 10    | 16.4  | 5.8 (35 %)         | 4.5          | 3.9     | 2.1  |
+| 4  | 65 | 34    | 35.1  | 24.5 (70 %)        | 4.5          | 3.9     | 2.1  |
+| 16 | 17 | 37    | 48.9  | 38.0 (78 %)        | 4.6          | 4.1     | 2.1  |
+| 16 | 65 | 136   | 196.7 | 184.7 (94 %)       | 4.7          | 4.3     | 2.3  |
+
+Python costs 8 to 13 us per sweep whatever the size, so a one-particle sweep (3 attempts,
+0.7 us in C++) is 90 % Python. cProfile: `np.array_equal` over the potential's parameter
+leaves (the check `Simulation._sync_potential_params` makes: about 0.6 us per leaf), the
+`MixedEnergy.measure` call (`kinetic_local` plus array arithmetic), `BlockAccumulator.add`
+and `np.mean` in `CenterPotential`. The check ran twice per sweep (in `step` and again in
+`measure`); `run` now skips the second (before: N = 4, M = 17 took 20.8 us per sweep, now 16.4;
+N = 1, M = 65 12.9, now 10.3). The check now compares `(shape, tobytes())` snapshots (exact, bitwise;
+about 10x cheaper per leaf than `np.array_equal`; the table above predates this). Not done,
+proposals: (1) keep a version counter in `CppParams`; (2) move
+the built-in observables (mixed energy, centre potential) into the C++ engine and accumulate
+there, which would remove most of the rest; (3) tell users with tiny systems to measure every
+k-th sweep, which the current API allows by calling `step` and `measure` themselves.
+
+## History: Numba engine against C
+
+Before the C++ rewrite the same move on the Numba engine (`@njit` kernels, compiled by LLVM)
+was compared with `bisect.c`. Ratio pigs / C (open and periodic, N = 8 and 64) as the work
+progressed:
 
 | N  | boundary | first measurement | after inlining and hoisting the pair parameters | 2026-11-25, move kernels inlined too |
 |----|----------|------------------:|------------------------------------------------:|-------------------------------------:|
-| 8  | open     | 6.9               | 1.75 (455 / 259 ns)                             | 1.64 (427 ns)                        |
-| 8  | periodic | 2.7               | 1.53 (575 / 375 ns)                             | 1.44 (544 ns)                        |
-| 64 | open     | 9.9               | 1.62 (817 / 504 ns)                             | 1.61 (810 ns)                        |
-| 64 | periodic | 2.9               | 1.42 (975 / 687 ns)                             | 1.40 (958 ns)                        |
+| 8  | open     | 6.9               | 1.75                                            | 1.64                                 |
+| 8  | periodic | 2.7               | 1.53                                            | 1.44                                 |
+| 64 | open     | 9.9               | 1.62                                            | 1.61                                 |
+| 64 | periodic | 2.9               | 1.42                                            | 1.40                                 |
 
-The first measurement found calls between compiled closures that LLVM did not inline (each
-pays atomic reference counting on every array argument), worst for the composed open-boundary
-potential. Allocations and the RNG were ruled out. The fixes were: select the pair
-parameters once outside the pair loop, loop over the compile-time dimension, and
-`inline="always"` on the energy and translation-DOF kernels. The remaining gap is the
-library potential's scratch-vector displacement and its two evaluations of r^2 (a hand-written
-`CustomPotential` is 1.4 / 1.15 of C). The target is 1.5x. Details, diagnostic variants and
-the cause analysis: `numba_vs_c/README.md`. Compile times of the move kernels (first call, a
-3-particle translation + rotation system, M = 9): SingleBead 1.0 s, RigidMove 1.0 s,
-Bisection (L = 2) 3.4 s (translation) and 3.9 s (rotation).
-
-Rerun (about a minute, needs gcc; do it on a quiet machine):
-
-    uv run python benchmarks/numba_vs_c/driver.py                # the table
-    uv run python benchmarks/numba_vs_c/driver.py --variants     # diagnostic variants
-    uv run python benchmarks/numba_vs_c/driver.py --inline       # every pigs @njit inlined
-
-`--moves` and `--reps` shorten it. The C libraries are built into `numba_vs_c/build/`
-(git-ignored).
-
-## Error model and forced inlining (2026-11-25)
-
-Same host (shared aarch64 dev container, Numba 0.68.1), same move as above (translation
-`Bisection`, L = 3, M = 33, d = 3, beta = 4, primitive action, `ConstantTrial`, "particle"
-cache), ns per attempted move, best of 7 with the variants interleaved in one process, load
-average 0.6 to 1.0 while measuring. Compare ratios, not absolute times. "Before" is the
-library with Numba's default error model and without `forceinline`; "after" recompiles the
-user's functions with `error_model="numpy"` and marks the library wrappers
-`forceinline=True`. The fused column is a hand-written `CustomPotential` with the literal
-dimension 3 (default error model).
-
-| case | N | before | after | fused |
-|------|---|-------:|------:|------:|
-| i: periodic Gauss, cutoff 1.5 | 8 / 64 / 256 | 542 / 962 / 2295 | 548 / 962 / 2284 | 628 / 966 / 2085 |
-| ii: open, trap, Gauss | 8 / 64 / 256 | 461 / 1236 / 2987 | 463 / 1236 / 2977 | 419 / 1073 / 2370 |
-| iii: open, trap, rational | 8 / 64 / 256 | 1415 / 5638 / 15548 | 364 / 886 / 2138 | 645 / 836 / 1550 |
-| iv: trap, Gauss (cutoff 1.5), rational `5/(1+2r^2)^3` | 8 / 64 | 1887 / 7424 | 473 / 1104 | 597 / 775 |
-| v: periodic Lennard-Jones, `dot` helper | 8 / 64 | 2127 / 12524 | 1245 / 3313 | 1374 / 3174 |
-| vi: rotors, dipolar + core + trap, rotation `Bisection` | 8 / 64 | 3138 / 15720 | 994 / 2312 | 1113 / 1937 |
-
-The built-in `DipoleDipole` with a core and a trap (rotation `Bisection`, N = 64) went from
-15940 to 2300. Cases v and vi start from random overlapping configurations, so only the
-ratios are meaningful; all variants agree on the initial energy and the acceptance.
-
-Trial wavefunctions (`log_ratio` of a rigid move, N = 64, open, ns per call; McMillan is the
-README example `-(b^2/r^2)^2.5`): McMillan 1492 to 813, Gaussian * McMillan 1523 to 812.
-`PairGaussianTrial` (no division) is unchanged, 191 to 183. A whole rigid move with McMillan
-goes from 3125 to 1770 ns, because only the two end slices evaluate the trial.
-
-Mechanism. Under the default error model every float division can raise
-`ZeroDivisionError`, and a function with a raise path keeps its array arguments alive across
-the call; Numba's reference-count pruner cannot remove those increment/decrement pairs when
-LLVM has not inlined the callee, and LLVM declines for the larger pair functions, so each pair
-paid about 11 ns of atomics (a Gaussian has no division and was inlined by luck).
-`error_model="numpy"` removes the raise path; on its own it accounts for nearly all of the
-gain (case iii: 5640 to 886 with nothing else changed). Inlining the wrappers at Numba-IR
-level (`inline="always"`) instead made case i 2x slower, because the cutoff branch defeats
-the pruner (four increments and four decrements per pair in the inner loop), while LLVM-level
-`forceinline=True` does not, and it helps the multi-term rotor case (vi, N = 8: 1537 to 990).
-
-What is not explained. The library chain is still 1.2 to 1.8x behind the best fused kernel
-once that kernel is recompiled the same way (iii 878 against 592, iv 1088 against 611, vi
-2306 against 1591, v 3323 against 2759, i 964 against 804). Candidates, none isolated: the
-run-time dimension in the displacement and its scratch vector (measured at 10 to 20 % in
-the Gaussian study above), the one-body chain, and indexing tuple parameters per pair.
-`fastmath` was measured and gives at most 2 to 3 %, so it is not used (it would also let
-no-NaN/no-inf assumptions reach the hard-core `inf` energies). Not measured: N = 256 for
-cases iv to vi, x86, other Numba versions. Compile time is unchanged within noise (cases i
-and vi, three fresh processes each).
-
-Rerun the dense and rational cases (open boundary, no cutoff; the C column is printed for
-the Gaussian only):
-
-    uv run python benchmarks/numba_vs_c/driver.py --pair rational --no-cutoff
-    uv run python benchmarks/numba_vs_c/driver.py --pair gauss --no-cutoff
+The cause was calls between compiled closures that LLVM did not inline, each paying atomic
+reference counts per array argument (and, for a float division, the error model's raise path);
+the C++ engine has neither. The C++ engine's ratios above are the same move, same setup and
+a comparable machine.
 
 ## Performance baseline
 
 `baseline.py` reports sweeps per second of the default schedule on three systems (`sd`: one
 dipole, M = 65; `cluster`: 4 trapped particles with a Gaussian pair interaction, M = 33;
-`cluster64`: 64 lattice rotors with the Ewald dipolar tensor, M = 33).
-`inline="always"` on the move kernels, the dispatch chain and `run_steps` (`moves/`) removed
-the atomic reference counting on the ~25 array arguments of every move attempt (2026-11-25,
-best of 5, load average 1.1; compile times unchanged):
+`cluster64`: 64 lattice rotors with the Ewald dipolar tensor, M = 33). On the C++ engine
+(2026-11-26, best of 5, load average 0.8) and, for reference, the Numba engine (2026-11-25):
 
-| case      | ns/move before | ns/move after |
-|-----------|---------------:|--------------:|
-| sd        | 1346           | 1178          |
-| cluster   | 690            | 503           |
-| cluster64 | 2510           | 2352          |
+| case      | ns/move, Numba | ns/move, C++ engine (first) | ns/move, lean pair row |
+|-----------|---------------:|----------------------------:|-----------------------:|
+| sd        | 1178           | 847                         | 849                    |
+| cluster   | 503            | 402                         | 399                    |
+| cluster64 | 2352           | 3140                        | 2010                   |
 
-A single-bead rotor attempt went from 280 to 178 ns. Later runs under load 3-5 (another
-process on the machine) gave 1203-1224, 514-518 and 2491-2546 ns for the "after" column,
-with spreads up to 1.1.
+`cluster64` (the dense tensor pair loop, a precompiled built-in term) regressed to 3140 with
+the first C++ engine; the fused pair row brings it to 2010 (2026-11-26, best of 5, interleaved
+with the other cases, load average about 1).
 
 ## Comparison with the original Fortran implementation
+
+(Measured on the Numba engine, before the C++ rewrite; the pigs column is out of date.)
 
 Speed against the original Fortran PIGS code (gfortran 12.2 -O2 -march=native, aarch64,
 Numba 0.68.1, one timed process at a time, load average below 1) at equal numbers of Monte

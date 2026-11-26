@@ -10,3 +10,4 @@ build/
 .mypy_cache/
 docs/_build/
 .claude/
+benchmarks/results/

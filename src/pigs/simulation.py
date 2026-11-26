@@ -79,6 +79,12 @@ class BlockResult:
     wall_time: float
 
 
+def _fingerprint(a: object) -> tuple[tuple[int, ...], bytes]:
+    """Shape and exact bytes of a parameter leaf (about 10x cheaper than np.array_equal)."""
+    arr = np.asarray(a)
+    return arr.shape, arr.tobytes()
+
+
 class Simulation:
     """A PIGS simulation.
 
@@ -279,13 +285,13 @@ class Simulation:
 
     def _snapshot_params(self) -> None:
         """Remember the potential's parameter values the energy caches correspond to."""
-        self._params_snapshot = [np.array(a) for a in leaves(self.potential.params)]
+        self._params_snapshot = [_fingerprint(a) for a in leaves(self.potential.params)]
 
     def _sync_potential_params(self) -> None:
         """Recompute the energy caches if the potential's params changed since they were
         computed (a sweep on stale caches would mix old and new physics)."""
         live = leaves(self.potential.params)
-        if any(not np.array_equal(a, b) for a, b in zip(live, self._params_snapshot, strict=True)):
+        if any(_fingerprint(a) != b for a, b in zip(live, self._params_snapshot, strict=True)):
             self.recompute_energies()
 
     def equilibrate(
@@ -413,7 +419,7 @@ class Simulation:
             before = self._counts[:, [ACCEPTS, COARSE_DOMINATED]].copy()
             for _ in range(sweeps_per_block):
                 self.sweep()
-                accumulator.add(self.measure())
+                accumulator.add(self._measure())  # sweep() has just synced the parameters
             self._warn_coarse_dominated(before)
             result = BlockResult(
                 index=self._blocks_done,
@@ -445,6 +451,9 @@ class Simulation:
     def measure(self) -> dict[str, np.ndarray]:
         """Evaluate every observable on the current path (one sample each)."""
         self._sync_potential_params()
+        return self._measure()
+
+    def _measure(self) -> dict[str, np.ndarray]:
         return {obs.name: np.asarray(obs.measure(self._view)) for obs in self._observables}
 
     # -- inspection ----------------------------------------------------------------------

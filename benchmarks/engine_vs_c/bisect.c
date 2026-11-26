@@ -11,15 +11,7 @@
 #ifndef PERIODIC
 #define PERIODIC 0
 #endif
-#ifndef SKIP_LOG1 /* variant: skip log(images) when no image was added */
-#define SKIP_LOG1 0
-#endif
-#ifdef RUNTIME_D /* variant: dimension unknown at compile time, as in the Numba kernels */
-#define D (c->d)
-#define DMAX 8
-#else
 #define D 3
-#endif
 #define LV 3
 #define NSEG (1 << LV)
 
@@ -136,9 +128,6 @@ static inline double log_gauss(const Sys *c, double q, double inv) {
         images += exp(-near) + exp(-shift * (shift + 2.0 * aq) * inv);
         shift += c->box;
     }
-#if SKIP_LOG1
-    if (images != 1.0)
-#endif
     value += log(images);
 #else
     (void)c;
@@ -286,52 +275,4 @@ double drift(int N, int M, double box, double eps, double s2, double cutoff, dou
     }
     free(tmp);
     return worst;
-}
-
-/* RNG cost: n normals; returns their sum so the loop is not optimised away. */
-double bench_normals(long n, uint64_t seed) {
-    Rng r; seed_rng(&r, seed); double s = 0;
-    for (long i = 0; i < n; i++) s += normal(&r);
-    return s;
-}
-double bench_uniforms(long n, uint64_t seed) {
-    Rng r; seed_rng(&r, seed); double s = 0;
-    for (long i = 0; i < n; i++) s += uniform(&r);
-    return s;
-}
-
-/* Micro-benchmarks of single DOF kernels on a ring of 64 random points (box L, or open).
- * which: 0 log_link, 1 log_bridge_density, 2 sample_bridge, 3 log_near_density. */
-double bench_dof(int which, long n, double box, double lam, double beta, uint64_t seed) {
-    Sys cs; memset(&cs, 0, sizeof cs); Sys *c = &cs;
-    init(c, 1, 33, lam, beta, box, 1, 1, 1, 0, NULL, NULL, NULL, seed);
-    double pts[64 * 3], out[3], acc = 0.0;
-    for (int i = 0; i < 64 * 3; i++) pts[i] = uniform(&c->rng) * 0.4; /* nearby points: realistic small displacements */
-    for (long i = 0; i < n; i++) {
-        const double *a = pts + 3 * (i & 63), *b = pts + 3 * ((i * 7 + 1) & 63), *z = pts + 3 * ((i * 13 + 5) & 63);
-        switch (which) {
-        case 0: acc += log_link(c, a, b, 1); break;
-        case 1: acc += log_bridge(c, z, a, b, c->sig_bridge[2]); break;
-        case 2: sample_bridge(c, a, b, c->sig_bridge[2], out); acc += out[0]; break;
-        default: acc += log_near(c, z, a, c->sig_link[3]); break;
-        }
-    }
-    release(c);
-    return acc;
-}
-
-/* Cost of one energy.delta (particle_energy of a proposal + cache lookup) on a random slice/particle. */
-double bench_delta(int N, int M, double box, double eps, double s2, double cutoff, double ktrap,
-                   double *x, double *e, double *v, long n, uint64_t seed) {
-    Sys cs; memset(&cs, 0, sizeof cs); Sys *c = &cs;
-    init(c, N, M, 0.5, 1.0, box, eps, s2, cutoff, ktrap, x, e, v, seed);
-    double acc = 0.0;
-    for (long i = 0; i < n; i++) {
-        int s = (int)(i * 7 % M), p = (int)(i * 13 % N);
-        for (int a = 0; a < 3; a++) c->y[s * 3 + a] = x[((size_t)s * N + p) * 3 + a] + 0.01 * (i & 7);
-        new_slice_energy(c, s, p);
-        acc += c->dv[s];
-    }
-    release(c);
-    return acc;
 }

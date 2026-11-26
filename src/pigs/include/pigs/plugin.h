@@ -189,6 +189,7 @@ class EnergyPlugin {
     static constexpr bool custom = (HasCustom<T> || ...);
     static constexpr bool any_pair = (HasPair<T> || ...);
     static constexpr bool any_raw = ((HasPair<T> && included_images<T>) || ...);
+    static constexpr bool any_image = ((HasPair<T> && !included_images<T>) || ...);
     static_assert(!custom || N == 1, "a many-body (custom) potential must be the only term");
     static_assert(((HasOneBody<T> || HasPair<T> || HasCustom<T>) && ...),
                   "a potential term needs one_body, pair or (custom) particle_energy/slice_energy");
@@ -237,37 +238,118 @@ private:
         return e;
     }
 
+    // Terms evaluated in one fused pass over the partners. Batched terms go through the gather
+    // and compaction path only where a SIMD batch has at least 4 lanes (x86 AVX2 / AVX-512); with
+    // 1 or 2 lanes (NEON) the fused pass is faster (benchmarks/README.md).
+    static constexpr bool fused = detail::lanes < 4 || !(HasBatchedPair<T> || ...);
+
     // Pair values of particle p (at xp, up) with the partners j in [0, jmax), j != p, summed
-    // over the terms, into out[j].
-    void row(const Terms& terms, const double* x, const double* u, const std::int64_t* species,
+    // over the terms, into out[j]; returns e plus the out[j] in ascending order (accumulated in the
+    // pass itself: a separate loop would be a serial chain of adds). x has D components per
+    // particle (checked at construction).
+    double row(const Terms& terms, const double* x, const double* u, const std::int64_t* species,
              std::int64_t n, std::int64_t d, std::int64_t w, std::int64_t p, const double* xp,
-             const double* up, std::int64_t jmax, double* out) const noexcept {
+             const double* up, std::int64_t jmax, double* out, double e = 0.0) const noexcept {
+        if constexpr (fused) {
+            return row_fused(terms, x, u, species, d, w, p, xp, up, jmax, out, e);
+        } else {
+            row_gathered(terms, x, u, species, n, d, w, p, xp, up, jmax, out);
+            for (std::int64_t j = 0; j < jmax; ++j)
+                if (j != p) e += out[j];
+            return e;
+        }
+    }
+
+    // One pass: displacement (minimum image and/or raw, only as the terms need), r2, cutoff
+    // test, evaluation, accumulation. No buffers.
+    double row_fused(const Terms& terms, const double* x, const double* u,
+                     const std::int64_t* species, std::int64_t d, std::int64_t w, std::int64_t p,
+                     const double* xp, const double* up, std::int64_t jmax, double* out,
+                     double e) const noexcept {
+        constexpr int K = D > 0 ? D : 1;
+        Pair<double> q{};
+        for (int a = 0; a < 3 && w > 0; ++a) q.ui[a] = up[a];
+        q.i = p;
+        q.si = species[p];
+        q.d = d;
+        // Locals: stores through `out` could alias members, which would be reloaded every pair.
+        double len[K], cut2[N];
+        bool per[K];
+        for (int a = 0; a < D; ++a) {
+            len[a] = box_[a];
+            per[a] = periodic_[a];
+        }
+        for (std::size_t k = 0; k < N; ++k) cut2[k] = cut2_[k];
+        double xpl[K];
+        for (int a = 0; a < D; ++a) xpl[a] = xp[a];
+        for (std::int64_t j = 0; j < jmax; ++j) {
+            if (j == p) continue;
+            const double* xj = x + j * D;
+            double raw[K], img[K];
+            double r2_raw = 0.0, r2_img = 0.0;
+            for (int a = 0; a < D; ++a) {
+                const double dd = xpl[a] - xj[a];
+                raw[a] = dd;
+                r2_raw += dd * dd;
+                if constexpr (any_image) {
+                    img[a] = per[a] ? dd - len[a] * std::nearbyint(dd / len[a]) : dd;
+                    r2_img += img[a] * img[a];
+                }
+            }
+            q.j = j;
+            q.sj = species[j];
+            if (w > 0)
+                for (int a = 0; a < 3; ++a) q.uj[a] = u[j * w + a];
+            double acc = 0.0;
+            detail::each_index<N>([&](auto idx) {
+                using Term = std::tuple_element_t<idx, Terms>;
+                if constexpr (HasPair<Term>) {
+                    constexpr bool is_raw = included_images<Term>;
+                    const double r2 = is_raw ? r2_raw : r2_img;
+                    if (r2 > cut2[idx]) return;  // beyond the cutoff: exactly 0
+                    q.r2 = r2;
+                    for (int a = 0; a < D; ++a) q.dr[a] = is_raw ? raw[a] : img[a];
+                    if constexpr (HasBatchedPair<Term>)
+                        acc += std::get<idx>(terms).template pair<double>(q);
+                    else
+                        acc += std::get<idx>(terms).pair(q);
+                }
+            });
+            out[j] = acc;
+            e += acc;
+        }
+        return e;
+    }
+
+    // The batched path: displacements for all partners, then per term the partners inside the
+    // cutoff compacted into buffers and evaluated in SIMD batches.
+    void row_gathered(const Terms& terms, const double* x, const double* u,
+                      const std::int64_t* species, std::int64_t n, std::int64_t d, std::int64_t w,
+                      std::int64_t p, const double* xp, const double* up, std::int64_t jmax,
+                      double* out) const noexcept {
         detail::Buffers buf = detail::buffers(n, D);
-        double* rdr = buf.d;                       // D * n: minimum-image displacements
-        double* r2 = rdr + D * n;                  // n
-        double* rdr_raw = r2 + n;                  // D * n (only with IncludedImages terms)
-        double* r2_raw = rdr_raw + D * n;          // n
-        double* cdr = r2_raw + n;                  // D * n: compacted
-        double* cr2 = cdr + D * n;                 // n
-        double* cuj = cr2 + n;                     // 3 * n
-        double* res = cuj + 3 * n;                 // n
+        double* rdr = buf.d;               // D * n: minimum-image displacements
+        double* r2 = rdr + D * n;          // n
+        double* rdr_raw = r2 + n;          // D * n (only with IncludedImages terms)
+        double* r2_raw = rdr_raw + D * n;  // n
+        double* cdr = r2_raw + n;          // D * n: compacted
+        double* cr2 = cdr + D * n;         // n
+        double* cuj = cr2 + n;             // 3 * n
+        double* res = cuj + 3 * n;         // n
         std::int64_t* cj = buf.i;
         std::int64_t* csj = cj + n;
 
-        // Displacements, one dimension at a time (simple loops over j that compilers vectorise).
-        const bool geometry = (d == D);
         for (std::int64_t j = 0; j < jmax; ++j) r2[j] = 0.0;
         if constexpr (any_raw)
             for (std::int64_t j = 0; j < jmax; ++j) r2_raw[j] = 0.0;
         for (int a = 0; a < D; ++a) {
             double* da = rdr + a * n;
-            const double xa = geometry ? xp[a] : 0.0;
-            const std::int64_t stride = geometry ? d : 0;
+            const double xa = xp[a];
             const double* xj = x + a;
             if constexpr (any_raw) {
                 double* ra = rdr_raw + a * n;
                 for (std::int64_t j = 0; j < jmax; ++j) {
-                    const double raw = geometry ? xa - xj[j * stride] : 0.0;
+                    const double raw = xa - xj[j * D];
                     ra[j] = raw;
                     r2_raw[j] += raw * raw;
                 }
@@ -275,14 +357,14 @@ private:
             if (periodic_[a]) {
                 const double len = box_[a];
                 for (std::int64_t j = 0; j < jmax; ++j) {
-                    double dd = geometry ? xa - xj[j * stride] : 0.0;
+                    double dd = xa - xj[j * D];
                     dd -= len * std::nearbyint(dd / len);
                     da[j] = dd;
                     r2[j] += dd * dd;
                 }
             } else {
                 for (std::int64_t j = 0; j < jmax; ++j) {
-                    const double dd = geometry ? xa - xj[j * stride] : 0.0;
+                    const double dd = xa - xj[j * D];
                     da[j] = dd;
                     r2[j] += dd * dd;
                 }
@@ -334,9 +416,7 @@ private:
         } else {
             double e = one_body_sum(terms, xp, up, species, p, d, w);
             if constexpr (any_pair) {
-                self.row(terms, x, u, species, n, d, w, p, xp, up, n, pair_out);
-                for (std::int64_t j = 0; j < n; ++j)
-                    if (j != p) e += pair_out[j];
+                e = self.row(terms, x, u, species, n, d, w, p, xp, up, n, pair_out, e);
             }
             return e;
         }

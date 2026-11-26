@@ -9,6 +9,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(PIGS_NATIVE "Tune for the build machine (-march=native); OFF for portable wheels" ON)
+option(PIGS_FMA "Allow fused multiply-add contraction in _core (OFF: exact symmetries; see below)" OFF)
 
 find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
 execute_process(
@@ -32,8 +33,13 @@ find_library(NPYRANDOM npyrandom PATHS "${NPYRANDOM_LIBDIR}" NO_DEFAULT_PATH REQ
 # PIGS_XSIMD_INCLUDE_DIR (CMake variable or environment variable: a directory containing
 # xsimd/xsimd.hpp) selects a local copy; otherwise the pinned release is downloaded here.
 set(PIGS_XSIMD_VERSION 14.1.0)
-set(PIGS_XSIMD_INCLUDE_DIR "$ENV{PIGS_XSIMD_INCLUDE_DIR}" CACHE PATH
+# SHA-256 of the GitHub release tarball of that tag.
+set(PIGS_XSIMD_SHA256 8da77b66214e73565f6111ba494322c853552b7b40cff69779b42e2100eed16f)
+set(PIGS_XSIMD_INCLUDE_DIR "" CACHE PATH
   "Directory containing xsimd/xsimd.hpp (empty: download xsimd ${PIGS_XSIMD_VERSION})")
+if(DEFINED ENV{PIGS_XSIMD_INCLUDE_DIR})  # the environment wins over the cached value
+  set(PIGS_XSIMD_INCLUDE_DIR "$ENV{PIGS_XSIMD_INCLUDE_DIR}" CACHE PATH "" FORCE)
+endif()
 if(PIGS_XSIMD_INCLUDE_DIR)
   set(xsimd_include "${PIGS_XSIMD_INCLUDE_DIR}")
   set(xsimd_license "${PIGS_XSIMD_INCLUDE_DIR}/../LICENSE")
@@ -44,7 +50,8 @@ else()
       "https://github.com/xtensor-stack/xsimd/archive/refs/tags/${PIGS_XSIMD_VERSION}.tar.gz")
     set(xsimd_tarball "${CMAKE_BINARY_DIR}/_deps/xsimd-${PIGS_XSIMD_VERSION}.tar.gz")
     message(STATUS "Downloading xsimd ${PIGS_XSIMD_VERSION} from ${xsimd_url}")
-    file(DOWNLOAD "${xsimd_url}" "${xsimd_tarball}" STATUS xsimd_status TLS_VERIFY ON)
+    file(DOWNLOAD "${xsimd_url}" "${xsimd_tarball}" STATUS xsimd_status TLS_VERIFY ON
+      EXPECTED_HASH SHA256=${PIGS_XSIMD_SHA256})
     list(GET xsimd_status 0 xsimd_code)
     if(NOT xsimd_code EQUAL 0)
       message(FATAL_ERROR "Downloading xsimd failed (${xsimd_status}). Without network access, "
@@ -81,8 +88,14 @@ target_include_directories(_core PRIVATE src/pigs/include cpp "${NUMPY_INCLUDE}"
 target_link_libraries(_core PRIVATE "${NPYRANDOM}")
 
 # Flags for our sources only (nanobind's own targets are left alone).
-# No FMA contraction: results must match the Numba kernels (and exact symmetries hold).
-set(pigs_flags -Wall -Wextra -ffp-contract=off)
+# No FMA contraction by default: some exact properties of the geometry kernels rely on it
+# (antisymmetry of the minimum image, wrap(x + nL) == wrap(x), angle_between(a, a) == 0), and
+# on aarch64 it made no measurable difference to the engine benchmark (benchmarks/README.md).
+# User C++ terms compiled at run time are not affected (they use the compiler's default).
+set(pigs_flags -Wall -Wextra)
+if(NOT PIGS_FMA)
+  list(APPEND pigs_flags -ffp-contract=off)
+endif()
 if(PIGS_NATIVE)
   list(APPEND pigs_flags -march=native)
   set(pigs_native 1)

@@ -49,7 +49,8 @@ system's dimension and boundary kind (open or periodic), loaded with `ctypes`.
 header-only), which is not kept in this repository. The build takes it from a local copy if
 `PIGS_XSIMD_INCLUDE_DIR` names a directory containing `xsimd/xsimd.hpp` (set it as an
 environment variable or a CMake variable; it is remembered in the build directory's CMake
-cache), and otherwise downloads the release from GitHub at configure time:
+cache, and the environment variable, when set, replaces the remembered value), and otherwise
+downloads the release from GitHub at configure time (checked against its SHA-256):
 
 ```bash
 uv sync                                                          # downloads xsimd
@@ -84,7 +85,11 @@ pip install . -C cmake.define.PIGS_NATIVE=OFF
 SKBUILD_CMAKE_DEFINE=PIGS_NATIVE=OFF uv sync --reinstall-package pigs   # editable, no -march=native
 ```
 
-CMake caches the option in `build/`: after changing it, delete `build/` before rebuilding.
+`PIGS_FMA` (default `OFF`) lets the compiler fuse multiply-adds in `_core`; by default
+`-ffp-contract=off` keeps exact properties of the geometry kernels (three tests depend on it;
+see `benchmarks/README.md`). It exists to measure on other hardware.
+
+CMake caches the options in `build/`: after changing one, delete `build/` before rebuilding.
 `pigs._core.build_info()` shows the compiler, flags, `native` and `build_type` in use.
 
 ## Troubleshooting

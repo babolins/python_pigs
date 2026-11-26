@@ -51,8 +51,15 @@ template <class A>
 xsimd::batch<double, A> log(const xsimd::batch<double, A>& x) { return xsimd::log(x); }
 template <class A>
 xsimd::batch<double, A> sqrt(const xsimd::batch<double, A>& x) { return xsimd::sqrt(x); }
+// erfc is std::erfc on each lane: xsimd::erfc is up to 3.4e4 ulp off on [1, 3] (30 ulp on [0, 1]),
+// libm's is within 2.5 ulp. exp, log and sqrt stay xsimd (under 1 ulp).
 template <class A>
-xsimd::batch<double, A> erfc(const xsimd::batch<double, A>& x) { return xsimd::erfc(x); }
+xsimd::batch<double, A> erfc(const xsimd::batch<double, A>& x) {
+    alignas(A::alignment()) double v[xsimd::batch<double, A>::size];
+    x.store_aligned(v);
+    for (double& e : v) e = std::erfc(e);
+    return xsimd::batch<double, A>::load_aligned(v);
+}
 template <class A>
 xsimd::batch<double, A> abs(const xsimd::batch<double, A>& x) { return xsimd::abs(x); }
 template <class A>
