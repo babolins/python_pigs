@@ -6,7 +6,8 @@ compiled into ONE shared module, specialised for the spatial dimension and the k
 boundary (open / periodic) of the system, and cached on disk.
 
 * compiler: ``$PIGS_CXX``, else ``$CXX``, else ``c++``; flags ``-std=c++20 -O3 -march=native
-  -fPIC -shared -fvisibility=hidden -I<pigs/include>`` plus ``$PIGS_CXXFLAGS``;
+  -fPIC -shared -fvisibility=hidden -I<pigs/include>`` (and ``-I`` xsimd's directory if it is
+  not installed there, as in editable installs) plus ``$PIGS_CXXFLAGS``;
 * cache directory: ``$PIGS_CACHE_DIR``, else ``$XDG_CACHE_HOME/pigs``, else ``~/.cache/pigs``;
   a module's file name is the SHA-256 of the generated source, the digest of the pigs headers,
   the compiler (path and ``--version``) and the flags.
@@ -180,8 +181,30 @@ def _compiler() -> list[str]:
     return shlex.split(command)
 
 
+@functools.cache
+def _xsimd_dir() -> Path:
+    """The directory containing ``xsimd/xsimd.hpp``: the package's include directory (where the
+    build installs xsimd), else the one the extension was built against (editable installs)."""
+    if (INCLUDE_DIR / "xsimd" / "xsimd.hpp").is_file():
+        return INCLUDE_DIR
+    import importlib
+
+    built = Path(importlib.import_module("pigs._core").build_info()["xsimd_include"])
+    if not (built / "xsimd" / "xsimd.hpp").is_file():
+        raise CompileError(
+            f"xsimd headers not found in {INCLUDE_DIR} or {built}: reinstall pigs "
+            "(see docs/developer/building.md)"
+        )
+    return built
+
+
 def _flags() -> list[str]:
-    return [*_BASE_FLAGS, f"-I{INCLUDE_DIR}", *shlex.split(os.environ.get("PIGS_CXXFLAGS", ""))]
+    includes = dict.fromkeys([INCLUDE_DIR, _xsimd_dir()])  # in order, without duplicates
+    return [
+        *_BASE_FLAGS,
+        *(f"-I{d}" for d in includes),
+        *shlex.split(os.environ.get("PIGS_CXXFLAGS", "")),
+    ]
 
 
 def cache_dir() -> Path:
@@ -200,6 +223,8 @@ def _headers_digest() -> str:
         if path.is_file():
             digest.update(str(path.relative_to(INCLUDE_DIR)).encode())
             digest.update(path.read_bytes())
+    # xsimd outside the package (editable installs): its version identifies it.
+    digest.update((_xsimd_dir() / "xsimd" / "config" / "xsimd_config.hpp").read_bytes())
     return digest.hexdigest()
 
 

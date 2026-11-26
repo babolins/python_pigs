@@ -41,6 +41,7 @@ nb::dict build_info() {
     d["cxx_flags"] = std::string(PIGS_CXX_FLAGS);
     d["native"] = static_cast<bool>(PIGS_NATIVE_BUILD);
     d["build_type"] = std::string(PIGS_BUILD_TYPE);
+    d["xsimd_include"] = std::string(PIGS_XSIMD_INCLUDE);
     return d;
 }
 
@@ -52,7 +53,7 @@ NB_MODULE(_core, m) {
     m.doc() = "pigs C++ engine";
     m.attr("ABI_VERSION") = PIGS_ABI_VERSION;
     m.def("build_info", &pigs::build_info,
-          "Compiler, flags, native-tuning flag and build type this module was built with.");
+          "Compiler, flags, native-tuning flag, build type and xsimd include directory of this build.");
 
     nb::module_ testing = m.def_submodule(
         "testing", "Bindings of engine internals, for the tests only (not a public API).");

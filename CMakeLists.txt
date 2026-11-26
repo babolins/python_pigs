@@ -27,6 +27,45 @@ list(GET np_out 0 NUMPY_INCLUDE)
 list(GET np_out 1 NPYRANDOM_LIBDIR)
 find_library(NPYRANDOM npyrandom PATHS "${NPYRANDOM_LIBDIR}" NO_DEFAULT_PATH REQUIRED)
 
+# xsimd: header-only SIMD maths for batched pair terms, used by _core and by user C++ compiled at
+# run time (so its headers are installed into the package). It is not kept in this repository:
+# PIGS_XSIMD_INCLUDE_DIR (CMake variable or environment variable: a directory containing
+# xsimd/xsimd.hpp) selects a local copy; otherwise the pinned release is downloaded here.
+set(PIGS_XSIMD_VERSION 14.1.0)
+set(PIGS_XSIMD_INCLUDE_DIR "$ENV{PIGS_XSIMD_INCLUDE_DIR}" CACHE PATH
+  "Directory containing xsimd/xsimd.hpp (empty: download xsimd ${PIGS_XSIMD_VERSION})")
+if(PIGS_XSIMD_INCLUDE_DIR)
+  set(xsimd_include "${PIGS_XSIMD_INCLUDE_DIR}")
+  set(xsimd_license "${PIGS_XSIMD_INCLUDE_DIR}/../LICENSE")
+else()
+  set(xsimd_root "${CMAKE_BINARY_DIR}/_deps/xsimd-${PIGS_XSIMD_VERSION}")
+  if(NOT EXISTS "${xsimd_root}/include/xsimd/xsimd.hpp")
+    set(xsimd_url
+      "https://github.com/xtensor-stack/xsimd/archive/refs/tags/${PIGS_XSIMD_VERSION}.tar.gz")
+    set(xsimd_tarball "${CMAKE_BINARY_DIR}/_deps/xsimd-${PIGS_XSIMD_VERSION}.tar.gz")
+    message(STATUS "Downloading xsimd ${PIGS_XSIMD_VERSION} from ${xsimd_url}")
+    file(DOWNLOAD "${xsimd_url}" "${xsimd_tarball}" STATUS xsimd_status TLS_VERIFY ON)
+    list(GET xsimd_status 0 xsimd_code)
+    if(NOT xsimd_code EQUAL 0)
+      message(FATAL_ERROR "Downloading xsimd failed (${xsimd_status}). Without network access, "
+        "set PIGS_XSIMD_INCLUDE_DIR to a local copy of xsimd ${PIGS_XSIMD_VERSION}'s include/.")
+    endif()
+    file(ARCHIVE_EXTRACT INPUT "${xsimd_tarball}" DESTINATION "${CMAKE_BINARY_DIR}/_deps")
+  endif()
+  set(xsimd_include "${xsimd_root}/include")
+  set(xsimd_license "${xsimd_root}/LICENSE")
+endif()
+if(NOT EXISTS "${xsimd_include}/xsimd/xsimd.hpp")
+  message(FATAL_ERROR "no xsimd/xsimd.hpp in ${xsimd_include} (PIGS_XSIMD_INCLUDE_DIR)")
+endif()
+file(STRINGS "${xsimd_include}/xsimd/config/xsimd_config.hpp" xsimd_major
+  REGEX "#define XSIMD_VERSION_MAJOR")
+message(STATUS "xsimd: ${xsimd_include} (${xsimd_major})")
+install(DIRECTORY "${xsimd_include}/xsimd" DESTINATION pigs/include)
+if(EXISTS "${xsimd_license}")
+  install(FILES "${xsimd_license}" DESTINATION pigs/include/xsimd)
+endif()
+
 nanobind_add_module(_core NB_STATIC
   cpp/module.cpp
   cpp/bind_basics.cpp
@@ -38,7 +77,7 @@ nanobind_add_module(_core NB_STATIC
   cpp/bind_trial.cpp
   cpp/bind_builtins.cpp
   cpp/bind_engine.cpp)
-target_include_directories(_core PRIVATE src/pigs/include cpp "${NUMPY_INCLUDE}")
+target_include_directories(_core PRIVATE src/pigs/include cpp "${NUMPY_INCLUDE}" "${xsimd_include}")
 target_link_libraries(_core PRIVATE "${NPYRANDOM}")
 
 # Flags for our sources only (nanobind's own targets are left alone).
@@ -57,6 +96,6 @@ endif()
 list(JOIN pigs_flags " " pigs_flags_str)
 target_compile_options(_core PRIVATE ${pigs_flags})
 set_source_files_properties(cpp/module.cpp PROPERTIES COMPILE_DEFINITIONS
-  "PIGS_NATIVE_BUILD=${pigs_native};PIGS_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";PIGS_CXX_FLAGS=\"${pigs_flags_str}\"")
+  "PIGS_NATIVE_BUILD=${pigs_native};PIGS_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";PIGS_CXX_FLAGS=\"${pigs_flags_str}\";PIGS_XSIMD_INCLUDE=\"${xsimd_include}\"")
 
 install(TARGETS _core LIBRARY DESTINATION pigs)

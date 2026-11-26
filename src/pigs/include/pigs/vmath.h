@@ -1,5 +1,5 @@
 // Scalar / SIMD math for physics terms: the same function names work on `double` and on SIMD
-// batches of doubles (xsimd, vendored in pigs/include/xsimd), so a term written as
+// batches of doubles (xsimd, installed with pigs: docs/developer/building.md), so a term written as
 // `template <class V> V pair(const pigs::Pair<V>&)` runs on both.
 //
 //   exp log sqrt erfc abs min max select gather ipow

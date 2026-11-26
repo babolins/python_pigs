@@ -41,9 +41,25 @@ system's dimension and boundary kind (open or periodic), loaded with `ctypes`.
   characters of the compiler's output and the path of the saved source (kept next to the
   cache entry).
 - **Headers:** `src/pigs/include/pigs/` (the ABI in `abi.h`, version 3, and the term API in
-  `potential.h`, `trial.h`, `plugin.h`, `vmath.h`). `vmath.h` is built on a vendored copy of
-  [xsimd](https://github.com/xtensor-stack/xsimd) 14.1.0 (BSD-3-Clause; its licence text is in
-  `src/pigs/include/xsimd/`), which only terms that use SIMD batches pay for including.
+  `potential.h`, `trial.h`, `plugin.h`, `vmath.h`), and xsimd (below).
+
+## xsimd
+
+`vmath.h` is built on [xsimd](https://github.com/xtensor-stack/xsimd) 14.1.0 (BSD-3-Clause,
+header-only), which is not kept in this repository. The build takes it from a local copy if
+`PIGS_XSIMD_INCLUDE_DIR` names a directory containing `xsimd/xsimd.hpp` (set it as an
+environment variable or a CMake variable; it is remembered in the build directory's CMake
+cache), and otherwise downloads the release from GitHub at configure time:
+
+```bash
+uv sync                                                          # downloads xsimd
+PIGS_XSIMD_INCLUDE_DIR=$HOME/src/xsimd-14.1.0/include uv sync    # offline: a local copy
+```
+
+Its headers and licence are installed into the package (`pigs/include/xsimd/`), because user
+C++ compiled at run time includes them; editable installs use the directory the extension was
+built against (`pigs._core.build_info()["xsimd_include"]`). Only terms that use SIMD batches
+pay for including xsimd.
 
 ## Development loop
 
