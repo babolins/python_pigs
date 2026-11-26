@@ -2,12 +2,12 @@
 
 The library has three moves: `SingleBead`, `Bisection` and `RigidMove`. Each is written
 *once*, against a small set of kernels that a degree of freedom (DOF) supplies, and is then
-compiled separately for translations and for rotations. This page describes that interface,
+instantiated (in C++) separately for translations and for rotations. This page describes that interface,
 the moves, and the way the sweep is assembled and tuned.
 
 ## The DOF kernel bundle
 
-A DOF (`Translation` or `LinearRotor`) builds a `DOFKernels` bundle of compiled functions
+A DOF (`Translation` or `LinearRotor`) is implemented in C++ as a set of kernels, built
 when the simulation is assembled. The moves call only these.
 
 | Kernel | Translation | Linear rotor |
@@ -125,17 +125,15 @@ only move for a heavy particle. The default schedule gives it about a tenth of t
 ## Schedules and sweeps
 
 `MoveSchedule([(move, weight), ...])` chooses moves by relative weight. The `Simulation`
-compiles the whole schedule into one function, `run_steps(state, scratch, rng, scales,
-n_steps, counts)`. Each step draws a uniform number, selects a move by the cumulative weights,
-and calls its kernel; the dispatch is a generated chain of `if/elif` over the compiled
-kernels. A **sweep** is `steps_per_sweep` steps, and Python is entered only once per sweep to
+hands the whole schedule to the C++ engine, whose `run_steps(rng, n)` makes `n` steps. Each
+step draws a uniform number, selects a move by the cumulative weights, and attempts it. A **sweep** is `steps_per_sweep` steps, and Python is entered only once per sweep to
 measure observables. With `steps_per_sweep=None`, the number of steps is chosen so that every
 (particle, DOF, bead) is proposed about once per sweep. Each move reports, through
 `steps_hint`, how many of its steps do that, and the schedule takes the DOF that needs the
 most.
 
-A move works on a `MoveState` (the path arrays, the species, the energy cache and the runtime
-parameters) with caller-owned `MoveScratch` buffers, so no move allocates. A rejected attempt
+A move works on the path arrays and the energy cache, with scratch buffers owned by the
+engine, so no move allocates. A rejected attempt
 leaves the state unchanged bit for bit: the move proposes into scratch arrays that cover only
 the segment it is changing (at most $2^L+1$ beads), asks the energy kernels for $\Delta V$
 (see [The energy cache](energy-cache.md)), and writes into the path and the cache only on

@@ -63,12 +63,15 @@ uv run --group docs sphinx-build -W --keep-going -q -b html docs docs/_build/htm
 
 - **A new move** needs detailed-balance tests (`tests/unit/test_moves_detailed_balance.py`)
   that compare the sampled distribution with an exact one on a small system. It is written
-  once against the `DOFKernels` bundle and must work with every DOF.
-- **A new DOF** implements the `DOFKernels` bundle (`pigs/dof/base.py`) and satisfies its three
-  contracts, which have shared tests (`tests/unit/test_dof_contracts.py`). Every move then
-  works with it.
-- **A new action** implements `Action` (`pigs/action/base.py`) and states its requirement on
-  the number of slices in `validate`.
+  once against the DOF kernels of the C++ engine (`cpp/moves.h` is generic over the DOF) and
+  must work with every DOF.
+- **A new DOF** is a C++ class with the kernels listed in `DegreeOfFreedom`
+  (`pigs/dof/base.py`) that satisfies its three contracts, which have shared tests
+  (`tests/unit/test_dof_contracts.py`), plus a Python configuration class and an entry in
+  `pigs._cpp`. Every move then works with it.
+- **A new action** is a C++ class (`cpp/action.h`) with a Python `Action` configuration class
+  (`pigs/action/base.py`) that states its requirement on the number of slices in `validate`,
+  and an entry in `pigs._cpp`.
 - **A new built-in potential, trial or observable** validates its configuration against the
   system with the helpers in `pigs._validation`, follows the signatures of the existing ones,
   is exported in the `__all__` of its subpackage and of `pigs`, and has a test that passes

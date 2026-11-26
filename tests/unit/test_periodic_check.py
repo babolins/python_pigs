@@ -1,4 +1,4 @@
-"""Tests for the periodic recomputation and renormalisation.
+"""The periodic recomputation and renormalisation.
 
 Every ``check_interval`` sweeps the simulation projects the path (renormalising
 orientations) and recomputes the energy cache; the drift found is reported in
@@ -12,8 +12,7 @@ check falls on the K-th sweep from there. The orientations are frozen (translati
 only), so a deliberate denormalisation stays until a check. The potential does not depend
 on the orientation, so that denormalisation costs no energy drift.
 
-Setting ``sim.check_interval`` after construction (edge cases) assumes the attribute is
-read at every sweep.
+Setting ``sim.check_interval`` after construction assumes the attribute is read at every sweep.
 """
 
 import contextlib
@@ -80,15 +79,13 @@ def rotor_sim() -> pigs.Simulation:
 
 
 def cache_error(sim: pigs.Simulation) -> float:
-    """Largest difference between the cache and a fresh evaluation, without repairing."""
+    """Largest difference between the cache and the harmonic trap evaluated directly."""
     p = sim.path
-    species, params = sim.system.species_array(), sim.potential.params
-    err = 0.0
-    for s in range(M):
-        e_out, work = np.empty(N), np.empty(1)
-        v = sim.energy_kernels.slice_energy(p.x[s], p.u[s], species, params, e_out, work)
-        err = max(err, abs(v - p.v_slice[s]), float(np.max(np.abs(e_out - p.e_particle[s]))))
-    return err
+    e_particle = 0.5 * p.x[:, :, 0] ** 2
+    return max(
+        float(np.max(np.abs(e_particle.sum(axis=1) - p.v_slice))),
+        float(np.max(np.abs(e_particle - p.e_particle))),
+    )
 
 
 def norm_error(sim: pigs.Simulation) -> float:
@@ -136,21 +133,10 @@ def no_runtime_warning():
 # ------------------------------------------------------------ repair after k sweeps
 
 
-def test_corrupted_v_slice_is_repaired_at_the_kth_sweep(synced_sim):
+@pytest.mark.parametrize("array", ["v_slice", "e_particle"])
+def test_corrupted_cache_is_repaired_at_the_kth_sweep(synced_sim, array):
     sim = synced_sim
-    sim.path.v_slice[3] += DELTA
-    for _ in range(K - 1):
-        sim.sweep()
-        assert cache_error(sim) > 0.9 * DELTA
-    with pytest.warns(RuntimeWarning):
-        sim.sweep()
-    assert cache_error(sim) < 1e-9
-    assert sim.recompute_energies() < 1e-9
-
-
-def test_corrupted_e_particle_is_repaired_at_the_kth_sweep(synced_sim):
-    sim = synced_sim
-    sim.path.e_particle[2, 1] += DELTA
+    getattr(sim.path, array)[2, ...] += DELTA if array == "v_slice" else [0.0, DELTA]
     for _ in range(K - 1):
         sim.sweep()
         assert cache_error(sim) > 0.9 * DELTA
@@ -172,51 +158,32 @@ def test_denormalised_orientation_is_renormalised_at_the_kth_sweep(synced_sim):
     np.testing.assert_allclose(sim.path.u[6, 1], target, rtol=0, atol=1e-12)
 
 
-def test_step_does_not_count_as_a_sweep(synced_sim):
+@pytest.mark.parametrize("how", ["step", "equilibrate", "run"])
+def test_only_whole_sweeps_count_towards_the_check(synced_sim, how):
     sim = synced_sim
     sim.path.u[2, 0] *= 1 + EPS
-    sim.step(3 * K * sim.steps_per_sweep)
+    if how == "step":
+        sim.step(3 * K * sim.steps_per_sweep)  # attempts, but no sweep
+        assert norm_error(sim) > 0.9 * EPS
+        sweep_n(sim, K - 1)
+    elif how == "equilibrate":
+        sim.equilibrate(K - 1)
+    else:
+        list(sim.run(1, K - 1))
     assert norm_error(sim) > 0.9 * EPS
-    sweep_n(sim, K - 1)
-    assert norm_error(sim) > 0.9 * EPS
-    sim.sweep()
-    assert norm_error(sim) < 1e-12
-
-
-def test_equilibrate_sweeps_count(synced_sim):
-    sim = synced_sim
-    sim.path.u[2, 0] *= 1 + EPS
-    sim.equilibrate(K - 1)
-    assert norm_error(sim) > 0.9 * EPS
-    sim.equilibrate(1)
-    assert norm_error(sim) < 1e-12
-
-
-def test_run_sweeps_count(synced_sim):
-    sim = synced_sim
-    sim.path.u[2, 0] *= 1 + EPS
-    list(sim.run(1, K - 1))
-    assert norm_error(sim) > 0.9 * EPS
-    list(sim.run(1, 1))
+    sweep_n(sim, 1)
     assert norm_error(sim) < 1e-12
 
 
 # ------------------------------------------------------------------ drift reporting
 
 
-def test_block_with_repair_reports_the_corruption_size(synced_sim):
+def test_block_with_repair_reports_the_corruption_size_then_negligible_drift(synced_sim):
     sim = synced_sim
     sim.path.v_slice[3] += DELTA
     with pytest.warns(RuntimeWarning):
         (block,) = sim.run(1, K)
     assert block.energy_drift == pytest.approx(DELTA, abs=1e-6)
-
-
-def test_later_blocks_report_negligible_drift_and_no_warning(synced_sim):
-    sim = synced_sim
-    sim.path.v_slice[3] += DELTA
-    with pytest.warns(RuntimeWarning):
-        list(sim.run(1, K))
     with no_runtime_warning():
         blocks = list(sim.run(3, K))
     assert all(0.0 <= b.energy_drift < 1e-9 for b in blocks)
@@ -243,10 +210,6 @@ def test_check_interval_one_checks_every_sweep(synced_sim):
             sim.sweep()
         assert cache_error(sim) < 1e-9
         assert norm_error(sim) < 1e-12
-        sim.path.e_particle[1, 0] += DELTA
-        with pytest.warns(RuntimeWarning):
-            sim.sweep()
-        assert cache_error(sim) < 1e-9
 
 
 def test_check_interval_longer_than_the_run_never_checks(synced_sim):

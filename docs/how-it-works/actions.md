@@ -2,8 +2,8 @@
 
 An action answers one question: when a move changes the beads on some slices, by how much
 does the logarithm of the potential part of the path weight change? Both actions work from
-the slice energies $V_s=V(R_s)$ alone, with no gradients. Each action supplies two compiled
-kernels, and both return the log weight ratio
+the slice energies $V_s=V(R_s)$ alone, with no gradients. Each action supplies two
+kernels (in the C++ engine), and both return the log weight ratio
 $\ln(W_\text{new}/W_\text{old})=-(S_\text{new}-S_\text{old})$:
 
 - `log_ratio_coarse(v_old, v_new, s0, s1, k)` is the primitive trapezoid at spacing $2^k$

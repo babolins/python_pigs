@@ -2,13 +2,13 @@
 
 A ``Simulation`` owns its path, energy caches, statistics and random generator. It is
 single-threaded; independent simulations may run in separate threads or processes
-(compiled kernels release the GIL), but must never share a generator.
+(the C++ engine releases the GIL during a sweep), but must never share a generator.
 
 Sweep bookkeeping: every :meth:`Simulation.sweep` (also those made by
 :meth:`~Simulation.equilibrate` and :meth:`~Simulation.run`) adds one to a count of
 sweeps since the last check; :meth:`~Simulation.step` does not. When the count reaches
 ``check_interval`` (the attribute, read at every sweep) it is reset to 0 and the
-simulation projects every bead back onto its manifold (``DOFKernels.project``: wrap
+simulation projects every bead back onto its manifold (the DOF's ``project``: wrap
 positions, renormalise orientations), then recomputes every cached energy
 (:meth:`~Simulation.recompute_energies`) and records the drift, the largest absolute
 change of any cache entry. A drift above ``1e-10 +
@@ -34,17 +34,16 @@ from pigs.accumulators import BlockAccumulator
 from pigs.action import ExtrapolatedAction
 from pigs.action.base import Action
 from pigs.moves import Bisection
-from pigs.moves.base import ACCEPTS, ATTEMPTS, COARSE_DOMINATED, MoveState, allocate_scratch
+from pigs.moves.base import ACCEPTS, ATTEMPTS, COARSE_DOMINATED
 from pigs.moves.schedule import MoveSchedule, default_schedule
 from pigs.observables.base import Observable
 from pigs.path import InitialCondition, Path, PathView, TimeGrid
 from pigs.potentials.base import CustomPotential, Potential
-from pigs.potentials.kernels import CacheStrategy, EnergyKernels
+from pigs.potentials.kernels import CacheStrategy
 from pigs.rng import as_generator
 from pigs.state import STATE_VERSION, restore_rng_state, rng_state, validate_state
 from pigs.system import System
 from pigs.trial.base import CustomTrial, TrialWavefunction
-from pigs.trial.kernels import TrialKernels
 
 # The one deliberate piece of module-level mutable state: bit
 # generators cannot be weak-referenced, but a live Simulation keeps its generator alive, so
@@ -131,10 +130,6 @@ class Simulation:
         Move attempts per :meth:`sweep`.
     check_interval : int
         As given.
-    energy_kernels : EnergyKernels
-        Compiled energy kernels.
-    trial_kernels : TrialKernels
-        Compiled trial kernels (``MixedEnergy`` uses ``kinetic_local``).
     """
 
     system: System
@@ -146,8 +141,6 @@ class Simulation:
     schedule: MoveSchedule
     path: Path
     steps_per_sweep: int
-    energy_kernels: EnergyKernels
-    trial_kernels: TrialKernels
 
     def __init__(
         self,
@@ -164,7 +157,7 @@ class Simulation:
         cache: CacheStrategy = "particle",
         check_interval: int = 100,
     ) -> None:
-        """Validate the inputs, build the path, then assemble and compile kernels
+        """Validate the inputs, build the path, then build the C++ engine
 
         In order: ``potential.validate(system)``, ``trial.validate(system)``,
         ``action.validate(grid)`` and ``moves.validate(grid, system)`` (``moves=None`` is
@@ -176,8 +169,8 @@ class Simulation:
         is constant in imaginary time in that DOF (every slice exactly equal). Then the
         energy cache is filled; the initial slice energies must be finite, and the
         initial path must have a positive action weight in every block. Then the
-        kernels are compiled, and ``bind`` is called once on every observable that has
-        it.
+        potential and trial are compiled and exported to the C++ engine, and ``bind`` is
+        called once on every observable that has it.
 
         Warns (``UserWarning``) if the translation has a periodic dimension and the RMS
         width of the coarsest translation bridge of the schedule,
@@ -185,13 +178,14 @@ class Simulation:
         translation :class:`~pigs.moves.Bisection`, exceeds ``L_min / 4`` (the smallest
         periodic box length). No warning without such a bisection.
         Also warns if the generator is shared (see ``rng``). Every check and warning
-        except those on the initial energies and weights comes before any kernel is
-        built (in :func:`pigs._assembly.assemble`).
+        except those on the initial energies and weights comes before anything is
+        compiled (in :func:`pigs._assembly.assemble`).
 
         Raises
         ------
         ValueError
-            For any failed validation, a duplicate observable name, a worldline of a
+            For any failed validation, a translation with ``ndim`` above 3 (the C++
+            engine supports 1, 2 or 3), a duplicate observable name, a worldline of a
             zero-kinetic particle that is not constant (naming the particle and DOF), a
             non-finite initial energy (naming the slice) or a negative initial weight
             (naming the block).
@@ -202,6 +196,10 @@ class Simulation:
         trial.validate(system)
         action = ExtrapolatedAction() if action is None else action
         action.validate(grid)
+        if system.translation is not None and system.translation.ndim > 3:
+            raise ValueError(
+                f"the C++ engine supports ndim 1, 2 or 3, got {system.translation.ndim}"
+            )
         if moves is None:
             moves = default_schedule(system, grid)
         moves.validate(grid, system)
@@ -233,22 +231,15 @@ class Simulation:
         warn_bridge_width(system, grid, moves)
 
         self._cache_strategy = cache
-        kernels = assemble(system, potential, trial, grid, action, moves, self.path, cache)
-        self.energy_kernels, self.trial_kernels = kernels.energy, kernels.trial
-        self._run_steps, self._projectors = kernels.run_steps, kernels.projectors
         self._counts, self._stats = moves.new_stats()
         self._scales = np.array([m.scale for m in moves.moves], dtype=np.float64)
+        assembly = assemble(
+            system, potential, trial, grid, action, moves, self.path, cache,
+            self._scales, self._counts,
+        )  # fmt: skip
+        self._engine, self._cache = assembly.engine, assembly.cache
         self.steps_per_sweep = moves.resolve_steps_per_sweep(system.n_particles, grid)
-        self._state = MoveState(
-            self.path.x,
-            self.path.u,
-            system.species_array(),
-            kernels.cache,
-            potential.params,
-            trial.params,
-        )
         self._snapshot_params()
-        self._scratch = allocate_scratch(system, grid)
         self._view = self.path.view()
         for obs in self._observables:
             bind = getattr(obs, "bind", None)
@@ -262,7 +253,7 @@ class Simulation:
     # -- driving -------------------------------------------------------------------------
 
     def sweep(self) -> None:
-        """Run one sweep (``steps_per_sweep`` move attempts) in compiled code, then the
+        """Run one sweep (``steps_per_sweep`` move attempts) in the C++ engine, then the
         periodic check if it is due (module docstring)."""
         self.step(self.steps_per_sweep)
         self._sweeps_since_check += 1
@@ -273,9 +264,7 @@ class Simulation:
     def _check(self) -> None:
         """Project every bead onto its manifold, recompute the energy cache and record
         (and, above the tolerance, warn about) the drift found."""
-        coords = (self._state.x, self._state.u)
-        for index, project_all in self._projectors:
-            project_all(coords[index])
+        self._engine.project()
         drift = self.recompute_energies()
         self._block_drift = max(self._block_drift, drift)
         scale = float(np.max(np.abs(self.path.v_slice)))
@@ -291,16 +280,17 @@ class Simulation:
     def step(self, n: int) -> None:
         """Run ``n`` move attempts (for custom drivers). Does not count as a sweep."""
         self._sync_potential_params()
-        self._run_steps(self._state, self._scratch, self.rng, self._scales, n, self._counts)
+        with self.rng.bit_generator.lock:
+            self._engine.run_steps(self.rng, n)
 
     def _snapshot_params(self) -> None:
         """Remember the potential's parameter values the energy caches correspond to."""
-        self._params_snapshot = [np.array(a) for a in _leaves(self._state.potential_params)]
+        self._params_snapshot = [np.array(a) for a in _leaves(self.potential.params)]
 
     def _sync_potential_params(self) -> None:
         """Recompute the energy caches if the potential's params changed since they were
         computed (a sweep on stale caches would mix old and new physics)."""
-        live = _leaves(self._state.potential_params)
+        live = _leaves(self.potential.params)
         if any(not np.array_equal(a, b) for a, b in zip(live, self._params_snapshot, strict=True)):
             self.recompute_energies()
 
@@ -484,8 +474,7 @@ class Simulation:
 
     def recompute_energies(self) -> float:
         """Recompute every cached energy from scratch; return the largest drift found."""
-        st = self._state
-        drift = self.energy_kernels.recompute(st.x, st.u, st.species, st.potential_params, st.cache)
+        drift = self._engine.recompute()
         self._snapshot_params()
         return drift
 
@@ -496,7 +485,7 @@ class Simulation:
         path and energy-cache arrays, move counters and scales, the RNG state, the sweep
         count towards the next check, the number of completed blocks, the state version
         and the configuration keys used to check compatibility."""
-        cache = self._state.cache
+        cache = self._cache
         return {
             "version": STATE_VERSION,
             "x": self.path.x.copy(),
@@ -540,7 +529,7 @@ class Simulation:
             is changed in that case.
         """
         validate_state(state)
-        cache = self._state.cache
+        cache = self._cache
         arrays = {
             "x": self.path.x,
             "u": self.path.u,

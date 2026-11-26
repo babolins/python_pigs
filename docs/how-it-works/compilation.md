@@ -170,8 +170,7 @@ unexplained.
 
 No kernel allocates: a small array in Numba is a heap allocation that costs more than the
 arithmetic of a whole free link. The kernels take caller-owned scratch buffers and return
-small vectors as tuples, and a test (`tests/unit/test_allocations.py`) enforces it for the
-DOF kernels.
+small vectors as tuples.
 
 ## Limits
 

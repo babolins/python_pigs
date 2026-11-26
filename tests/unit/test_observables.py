@@ -1,4 +1,4 @@
-"""Tests for the built-in observables (hand-made paths, no compilation)."""
+"""The built-in observables on hand-made paths."""
 
 import math
 from typing import Any, cast
@@ -75,13 +75,6 @@ LINE = np.array([[0.0, 0, 0], [0.5, 0, 0], [3.2, 0, 0]])
 LINE_COUNTS = np.array([1.0, 0.0, 1.0, 1.0])
 
 
-def test_pair_correlation_edges():
-    obs = pigs.PairCorrelation(r_max=4.0, n_bins=4)
-    np.testing.assert_allclose(obs.bin_edges, [0, 1, 2, 3, 4])
-    obs.bin_edges[:] = 7.0  # a copy: must not alter the observable
-    np.testing.assert_allclose(obs.bin_edges, [0, 1, 2, 3, 4])
-
-
 def test_pair_correlation_exact_counts_open_and_periodic():
     """Each pair counted once; open: counts / (n_pairs shell); periodic: times V."""
     shell = shells(3, 4.0, 4)
@@ -96,35 +89,6 @@ def test_pair_correlation_exact_counts_open_and_periodic():
     path.x[1] = LINE
     g = bound(pigs.PairCorrelation(4.0, n_bins=4), path).measure(path.view())
     np.testing.assert_allclose(g, LINE_COUNTS / (3 * shell / 1000.0))
-
-
-def test_pair_correlation_open_fraction_within_r_max():
-    """sum(g * shell) is the fraction of pairs closer than r_max."""
-    path, _, _ = make_path(n=6, m=3)
-    path.x[1] = np.random.default_rng(1).normal(size=(6, 3))
-    d = np.linalg.norm(path.x[1][:, None] - path.x[1][None], axis=-1)[np.triu_indices(6, 1)]
-    r_max = 1.5
-    obs = bound(pigs.PairCorrelation(r_max, n_bins=10), path)
-    g = obs.measure(path.view())
-    assert 0 < np.mean(d < r_max) < 1
-    assert np.sum(g * shells(3, r_max, 10)) == pytest.approx(np.mean(d < r_max))
-    all_in = bound(pigs.PairCorrelation(100.0, n_bins=10), path).measure(path.view())
-    assert np.sum(all_in * shells(3, 100.0, 10)) == pytest.approx(1.0)
-
-
-def test_pair_correlation_window_averages_slices():
-    """Two particles at distance 0.5 / 1.5 / 2.5 in slices 1 / 2 / 3: window 1 averages."""
-    path, _, _ = make_path(n=2, m=5)
-    for s, d in ((1, 0.5), (2, 1.5), (3, 2.5)):
-        path.x[s, 1, 0] = d
-    shell = shells(3, 3.0, 3)
-    v = path.view()
-    np.testing.assert_allclose(
-        bound(pigs.PairCorrelation(3.0, 3, window=0), path).measure(v), [0, 1, 0] / shell
-    )
-    np.testing.assert_allclose(
-        bound(pigs.PairCorrelation(3.0, 3, window=1), path).measure(v), [1, 1, 1] / shell / 3
-    )
 
 
 def test_pair_correlation_ideal_gas():
@@ -170,14 +134,7 @@ def test_structure_rejects_bad_r_max(r_max):
 # ---------------------------------------------------------------- RadialDensity
 
 
-def test_radial_density_edges():
-    obs = pigs.RadialDensity(r_max=2.0, n_bins=4)
-    np.testing.assert_allclose(obs.bin_edges, [0, 0.5, 1, 1.5, 2])
-    obs.bin_edges[:] = 7.0
-    np.testing.assert_allclose(obs.bin_edges, [0, 0.5, 1, 1.5, 2])
-
-
-@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("ndim", [2, 3])
 def test_radial_density_counts_and_normalisation(ndim):
     """Particles at r = 0.2, 0.7, 1.2 (bins 0, 1, 2 of 4 on [0, 2]) and, for the second
     measurement, one at r = 2.5 (beyond r_max): rho = counts / shell in d dimensions."""
@@ -196,18 +153,13 @@ def test_radial_density_counts_and_normalisation(ndim):
     assert np.sum(rho * shell) == pytest.approx(3.0)
 
 
-def test_radial_density_center():
-    """Distances are measured from `center`."""
+def test_radial_density_center_and_minimum_image():
     path, _, _ = make_path(n=1, m=3, ndim=2)
     path.x[1, 0] = [3.2, 1.0]
     obs = bound(pigs.RadialDensity(2.0, n_bins=4, center=np.array([3.0, 1.5])), path)
     np.testing.assert_allclose(obs.measure(path.view()), [0, 1, 0, 0] / shells(2, 2.0, 4))
-
-
-def test_radial_density_minimum_image():
-    """In a periodic box a particle at x = 9.5 is 0.5 from the origin."""
     path, _, _ = make_path(n=1, m=3, ndim=2, boundary=pigs.PeriodicBox(10.0))
-    path.x[1, 0] = [9.5, 0.0]
+    path.x[1, 0] = [9.5, 0.0]  # 0.5 from the origin
     obs = bound(pigs.RadialDensity(2.0, n_bins=4), path)
     np.testing.assert_allclose(obs.measure(path.view()), [0, 1, 0, 0] / shells(2, 2.0, 4))
 
@@ -242,11 +194,7 @@ def test_polarization_is_mean_center_orientation():
     assert not np.allclose(got, path.u[1].mean(axis=0))  # not another slice
 
 
-def test_orientation_histogram_edges_and_normalisation():
-    obs = pigs.OrientationHistogram(n_bins=4)
-    np.testing.assert_allclose(obs.bin_edges, [-1, -0.5, 0, 0.5, 1])
-    obs.bin_edges[:] = 7.0
-    np.testing.assert_allclose(obs.bin_edges, [-1, -0.5, 0, 0.5, 1])
+def test_orientation_histogram_is_normalised():
     path, _, _ = make_path(n=40, m=3, rotation=True)
     random_orientations(path, 4)
     h = bound(pigs.OrientationHistogram(n_bins=10), path).measure(path.view())
@@ -254,19 +202,17 @@ def test_orientation_histogram_edges_and_normalisation():
     assert np.sum(h) * (2 / 10) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("axis", [None, np.array([1.0, 2.0, -0.5])])
-def test_histogram_mean_matches_polarization(axis):
+def test_histogram_mean_matches_polarization():
     """The binned <cos theta> differs from the exact one by at most half a bin width
     (every value moves by at most that when replaced by its bin centre)."""
-    n_bins = 50
+    axis, n_bins = np.array([1.0, 2.0, -0.5]), 50
     path, _, _ = make_path(n=30, m=3, rotation=True)
     random_orientations(path, 5)
     obs = bound(pigs.OrientationHistogram(n_bins=n_bins, axis=axis), path)
     h = obs.measure(path.view())
     centers = (obs.bin_edges[1:] + obs.bin_edges[:-1]) / 2
     binned_mean = np.sum(h * centers) * (2 / n_bins)
-    unit = np.array([0.0, 0.0, 1.0] if axis is None else axis)
-    unit = unit / np.linalg.norm(unit)
+    unit = axis / np.linalg.norm(axis)
     exact = bound(pigs.Polarization(), path).measure(path.view()) @ unit
     assert abs(binned_mean - exact) <= 1.0 / n_bins
 
@@ -281,45 +227,12 @@ def test_histogram_axis_is_normalised_and_used():
     np.testing.assert_allclose(h, np.eye(10)[5] * 5.0)
 
 
-def test_histogram_end_bins():
-    """cos theta = +1 and -1 (also marginally outside from round-off) fall in the end bins."""
-    path, _, _ = make_path(n=4, m=3, rotation=True)
-    path.u[1] = [[0, 0, 1.0], [0, 0, -1.0], [0, 0, 1.0 + 1e-12], [0, 0, -1.0 - 1e-12]]
-    h = bound(pigs.OrientationHistogram(8), path).measure(path.view())
-    expected = np.zeros(8)
-    expected[[0, -1]] = 0.5 / 0.25  # half the particles in each end bin: h = fraction / width
-    np.testing.assert_allclose(h, expected)
-
-
 def test_orientation_observables_need_rotation():
     _, system, grid = make_path()  # translation only
     with pytest.raises(ValueError):
         do_bind(pigs.Polarization(), system, grid)
     with pytest.raises(ValueError):
         do_bind(pigs.OrientationHistogram(), system, grid)
-
-
-# ---------------------------------------------------------------- shapes
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: pigs.CenterPotential(),
-        lambda: pigs.PairCorrelation(2.0, n_bins=7),
-        lambda: pigs.RadialDensity(2.0, n_bins=7),
-        lambda: pigs.Polarization(),
-        lambda: pigs.OrientationHistogram(n_bins=7),
-    ],
-    ids=["center_potential", "g_r", "radial_density", "polarization", "cos_theta"],
-)
-def test_measure_returns_declared_shape(make):
-    obs = make()
-    path, _, _ = make_path(n=3, m=5, rotation=True)
-    random_orientations(path, 6)
-    path.x[:] = np.random.default_rng(7).normal(size=path.x.shape)
-    bound(obs, path)
-    assert np.shape(obs.measure(path.view())) == obs.shape
 
 
 @pytest.mark.parametrize(

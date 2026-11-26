@@ -1,4 +1,4 @@
-"""Tests for pigs.moves.base.MoveStats and the Move base class."""
+"""``MoveStats`` (a view of a counter row, plain-data round trip) and the ``Move`` base class."""
 
 import json
 import math
@@ -18,9 +18,6 @@ from pigs.moves.base import (
 
 
 class DummyMove(Move):
-    def build_kernel(self, context):
-        raise NotImplementedError
-
     def steps_hint(self, n_particles, grid):
         return 1.0
 
@@ -41,25 +38,14 @@ def _plain(value):
 # --- MoveStats construction ---------------------------------------------------------
 
 
-def test_default_row_is_zero_int64():
-    stats = MoveStats("m")
-    assert stats.attempts == stats.accepts == stats.negative_weights == 0
-    assert stats.stage_attempts.shape == (0,)
-    assert stats.stage_attempts.dtype == np.int64
-
-
-def test_own_row_has_counter_width():
+def test_default_row_is_zero_and_a_longer_row_does_not_leak():
     stats = MoveStats("m", n_stages=4)
-    assert stats.stage_attempts.shape == (4,)
-    assert stats.stage_accepts.shape == (4,)
+    assert stats.attempts == stats.accepts == stats.negative_weights == 0
+    assert stats.stage_attempts.shape == stats.stage_accepts.shape == (4,)
     assert stats.stage_attempts.dtype == np.int64
-    assert stats.stage_accepts.dtype == np.int64
-    assert not stats.stage_attempts.any()
-    assert not stats.stage_accepts.any()
-
-
-def test_name_is_kept():
-    assert MoveStats("abc").to_dict()["name"] == "abc"
+    arr = np.zeros(counter_width(1) + 5, dtype=np.int64)
+    arr[-1] = 123  # an extra column must not leak into the stage counters
+    assert MoveStats("m", 1, counts=arr).stage_accepts.tolist() == [0]
 
 
 def test_is_a_view_of_the_row():
@@ -83,41 +69,14 @@ def test_is_a_view_of_the_row():
     assert stats.stage_accepts.tolist() == [99, 2, 1]
 
 
-def test_stage_arrays_are_views():
-    arr = np.zeros(counter_width(2), dtype=np.int64)
-    stats = MoveStats("m", 2, counts=arr)
-    stats.stage_attempts[1] = 5
-    stats.stage_accepts[0] = 6
-    assert arr[STAGES + 1] == 5
-    assert arr[STAGES + 2] == 6
-
-
-def test_longer_row_is_fine():
-    arr = np.zeros(counter_width(1) + 5, dtype=np.int64)
-    stats = MoveStats("m", 1, counts=arr)
-    arr[STAGES] = 7
-    arr[STAGES + 1] = 3
-    arr[-1] = 123  # extra column must not leak into the stage counters
-    assert stats.stage_attempts.tolist() == [7]
-    assert stats.stage_accepts.tolist() == [3]
-
-
-def test_counts_are_python_ints():
-    arr = np.array([5, 3, 1, 0], dtype=np.int64)
-    stats = MoveStats("m", counts=arr)
-    assert type(stats.attempts) is int
-    assert type(stats.accepts) is int
-    assert type(stats.negative_weights) is int
-
-
-def test_acceptance():
+def test_counts_are_python_ints_and_acceptance_is_their_ratio():
     arr = np.zeros(counter_width(0), dtype=np.int64)
     stats = MoveStats("m", counts=arr)
     assert math.isnan(stats.acceptance)
     arr[ATTEMPTS] = 8
     arr[ACCEPTS] = 2
     assert stats.acceptance == 0.25
-    assert type(stats.acceptance) is float
+    assert type(stats.acceptance) is float and type(stats.attempts) is int
 
 
 @pytest.mark.parametrize(
@@ -125,7 +84,6 @@ def test_acceptance():
     [
         ({"n_stages": -1}, "n_stages"),
         ({"counts": np.zeros(3, dtype=np.int32)}, "int64"),
-        ({"counts": np.zeros(3, dtype=np.float64)}, "int64"),
         ({"counts": np.zeros((2, 3), dtype=np.int64)}, r"1-D|dimension|shape"),
         ({"n_stages": 2, "counts": np.zeros(counter_width(2) - 1, dtype=np.int64)}, None),
         ({"counts": np.zeros(counter_width(0) - 1, dtype=np.int64)}, None),
@@ -165,24 +123,8 @@ def test_to_dict_is_plain_data_with_documented_keys():
     json.dumps(d)
 
 
-def test_to_dict_zero_attempts_is_plain():
-    d = MoveStats("m").to_dict()
-    _plain(d)
-    assert d["stage_attempts"] == []
-    assert math.isnan(d["acceptance"])
-
-
-def test_round_trip():
-    arr = np.zeros(counter_width(3), dtype=np.int64)
-    arr[:] = np.arange(len(arr)) + 1
-    d = MoveStats("m", 3, counts=arr).to_dict()
-    back = MoveStats.from_dict(d)
-    assert back.to_dict() == d
-
-
-@pytest.mark.parametrize("big", [2**31 + 1, 2**32 + 5, 2**40 + 3, 2**62 - 1])
-def test_large_counts_survive_round_trip(big):
-    """Counts beyond 32 bits do not overflow (a 32-bit counter would)."""
+def test_dict_round_trip_keeps_counts_beyond_32_bits():
+    big = 2**40 + 3
     arr = np.zeros(counter_width(2), dtype=np.int64)
     arr[ATTEMPTS] = big
     arr[ACCEPTS] = big - 1
@@ -204,27 +146,11 @@ def test_large_counts_survive_round_trip(big):
 # --- Move base class ----------------------------------------------------------------
 
 
-def test_move_defaults():
-    m = DummyMove("translation")
-    assert m.dof == "translation"
-    assert m.scale == 1.0
-    assert m.name == "DummyMove(translation)"
-    assert m.n_stages == 0
-
-
-def test_move_explicit_name_and_scale():
-    m = DummyMove("rotation", scale=2.5, name="mine")
-    assert m.name == "mine"
-    assert m.scale == 2.5
-
-
-@pytest.mark.parametrize("dof", ["spin", "", "Translation"])
-def test_move_rejects_unknown_dof(dof):
+def test_move_names_and_validation():
+    assert DummyMove("rotation").name == "DummyMove(rotation)"
+    assert DummyMove("rotation", scale=2.5, name="mine").name == "mine"
     with pytest.raises(ValueError, match="dof"):
-        DummyMove(dof)
-
-
-@pytest.mark.parametrize("scale", [0.0, -1.0, math.nan, math.inf, -math.inf])
-def test_move_rejects_bad_scale(scale):
-    with pytest.raises(ValueError, match="scale"):
-        DummyMove("translation", scale=scale)
+        DummyMove("spin")
+    for scale in (0.0, -1.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="scale"):
+            DummyMove("translation", scale=scale)

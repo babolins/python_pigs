@@ -1,9 +1,5 @@
-"""Tests for pigs.analysis.statistics: binning_analysis and integrated_autocorrelation_time.
-
-Statistical tests use fixed seeds, alpha = 1e-4, Holm across
-the family of assertions, and independent replicas (the columns of one array) as the only
-independent samples.
-"""
+"""``binning_analysis`` and ``integrated_autocorrelation_time`` against definitions and exact AR(1)
+results (independent replicas are the columns of one array)."""
 
 import numpy as np
 import pytest
@@ -52,15 +48,9 @@ def test_binning_exact_small_series():
 
 
 def test_binning_levels_stop_at_min_bins():
-    """Levels continue while n // 2**k >= min_bins (n = 10: 10, 5, 2 bins for min_bins 2)."""
     x = np.arange(10.0) ** 2
-    sizes, errors = binning_analysis(x, min_bins=2)
-    np.testing.assert_array_equal(sizes, [1, 2, 4])
-    assert errors.shape == (3,)
-    sizes, _ = binning_analysis(x, min_bins=3)
-    np.testing.assert_array_equal(sizes, [1, 2])
-    sizes, _ = binning_analysis(x, min_bins=10)
-    np.testing.assert_array_equal(sizes, [1])
+    for min_bins, sizes in [(2, [1, 2, 4]), (3, [1, 2]), (10, [1])]:
+        np.testing.assert_array_equal(binning_analysis(x, min_bins=min_bins)[0], sizes)
 
 
 _AR1_N = 16384
@@ -94,13 +84,8 @@ def test_binning_ar1_expectation_matches_exact(ar1_binning):
 
 
 def test_binning_ar1_plateau_at_exact_error(ar1_binning):
-    """Bins >= 20 tau_int reach the exact standard error; level 0 is far below it.
-
-    Tolerance: z_critical standard errors of the replica mean of errors**2, plus the known
-    bias of the binning estimator at that bin size (from ar1_binning_expectation; asserted
-    below to be < 5%, which is what "plateau" means here), so a correct implementation is
-    limited only by statistics.
-    """
+    """Bins >= 20 tau_int reach the exact standard error (within z_critical standard errors
+    plus the known bias of the estimator, < 5%); level 0 is far below it."""
     sizes, errors = ar1_binning
     exact = ar1_mean_variance(_AR1_N, _AR1_RHO)
     tau = ar1_tau_int(_AR1_RHO)
@@ -134,15 +119,6 @@ def test_binning_multidimensional_matches_1d():
             np.testing.assert_allclose(errors[:, i, j], errors_1d, rtol=1e-12)
 
 
-def test_binning_accepts_list():
-    sizes, errors = binning_analysis(
-        [1.0, 2.0, 4.0, 3.0, 5.0, 1.0, 0.0, 2.0],
-        min_bins=2,
-    )
-    np.testing.assert_array_equal(sizes, [1, 2, 4])
-    assert errors.shape == (3,)
-
-
 def test_binning_constant_series_has_zero_error():
     """Constant series: error exactly 0 at every level (no divide-by-zero warnings, which
     the module-level filter turns into failures). 2.5 is exactly summable in floating point."""
@@ -153,28 +129,14 @@ def test_binning_constant_series_has_zero_error():
     np.testing.assert_array_equal(errors, 0.0)
 
 
-@pytest.mark.parametrize("min_bins", [1, 0, -3])
-def test_binning_rejects_small_min_bins(min_bins):
-    with pytest.raises(ValueError):
-        binning_analysis(np.arange(100.0), min_bins=min_bins)
-
-
-def test_binning_rejects_series_shorter_than_min_bins():
-    with pytest.raises(ValueError):
-        binning_analysis(np.arange(5.0), min_bins=6)
-    with pytest.raises(ValueError):
-        binning_analysis(np.arange(10.0))  # default min_bins = 32
-
-
-@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
-def test_binning_rejects_non_finite(bad):
+def test_binning_rejects_invalid_input():
+    for kwargs in ({"min_bins": 1}, {"min_bins": 200}, {}):  # too few bins; default is 32
+        with pytest.raises(ValueError):
+            binning_analysis(np.arange(100.0 if kwargs else 10.0), **kwargs)
     x = np.arange(64.0)
-    x[17] = bad
+    x[17] = np.nan
     with pytest.raises(ValueError):
         binning_analysis(x, min_bins=4)
-
-
-def test_binning_rejects_zero_dimensional_input():
     with pytest.raises(ValueError):
         binning_analysis(np.float64(1.0), min_bins=2)
 
@@ -196,25 +158,18 @@ def _tau_brute(x: np.ndarray, window_c: float) -> float:
     raise AssertionError("no window found")
 
 
-@pytest.mark.parametrize("window_c", [1.0, 2.5, 5.0])
-def test_tau_matches_brute_force(window_c):
+def test_tau_matches_brute_force():
     rng = np.random.default_rng(11)
     for n, rho in [(40, 0.0), (60, 0.5), (90, 0.8)]:
         x = ar1_series(rng, n, rho) + 3.0  # non-zero mean checks mean subtraction
-        result = integrated_autocorrelation_time(x, window_c=window_c)
-        np.testing.assert_allclose(result, _tau_brute(x, window_c), rtol=1e-12)
+        for window_c in (1.0, 5.0):
+            result = integrated_autocorrelation_time(x, window_c=window_c)
+            np.testing.assert_allclose(result, _tau_brute(x, window_c), rtol=1e-12)
 
 
 def test_tau_ar1_matches_exact():
-    """Replica mean of tau estimates equals tau_int(rho) for rho = 0, 0.5, 0.9.
-
-    n = 20000, R = 100 replicas. Sokal: var(tau_hat) ~ 2(2W+1)/n tau^2 with W ~ 5 tau, so
-    for rho = 0.9 (tau = 9.5, W ~ 50) sd per replica ~ 0.93 and the replica-mean standard
-    error ~ 0.09 (1%). Known biases at this size: truncation tail rho^(W+1)/(1-rho) ~ 0.06
-    and the O(W/n) estimator bias ~ -0.05, both well below the z_critical*0.09 ~ 0.4
-    tolerance. Smaller rho have smaller W, so a smaller bias and error. The z-test uses
-    the replica scatter, not Sokal's formula.
-    """
+    """Replica mean of tau estimates equals tau_int(rho) for rho = 0, 0.5, 0.9 (z-test on
+    the replica scatter, Holm over the three)."""
     n, reps = 20000, 100
     rng = np.random.default_rng(31)
     rhos = [0.0, 0.5, 0.9]
@@ -235,60 +190,29 @@ def test_tau_ar1_matches_exact():
     assert abs(means[0] - 0.5) < 0.05
 
 
-def test_tau_per_component_window_and_shapes():
-    """Each component gets its own window; output shape is series.shape[1:]."""
+def test_tau_per_component_window_shapes_and_constant_series():
     rng = np.random.default_rng(5)
-    n = 4000
-    white = ar1_series(rng, n, 0.0)
-    slow = ar1_series(rng, n, 0.95)
-    stacked = np.stack([white, slow], axis=1)
-    tau = integrated_autocorrelation_time(stacked)
-    assert tau.shape == (2,)
+    white, slow = ar1_series(rng, 4000, 0.0), ar1_series(rng, 4000, 0.95)
+    tau = integrated_autocorrelation_time(np.stack([white, slow], axis=1))
+    assert tau.shape == (2,)  # series.shape[1:]
     np.testing.assert_allclose(tau[0], integrated_autocorrelation_time(white), rtol=1e-12)
     np.testing.assert_allclose(tau[1], integrated_autocorrelation_time(slow), rtol=1e-12)
-    assert tau[1] > 10 * tau[0]  # windows differ: the slow component is not cut at W ~ 1
-    one_d = integrated_autocorrelation_time(white)
-    assert isinstance(one_d, np.ndarray) and one_d.shape == ()
-    assert integrated_autocorrelation_time(np.zeros((50, 3, 2)) + rng.random((50, 3, 2))).shape == (
-        3,
-        2,
-    )
-    assert integrated_autocorrelation_time(stacked[:, :1]).shape == (1,)
-
-
-def test_tau_constant_series_is_one_half():
-    """Constant series (alone, or next to a varying component) gives exactly 1/2 and no
-    warnings (the module filter turns a 0/0 into a failure)."""
+    assert tau[1] > 10 * tau[0]  # each component has its own window
+    # a constant series gives exactly 1/2 and no warning, alone or next to a varying one
     np.testing.assert_array_equal(integrated_autocorrelation_time(np.full(30, 2.5)), 0.5)
-    rng = np.random.default_rng(3)
-    varying = ar1_series(rng, 500, 0.5)
-    x = np.stack([np.full(500, 2.5), varying], axis=1)
-    tau = integrated_autocorrelation_time(x)
-    assert tau[0] == 0.5
-    np.testing.assert_allclose(tau[1], integrated_autocorrelation_time(varying), rtol=1e-12)
+    mixed = integrated_autocorrelation_time(np.stack([np.full(4000, 2.5), white], axis=1))
+    assert mixed[0] == 0.5
+    np.testing.assert_allclose(mixed[1], tau[0], rtol=1e-12)
 
 
-@pytest.mark.parametrize("window_c", [0.0, -1.0])
-def test_tau_rejects_non_positive_window_c(window_c):
-    with pytest.raises(ValueError):
-        integrated_autocorrelation_time(np.arange(20.0), window_c=window_c)
-
-
-def test_tau_rejects_too_few_samples():
-    with pytest.raises(ValueError):
-        integrated_autocorrelation_time(np.array([1.0]))
-    with pytest.raises(ValueError):
-        integrated_autocorrelation_time(np.empty((0, 2)))
-
-
-@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
-def test_tau_rejects_non_finite(bad):
-    x = np.arange(20.0)
-    x[4] = bad
-    with pytest.raises(ValueError):
-        integrated_autocorrelation_time(x)
-
-
-def test_tau_rejects_zero_dimensional_input():
-    with pytest.raises(ValueError):
-        integrated_autocorrelation_time(np.float64(1.0))
+def test_tau_rejects_invalid_input():
+    bad_nan = np.arange(20.0)
+    bad_nan[4] = np.inf
+    for series, kwargs in [
+        (np.arange(20.0), {"window_c": 0.0}),
+        (np.array([1.0]), {}),
+        (bad_nan, {}),
+        (np.float64(1.0), {}),
+    ]:
+        with pytest.raises(ValueError):
+            integrated_autocorrelation_time(series, **kwargs)

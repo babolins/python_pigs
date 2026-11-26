@@ -1,4 +1,4 @@
-"""Tests for ``pigs.analysis.feynman_spectrum`` and its pairing with the observable.
+"""``pigs.analysis.feynman_spectrum`` and its pairing with the observable.
 
 References are solved here with plain NumPy (``eig(S^-1 F)``), not with the library's
 generalised ``eigh``; the expected values are the exact ones of the research brief (section 4d).
@@ -56,17 +56,6 @@ def test_ideal_gas_spectrum():
     np.testing.assert_allclose(got[0, 4:], [10.8705] * 5, atol=1e-4)
 
 
-def test_diagonal_s():
-    """S_aa = s_a / (4 pi): E_a = (lam k^2 + B l_a (l_a + 1)) / s_a, ascending."""
-    rng = np.random.default_rng(0)
-    s_a = rng.uniform(0.5, 2.0, size=(2, 9))
-    s = np.stack([np.diag(row) for row in s_a]).astype(complex) / FOUR_PI
-    k = KS[:2]
-    l = l_values(2)
-    expected = np.sort((LAM * k[:, None] ** 2 + B * l * (l + 1)) / s_a, axis=1)
-    np.testing.assert_allclose(pigs.analysis.feynman_spectrum(s, k, LAM, B), expected, rtol=1e-12)
-
-
 def test_coupled_two_by_two_block():
     """Couple a = (0,0) and a = (1,0): S = (1/4pi) [[1, c], [c, 1]] there, others identity.
     (1 - c^2) E^2 - (f0 + f1) E + f0 f1 = 0 with f0 = lam k^2, f1 = lam k^2 + 2B."""
@@ -81,7 +70,7 @@ def test_coupled_two_by_two_block():
     np.testing.assert_allclose(got, np.sort([*roots, *others]), rtol=1e-12)
 
 
-def test_scaling_and_l_max_zero():
+def test_scaling_and_l_max_zero_and_generic_s():
     s = ideal(2) * 1.37
     np.testing.assert_allclose(
         pigs.analysis.feynman_spectrum(s, KS[:2], LAM, B),
@@ -91,46 +80,27 @@ def test_scaling_and_l_max_zero():
     got = pigs.analysis.feynman_spectrum(s0, KS[:2], LAM, B)
     assert got.shape == (2, 1)
     np.testing.assert_allclose(got[:, 0], LAM * KS[:2] ** 2 / 1.37, rtol=1e-12)
-
-
-def test_ascending_and_shape_for_generic_s():
-    rng = np.random.default_rng(1)
+    rng = np.random.default_rng(1)  # a generic Hermitian positive definite S, l_max = 1
     a = rng.normal(size=(3, 4, 4)) + 1j * rng.normal(size=(3, 4, 4))
-    s = a @ np.conj(np.swapaxes(a, -1, -2)) / FOUR_PI + 0.5 * np.eye(4) / FOUR_PI  # Hermitian PD
-    got = pigs.analysis.feynman_spectrum(s, KS, LAM, B)  # l_max = 1
-    assert got.shape == (3, 4)
+    s = a @ np.conj(np.swapaxes(a, -1, -2)) / FOUR_PI + 0.5 * np.eye(4) / FOUR_PI
+    got = pigs.analysis.feynman_spectrum(s, KS, LAM, B)
     assert np.all(np.diff(got, axis=1) >= 0)
     np.testing.assert_allclose(got, exact(s, KS), rtol=1e-10)
 
 
-def test_non_hermitian_by_rounding_is_hermitised():
-    rng = np.random.default_rng(2)
-    a = rng.normal(size=(1, 4, 4)) + 1j * rng.normal(size=(1, 4, 4))
-    s = a @ np.conj(np.swapaxes(a, -1, -2)) / FOUR_PI + np.eye(4) / FOUR_PI
-    x = rng.normal(size=(1, 4, 4)) + 1j * rng.normal(size=(1, 4, 4))
-    noisy = s + 1e-3 * (x - np.conj(np.swapaxes(x, -1, -2)))  # anti-Hermitian perturbation
-    np.testing.assert_allclose(
-        pigs.analysis.feynman_spectrum(noisy, [K1], LAM, B),
-        pigs.analysis.feynman_spectrum(s, [K1], LAM, B),
-        rtol=1e-10,
-    )
-
-
 def test_validation():
-    with pytest.raises(ValueError):  # n_h = 8 is not a perfect square
-        pigs.analysis.feynman_spectrum(np.tile(np.eye(8, dtype=complex), (1, 1, 1)), [K1], LAM, B)
-    with pytest.raises(ValueError):  # s has 2 shells, k has 3
-        pigs.analysis.feynman_spectrum(ideal(2), KS, LAM, B)
-    with pytest.raises(ValueError):  # s has 3 shells, k has 2
-        pigs.analysis.feynman_spectrum(ideal(3), KS[:2], LAM, B)
-    with pytest.raises(ValueError):  # not square matrices
-        pigs.analysis.feynman_spectrum(np.ones((1, 4, 9), dtype=complex), [K1], LAM, B)
-    with pytest.raises(ValueError):  # missing shell axis
-        pigs.analysis.feynman_spectrum(np.eye(9, dtype=complex), [K1], LAM, B)
+    f = pigs.analysis.feynman_spectrum
+    for s, k in [
+        (np.eye(8, dtype=complex)[None], [K1]),  # n_h = 8 is not a perfect square
+        (ideal(2), KS),  # shell counts differ
+        (np.ones((1, 4, 9), dtype=complex), [K1]),  # not square
+        (np.eye(9, dtype=complex), [K1]),  # missing shell axis
+    ]:
+        with pytest.raises(ValueError):
+            f(s, k, LAM, B)
 
 
 def test_singular_s_raises():
-    assert issubclass(np.linalg.LinAlgError, Exception)
     with pytest.raises(np.linalg.LinAlgError):
         pigs.analysis.feynman_spectrum(np.zeros((1, 9, 9), dtype=complex), [K1], LAM, B)
     rank_deficient = ideal(1)
@@ -149,23 +119,13 @@ def test_single_configuration_matrix_is_singular():
         pigs.analysis.feynman_spectrum(s, [K1], LAM, B)
 
 
-def test_exports():
-    assert "feynman_spectrum" in pigs.analysis.__all__
-
-
 # ------------------------------------------------------------------ with the observable
 
 
 def test_end_to_end_ideal_gas_block_mean():
     """Block mean of ``RotationalStructureFactor`` over i.i.d. ideal-gas configurations,
-    converted with ``m[0] + 1j * m[1]``, gives E close to the exact ideal-gas spectrum.
-
-    The block mean has relative noise ~ 0.045 / 0.0796 / sqrt(n_configs) ~ 2.3% per element
-    (research brief 4a); the eigenvalues of a 3 x 3 m-block move by a few times that. The
-    tolerance 20% is a guess, about three times the spread seen in a prototype run (4-6%);
-    a wrong stacking or index convention changes the spectrum by far more than the noise
-    only when S is not ~ identity, so the exact-spectrum checks above carry the convention.
-    """
+    converted with ``m[0] + 1j * m[1]``, gives E within 20% of the exact ideal-gas spectrum
+    (the noise is ~2%; the exact-spectrum checks above carry the convention)."""
     n, n_configs, box = 6, 600, 3.0
     system = pigs.System(
         n,

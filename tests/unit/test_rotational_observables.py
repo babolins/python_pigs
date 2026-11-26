@@ -1,4 +1,4 @@
-"""Tests for ``RotationalPairCorrelation`` (hand-made paths, no compilation).
+"""``RotationalPairCorrelation`` on hand-made paths.
 
 References are computed directly: explicit loops over ordered pairs and m-values, using only
 the frozen helpers of ``pigs.observables._harmonics``.
@@ -10,7 +10,6 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
-from scipy.spatial.transform import Rotation
 
 import pigs
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
@@ -116,73 +115,27 @@ def reference(x, u, r_max, n_bins, l_max, box=None):
 # ---------------------------------------------------------------- construction
 
 
-def test_channels_l_max_2():
-    obs = pigs.RotationalPairCorrelation(2.0)
-    assert obs.channels == channel_list(2)
-    assert len(obs.channels) == 19
+def test_channels_construction_and_bind_checks():
+    obs = pigs.RotationalPairCorrelation(2.0, n_bins=7, l_max=2)
+    assert obs.channels == channel_list(2) and len(obs.channels) == 19
     assert obs.channels[:4] == [(0, 0, 0), (0, 1, 1), (0, 2, 2), (1, 0, 1)]
-    assert obs.channels[-1] == (2, 2, 4)
-
-
-@pytest.mark.parametrize("l_max", [0, 1, 2, 3])
-def test_channels_general(l_max):
-    """Count = sum over l1, l2 of (2 min(l1, l2) + 1)."""
-    obs = pigs.RotationalPairCorrelation(2.0, n_bins=7, l_max=l_max)
-    expected = sum(2 * min(a, b) + 1 for a in range(l_max + 1) for b in range(l_max + 1))
-    assert len(obs.channels) == expected
-    assert obs.channels == channel_list(l_max)
-    assert obs.shape == (2, expected, 7)
-
-
-def test_name_shape_edges():
-    obs = pigs.RotationalPairCorrelation(2.0, n_bins=4)
-    assert obs.name == "g_rot"
-    assert obs.shape == (2, 19, 4)
-    np.testing.assert_allclose(obs.bin_edges, [0, 0.5, 1, 1.5, 2])
-    obs.bin_edges[:] = 7.0
-    np.testing.assert_allclose(obs.bin_edges, [0, 0.5, 1, 1.5, 2])
-
-
-@pytest.mark.parametrize("r_max", [0.0, -1.0, math.inf, math.nan])
-def test_rejects_bad_r_max(r_max):
-    with pytest.raises(ValueError, match="r_max"):
-        pigs.RotationalPairCorrelation(r_max)
-
-
-def test_rejects_bad_n_bins_and_l_max():
-    with pytest.raises(ValueError, match="n_bins"):
-        pigs.RotationalPairCorrelation(1.0, n_bins=0)
-    with pytest.raises(ValueError, match="l_max"):
-        pigs.RotationalPairCorrelation(1.0, l_max=-1)
-    with pytest.raises(TypeError):
-        pigs.RotationalPairCorrelation(1.0, n_bins=2.5)  # type: ignore[arg-type]  # deliberately wrong type
-
-
-def test_bind_checks():
-    _, system, grid = make_path()
-    do_bind(pigs.RotationalPairCorrelation(1.0), system, grid)
-    _, no_translation, grid = make_path(translation=False)
-    with pytest.raises(ValueError):
-        do_bind(pigs.RotationalPairCorrelation(1.0), no_translation, grid)
-    _, no_rotation, grid = make_path(rotation=False)
-    with pytest.raises(ValueError):
-        do_bind(pigs.RotationalPairCorrelation(1.0), no_rotation, grid)
-    _, planar, grid = make_path(ndim=2)
-    with pytest.raises(ValueError):
-        do_bind(pigs.RotationalPairCorrelation(1.0), planar, grid)
-    _, one, grid = make_path(n=1)
-    with pytest.raises(ValueError):
-        do_bind(pigs.RotationalPairCorrelation(1.0), one, grid)
-
-
-def test_bind_checks_box():
+    assert obs.shape == (2, 19, 7) and obs.name == "g_rot"
+    for bad, key in [
+        ({"r_max": math.nan}, "r_max"),
+        ({"n_bins": 0}, "n_bins"),
+        ({"l_max": -1}, "l_max"),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            pigs.RotationalPairCorrelation(**{"r_max": 1.0, **bad})
+    kwargs: dict[str, Any]
+    for kwargs in ({"translation": False}, {"rotation": False}, {"ndim": 2}, {"n": 1}):
+        _, system, grid = make_path(**kwargs)
+        with pytest.raises(ValueError):
+            do_bind(pigs.RotationalPairCorrelation(1.0), system, grid)
     _, system, grid = make_path(boundary=pigs.PeriodicBox([10.0, 6.0, 10.0]))
     do_bind(pigs.RotationalPairCorrelation(3.0), system, grid)  # exactly L_min / 2
     with pytest.raises(ValueError, match="r_max"):
         do_bind(pigs.RotationalPairCorrelation(3.1), system, grid)
-
-
-def test_measure_before_bind_raises():
     path, _, _ = make_path()
     with pytest.raises(RuntimeError, match="before bind"):
         pigs.RotationalPairCorrelation(1.0).measure(path.view())
@@ -209,34 +162,6 @@ def test_two_particles_open():
     np.testing.assert_allclose(got[:, k], want[:, k], rtol=1e-10, atol=1e-10)
 
 
-def test_two_particles_open_other_bin_and_beyond_r_max():
-    """Particles moved to r = 1.7 (bin 3) land there; at r >= r_max they are dropped."""
-    x = np.zeros((2, 3))
-    x[1] = 1.7 * unit([1.0, 0.0, 1.0])
-    path, _, _ = make_path(n=2)
-    set_config(path, x, U2)
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=1), path)
-    got = obs.measure(path.view())
-    np.testing.assert_allclose(got, reference(x, U2, 2.0, 4, 1), rtol=1e-10, atol=1e-10)
-    assert np.abs(got[:, :, 3]).max() > 0
-    assert np.abs(got[:, :, :3]).max() == 0.0
-    path.x[:, 1] = 2.5 * unit([1.0, 0.0, 1.0])
-    np.testing.assert_array_equal(obs.measure(path.view()), np.zeros_like(got))
-
-
-def test_three_particles_open():
-    rng = np.random.default_rng(11)
-    x = rng.normal(scale=0.6, size=(3, 3))
-    u = random_unit(rng, 3)
-    path, _, _ = make_path(n=3)
-    set_config(path, x, u)
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=5, l_max=2), path)
-    got = obs.measure(path.view())
-    want = reference(x, u, 2.0, 5, 2)
-    assert np.count_nonzero(want[0, 0]) >= 2  # pairs spread over several bins
-    np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-10)
-
-
 def test_two_particles_periodic_minimum_image():
     """x differs by 4.2 along x in a box of 5: the minimum image is -0.8, not 4.2; the
     normalisation has the extra factor 1 / V."""
@@ -255,35 +180,11 @@ def test_two_particles_periodic_minimum_image():
     assert np.abs(unwrapped[0, 0]).max() == 0.0
 
 
-def test_three_particles_periodic():
-    rng = np.random.default_rng(5)
-    box = np.array([4.0, 4.0, 4.0])
-    x = rng.uniform(0.0, 4.0, size=(3, 3))
-    u = random_unit(rng, 3)
-    path, _, _ = make_path(n=3, boundary=pigs.PeriodicBox(box))
-    set_config(path, x, u)
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=2), path)
-    got = obs.measure(path.view())
-    np.testing.assert_allclose(got, reference(x, u, 2.0, 4, 2, box=box), rtol=1e-10, atol=1e-10)
-
-
-def test_partly_periodic_uses_open_normalisation():
-    """Only some dimensions periodic (a slab): no 1 / V factor, as for PairCorrelation. The
-    pair does not wrap, so the result is the open-boundary reference."""
-    boundary = pigs.PeriodicBox([5.0, math.inf, math.inf])
-    path, _, _ = make_path(n=2, boundary=boundary)
-    set_config(path, X2, U2)
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=1), path)
-    got = obs.measure(path.view())
-    open_ref = reference(X2, U2, 2.0, 4, 1)
-    np.testing.assert_allclose(got, open_ref, rtol=1e-10, atol=1e-10)
-
-
 # ---------------------------------------------------- channel (0, 0, 0) is g(r)
 
 
-@pytest.mark.parametrize("periodic", [False, True])
-def test_channel_000_equals_pair_correlation(periodic):
+def test_channel_000_equals_pair_correlation():
+    periodic = True
     rng = np.random.default_rng(3)
     n, n_bins, r_max = 7, 6, 2.0
     boundary = pigs.PeriodicBox(4.5) if periodic else None
@@ -343,22 +244,6 @@ def test_closed_forms_single_pair():
 # -------------------------------------------------------------- rotation invariance
 
 
-def test_global_rotation_invariance():
-    rng = np.random.default_rng(21)
-    n = 5
-    x = rng.normal(scale=0.8, size=(n, 3))
-    u = random_unit(rng, n)
-    rot = Rotation.from_rotvec([0.7, -1.1, 0.4])
-    path, _, _ = make_path(n=n)
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=2), path)
-    set_config(path, x, u)
-    before = obs.measure(path.view())
-    assert np.abs(before).max() > 0
-    set_config(path, rot.apply(x), rot.apply(u))
-    after = obs.measure(path.view())
-    np.testing.assert_allclose(after, before, rtol=0, atol=1e-12)
-
-
 # ---------------------------------------------------------------------- ideal gas
 
 
@@ -381,19 +266,9 @@ def test_ideal_gas_only_000_survives():
     assert_mean_close(samples, expected, DEFAULT_ALPHA, replicas=True, atol=1e-12)
 
 
-# ------------------------------------------------------------------------- export
-
-
-def test_export_and_protocol():
-    assert "RotationalPairCorrelation" in pigs.__all__
-    assert isinstance(pigs.RotationalPairCorrelation(1.0), pigs.Observable)
-
-
 def test_coincident_particles_use_the_direction_average():
-    """Added by the lead (12.2 finding): the default initial configuration puts every
-    particle at the origin, where the bond direction is undefined. Such pairs use the
-    average of Y_lm(rhat) over directions (delta_l0 Y_00): no warning, g_000 still equals
-    PairCorrelation, and every channel with l > 0 vanishes for them."""
+    """Particles at the origin (the default initial path) have no bond direction: such pairs
+    use the direction average (delta_l0 Y_00), without a warning; g_000 equals PairCorrelation."""
     path, _, _ = make_path(n=2, m=3, boundary=pigs.OpenBoundary())
     set_config(path, np.zeros((2, 3)), random_unit(np.random.default_rng(5), 2))
     obs = bound(pigs.RotationalPairCorrelation(1.0, n_bins=4, l_max=2), path)

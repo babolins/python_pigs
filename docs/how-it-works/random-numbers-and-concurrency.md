@@ -4,8 +4,8 @@
 
 `pigs` does not implement a random number generator. A `Simulation` accepts any
 `numpy.random.Generator`, on any NumPy bit generator (PCG64, PCG64DXSM, Philox, SFC64,
-MT19937 or a third-party one). Numba supports `Generator` objects in nopython mode, so the
-compiled kernels draw directly from your bit generator's stream.
+MT19937 or a third-party one). The C++ engine draws directly from your bit generator's
+stream, through its C interface.
 
 The `rng` argument of `Simulation` goes through `pigs.as_generator`, which takes a
 `Generator` (used as it is, not copied), a `BitGenerator` (wrapped), an integer seed or
@@ -35,11 +35,9 @@ The per-replica results are combined with `pigs.analysis.combine_replicas`.
 
 - Every acceptance test draws `rng.random()`, which is in $[0,1)$, and compares in log space,
   `log(u) < log_A`. This avoids both $\ln 0$ and the overflow of an exponential.
-- Inside Numba `rng.integers` allocates on the heap on every call, so the kernels draw
-  indices from `rng.random()` instead (`pigs.moves.base.random_index`).
-- Inside Numba the normal and other distributions are Numba's own implementations, driven
-  by your bit stream. A seed is therefore reproducible for a given Numba version, but its
-  draws can differ from those of pure-NumPy calls with the same seed.
+- Particle and slice indices are drawn as `min(int(rng.random() * n), n - 1)`, which does not
+  allocate.
+- Normal variates come from NumPy's own implementation, driven by your bit stream.
 
 ## Reproducibility and restarts
 
@@ -55,9 +53,9 @@ The library is single-threaded *per simulation* and safe for many simulations pe
 or many processes.
 
 - **A `Simulation` owns its generator.** Two simulations must not share one, whatever the
-  threads: NumPy's own lock is bypassed inside Numba, so there is no protection, and the
-  draws would interleave unpredictably. A simulation registers the bit generator it uses, and
-  a second live simulation that is built on the same bit generator emits a `UserWarning`.
+  threads: the engine holds the bit generator's lock only while it runs
+  steps, so there is no protection in between, and the draws would interleave
+  unpredictably. A simulation registers the bit generator it uses, and a second live simulation that is built on the same bit generator emits a `UserWarning`.
   The check is by identity, so it detects sharing, not equal seeds; it concerns live
   simulations only, so a generator can be reused once the first simulation has gone.
 - **There is no mutable module-level state.** The rotor tables, caches and statistics all

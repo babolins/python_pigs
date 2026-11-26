@@ -43,6 +43,8 @@ public:
     static constexpr int transform_size = D;
 
     const Boundary& boundary() const noexcept { return boundary_; }
+    std::size_t n_levels() const noexcept { return levels_; }
+    std::size_t n_particles() const noexcept { return levels_ ? sigma_.size() / levels_ : 0; }
 
     // port of pigs/dof/translation.py: sample_near
     void sample_near(const double* old, double sigma, Rng& rng, double* out) const noexcept {

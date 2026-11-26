@@ -25,7 +25,8 @@ ZERO_PATH = (np.zeros((1, 1)), np.zeros((1, 0)))
 @cache
 def bisection_setup(levels: int):
     """``(MoveSetup, sampler)`` of ``Bisection("translation", levels)`` on the oscillator
-    above. Start a test from ``reset_path(setup, ..., trial_params=..., potential_params=...)``:
+    above, on the C++ engine. Start a test from
+    ``reset_path(setup, ..., trial_params=..., potential_params=...)``:
     ``GaussianTrial(alpha).params`` and ``HarmonicTrap(k).params``. With ``k = 0`` and
     ``alpha = 0`` the particle is free and the trial ratio is exactly 1."""
     system = pigs.System(1, translation=pigs.Translation(1, LAM))

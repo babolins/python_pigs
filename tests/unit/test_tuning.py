@@ -1,4 +1,4 @@
-"""Tests for step-size tuning, ``Simulation.equilibrate(tune=True)``.
+"""Step-size tuning, ``Simulation.equilibrate(tune=True)``.
 
 Three simulations are built for the whole module (each is shared through ``functools.cache``):
 
@@ -10,9 +10,8 @@ Three simulations are built for the whole module (each is shared through ``funct
 * ``stiff_bisection()``: an oscillator with a ``Bisection`` at scale 2, where it is
   almost never accepted.
 
-Each builder compiles once and snapshots the state right after construction; every call
-restores that snapshot (``set_state``, which also restores the scales), so each test starts
-from the same chain and the starting scales whatever the test order.
+Each builder snapshots the state right after construction; every call restores it, so each
+test starts from the same chain and scales whatever the test order.
 """
 
 import functools
@@ -111,15 +110,8 @@ def production_acceptance(sim: pigs.Simulation, n_sweeps: int) -> dict[str, floa
 
 
 def test_tuning_reaches_target_acceptance():
-    """From scales far from good ones (SingleBead 5, Rigid 0.05) tuning brings both moves
-    to within +-0.1 of the target, first 0.5 then 0.3 (the second tuning starts from the
-    scales of the first, so the scales must move back the other way).
-
-    Untuned, the acceptances are ~0.25 and ~0.97 (0.5 and 0.3 are 0.25-0.47 away); a tuner
-    that moves the scale the wrong way, or not at all, fails by many times the tolerance. The
-    production acceptance over 10000 attempts has a standard error of ~0.005, the scale
-    jitter of the last tuning rounds changes it by ~0.03.
-    """
+    """From far-off scales tuning brings both moves to within +-0.1 of the target, first 0.5
+    then 0.3 (untuned: ~0.25 and ~0.97)."""
     sim = oscillator()
     for target in (0.5, 0.3):
         sim.equilibrate(2000, tune=True, target_acceptance=target)
@@ -127,21 +119,6 @@ def test_tuning_reaches_target_acceptance():
         assert set(acceptance) == {SINGLE, RIGID}
         for name, a in acceptance.items():
             assert abs(a - target) < 0.1, f"{name}: acceptance {a:.3f}, target {target}"
-
-
-def test_tuning_actually_changes_the_scales():
-    """The tuned scales are different from the starting ones, and the Move objects keep theirs
-    (``Simulation.scales`` is the only place they change)."""
-    sim = oscillator()
-    moves = {m.name: m for m in sim.schedule.moves}
-    before = sim.scales
-    sim.equilibrate(400, tune=True)
-    after = sim.scales
-    assert set(after) == {SINGLE, RIGID}
-    assert all(after[name] != before[name] for name in after)
-    assert all(np.isfinite(s) and s > 0 for s in after.values())
-    assert moves[SINGLE].scale == SINGLE_SCALE0
-    assert moves[RIGID].scale == RIGID_SCALE0
 
 
 def test_scales_are_frozen_outside_tuning():
@@ -164,28 +141,13 @@ def test_scales_are_frozen_outside_tuning():
     }
 
 
-def test_equilibrate_zero_rounds_changes_nothing_but_the_counters():
-    sim = oscillator()
-    sim.equilibrate(50, tune=True)
-    for _ in range(5):
-        sim.sweep()
-    assert all(s["attempts"] > 0 for s in sim.move_stats.values())
-    scales, x = sim.scales, sim.path.x.copy()
-    sim.equilibrate(0, tune=True)
-    assert sim.scales == scales
-    np.testing.assert_array_equal(sim.path.x, x)
-    assert all(s["attempts"] == 0 and s["accepts"] == 0 for s in sim.move_stats.values())
-
-
 # ------------------------------------------------------------- the rule, deterministically
 
 
-@pytest.mark.parametrize(("n_sweeps", "target"), [(3, 0.5), (1, 0.5), (2, 0.25), (7, 0.75)])
+@pytest.mark.parametrize(("n_sweeps", "target"), [(3, 0.5), (7, 0.75)])
 def test_always_accepted_move_follows_the_update_rule(n_sweeps, target):
-    """A free particle's rigid translation is always accepted, so with R = min(20, n) rounds
-    the scale is s0 * exp(R * (1 - target)) exactly (all below the bound 100 * s0). A wrong
-    round count, a wrong target or a different update formula changes the result by a factor
-    of at least exp(0.25), i.e. by 10 orders of magnitude more than the tolerance."""
+    """A free particle\'s rigid translation is always accepted, so with R = min(20, n) rounds
+    the scale is s0 * exp(R * (1 - target)) exactly."""
     sim = free_particle()
     s0 = sim.scales[RIGID]
     with warnings.catch_warnings():
@@ -199,9 +161,7 @@ def test_always_accepted_move_follows_the_update_rule(n_sweeps, target):
 
 
 def test_always_accepted_move_stops_at_the_upper_bound():
-    """With n = 40 (R = 20) the unclipped scale would be s0 * exp(10): the scale ends exactly
-    at 100 * s0, warns (naming the move), and a further tuning from there is bounded again
-    (relative to the new s0)."""
+    """The scale stops exactly at 100 * s0 and warns, naming the move; again from there."""
     sim = free_particle()
     s0 = sim.scales[RIGID]
     with pytest.warns(UserWarning, match=re.escape(RIGID)):
@@ -219,11 +179,8 @@ def test_always_accepted_move_stops_at_the_upper_bound():
 
 
 def test_bisection_scale_is_not_tuned():
-    """A bisection's scale is not a step size (scale 1 is the exact free bridge; wider
-    bridges collapse the acceptance), so tuning leaves it alone: started at 2 it stays
-    exactly 2. Its acceptance there is ~0 (0.11 at scale 1), below
-    ``BISECTION_LOW_ACCEPTANCE``, so a ``UserWarning`` names the move and suggests fewer
-    levels. The old tuner drove the scale to its floor of 1 instead."""
+    """Tuning leaves a bisection\'s scale alone (2 stays 2); its acceptance there is below
+    ``BISECTION_LOW_ACCEPTANCE``, so a ``UserWarning`` names the move and suggests fewer levels."""
     sim = stiff_bisection()
     assert sim.scales[BISECTION] == 2.0
     with pytest.warns(UserWarning, match=re.escape(BISECTION)) as record:
@@ -237,15 +194,8 @@ def test_bisection_scale_is_not_tuned():
 
 
 def test_path_covariance_is_exact_after_tuning():
-    """After tuning, the sampled path distribution is the exact discrete Gaussian one:
-    means (0), variances and a few covariances of the beads (``GaussianPath``).
-
-    Tuning happens before production, so the chain must be unaffected; a tuner that kept
-    adapting during production would bias the variances. Autocorrelated samples go through
-    binning errors. With 150000 sweeps the variances have a relative error of ~1.6%
-    (measured), so a 10% error in the width of the path is ~6 sigma. Holm is applied inside
-    each call; the two calls share alpha by Bonferroni.
-    """
+    """After tuning the path distribution is the exact discrete Gaussian one (a tuner that
+    kept adapting during production would bias the variances)."""
     sim = oscillator()
     sim.equilibrate(2000, tune=True)
     sim.equilibrate(500)

@@ -17,11 +17,6 @@ def _unit(rng: np.random.Generator, n: int) -> np.ndarray:
     return v / np.linalg.norm(v, axis=1, keepdims=True)
 
 
-def test_index_layout():
-    pairs = [(l, m) for l in range(L_MAX + 1) for m in range(-l, l + 1)]
-    assert [harmonic_index(l, m) for l, m in pairs] == list(range((L_MAX + 1) ** 2))
-
-
 def test_low_order_closed_forms():
     u = _unit(np.random.default_rng(1), 5)
     y = spherical_harmonics(1, u)

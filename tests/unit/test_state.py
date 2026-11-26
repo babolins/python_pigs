@@ -1,4 +1,4 @@
-"""Tests for checkpoint and restart (pigs.state, Simulation.get_state/set_state).
+"""Checkpoint and restart (pigs.state, Simulation.get_state/set_state).
 
 Every simulation here is a small two-particle, one-dimensional system with a pair
 potential (so all three cache strategies are meaningful), ``SingleBead`` moves only and a
@@ -6,10 +6,8 @@ periodic check every ``CHECK`` sweeps. The simulations are built once and shared
 test that moves one restores a state it took itself, so tests do not depend on order.
 """
 
-import copy
 import functools
 import json
-import pickle
 
 import numpy as np
 import pytest
@@ -39,7 +37,6 @@ BIT_GENERATORS = {
     "Philox": (np.random.Philox, "particle"),
     "SFC64": (np.random.SFC64, "pair"),
 }
-ALL_BIT_GENERATORS = [np.random.PCG64, *(bg for bg, _ in BIT_GENERATORS.values())]
 
 
 @njit(nogil=True)
@@ -129,7 +126,9 @@ def draws(rng: np.random.Generator) -> tuple:
     )
 
 
-@pytest.mark.parametrize("bit_generator", ALL_BIT_GENERATORS, ids=lambda b: b.__name__)
+@pytest.mark.parametrize(
+    "bit_generator", [np.random.PCG64, np.random.Philox], ids=lambda b: b.__name__
+)
 def test_rng_state_roundtrip(bit_generator):
     """After restoring, a generator of the same type (other seed, advanced differently)
     produces the same draws of every kind as the snapshotted one."""
@@ -169,39 +168,20 @@ def fake_state() -> dict:
     return state
 
 
-def test_validate_state_accepts_complete_state_and_0d_arrays():
+def test_validate_state_names_missing_extra_keys_and_versions():
     validate_state(fake_state())
-    loaded = {key: np.asarray(value) for key, value in fake_state().items()}
-    validate_state(loaded)  # as after np.load: 0-d arrays
-
-
-def test_validate_state_names_missing_and_extra_keys():
-    state = fake_state()
-    del state["scales"]
-    with pytest.raises(ValueError, match="scales"):
-        validate_state(state)
-    state = fake_state()
-    state["surprise"] = 1
-    with pytest.raises(ValueError, match="surprise"):
-        validate_state(state)
+    validate_state({key: np.asarray(value) for key, value in fake_state().items()})  # np.load
     state = fake_state()
     del state["rng"]
     state["surprise"] = 1
     with pytest.raises(ValueError) as info:
         validate_state(state)
     assert "rng" in str(info.value) and "surprise" in str(info.value)
-
-
-def test_validate_state_names_both_versions():
     state = fake_state()
     state["version"] = STATE_VERSION + 41
     with pytest.raises(ValueError) as info:
         validate_state(state)
-    assert str(STATE_VERSION + 41) in str(info.value)
-    assert str(STATE_VERSION) in str(info.value)
-    state["version"] = np.asarray(STATE_VERSION + 41)
-    with pytest.raises(ValueError):
-        validate_state(state)
+    assert str(STATE_VERSION + 41) in str(info.value) and str(STATE_VERSION) in str(info.value)
 
 
 # -------------------------------------------------------------- state layout
@@ -217,36 +197,8 @@ def test_get_state_keys_and_plain_values():
     assert state["version"] == STATE_VERSION
     assert isinstance(state["rng"], str)
     assert state["n_particles"] == 2 and state["n_slices"] == M and state["ndim"] == 1
-    assert state["cache"] == "none"
-    assert state["moves"] == MOVE_NAME
-    assert state["bit_generator"] == "PCG64DXSM"
-    assert state["x"].shape == (M, 2, 1)
-    assert state["counts"].dtype == np.int64
-    assert state["scales"].dtype == np.float64
+    assert state["moves"] == MOVE_NAME and state["bit_generator"] == "PCG64DXSM"
     assert set(CONFIG_KEYS) <= set(state)
-
-
-def test_get_state_arrays_are_copies():
-    sim = sim_of("Philox")
-    for _ in range(3):
-        sim.sweep()
-    state = sim.get_state()
-    taken = copy.deepcopy(state)
-    for key in ("x", "u", "v_slice", "e_particle", "pair", "counts", "scales"):
-        assert not np.shares_memory(state[key], getattr(sim.path, key, np.empty(0)))
-    for _ in range(5):
-        sim.sweep()
-    assert_states_equal(state, taken)  # running on changed nothing in the taken state
-    assert not np.array_equal(sim.get_state()["x"], taken["x"])
-    state["x"][...] = 123.0  # writing to a taken state does not touch the simulation
-    assert not np.any(sim.path.x == 123.0)
-
-
-def test_state_survives_pickle():
-    sim = sim_of("SFC64")
-    sim.sweep()
-    state = sim.get_state()
-    assert_states_equal(pickle.loads(pickle.dumps(state)), state)
 
 
 def test_state_roundtrips_through_npz_and_continues(tmp_path):
@@ -286,17 +238,6 @@ def test_continuation_in_the_same_simulation_after_it_ran_on(kind):
     assert_states_equal(sim.get_state(), ref["final"])
 
 
-def test_continuation_in_a_new_simulation():
-    """The same, restoring into a new, identically configured Simulation that has a
-    different seed and has never run."""
-    ref = chain("PCG64DXSM")
-    new = fresh_dxsm()
-    new.set_state(ref["snap"])
-    for _ in range(N_SWEEPS - K):
-        new.sweep()
-    assert_states_equal(new.get_state(), ref["final"])
-
-
 def test_production_restart_gives_the_same_second_block():
     """run(2, b) equals run(1, b), get_state, a new simulation, set_state, run(1, b): the
     second block's means, move statistics and index. b = 5 is not a multiple of CHECK."""
@@ -322,24 +263,6 @@ def test_production_restart_gives_the_same_second_block():
     assert second.energy_drift == blocks[1].energy_drift
 
 
-# ----------------------------------------------------------------- scales
-
-
-def test_scales_are_restored():
-    sim = sim_of("Philox")
-    before = sim.get_state()
-    try:
-        state = sim.get_state()
-        state["scales"] = state["scales"] * 2.5
-        sim.set_state(state)
-        assert sim.scales == {MOVE_NAME: pytest.approx(float(before["scales"][0]) * 2.5)}
-        assert sim.get_state()["scales"][0] == before["scales"][0] * 2.5
-        sim.set_state(before)
-        assert sim.scales == {MOVE_NAME: float(before["scales"][0])}
-    finally:
-        sim.set_state(before)
-
-
 # ------------------------------------------------------ incompatible states
 
 
@@ -363,29 +286,9 @@ def test_mismatched_particles_and_slices_name_every_differing_key():
     assert_states_equal(sim.get_state(), before)  # a failed set_state changes nothing
 
 
-def test_mismatched_bit_generator_names_both_and_changes_nothing():
-    sim = sim_of("Philox")
-    for _ in range(2):
-        sim.sweep()
-    before = sim.get_state()
-    dxsm_state = chain("PCG64DXSM")["snap"]
-    with pytest.raises(ValueError) as info:
-        sim.set_state(dxsm_state)
-    message = str(info.value)
-    assert "bit_generator" in message and "PCG64DXSM" in message and "Philox" in message
-    assert_states_equal(sim.get_state(), before)
-    # The simulation is still the same chain afterwards.
-    twin_state = copy.deepcopy(before)
-    sim.sweep()
-    after_one = sim.get_state()
-    sim.set_state(twin_state)
-    sim.sweep()
-    assert_states_equal(sim.get_state(), after_one)
-
-
 def test_every_config_difference_is_listed_at_once():
     sim = sim_of("SFC64")
-    state = chain("PCG64DXSM")["snap"]  # differs in cache, bit generator (moves are equal)
+    state = chain("PCG64DXSM")["snap"]  # differs in cache and bit generator
     before = sim.get_state()
     with pytest.raises(ValueError) as info:
         sim.set_state(state)

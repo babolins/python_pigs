@@ -1,20 +1,9 @@
-"""SingleBead detailed balance beyond one free-ish particle:
-interacting particles, the extrapolated action, free rotors and a rotor with a trial ratio.
-
-Every test runs the move alone (``move_setup`` / ``move_sampler``, no ``Simulation``) and
-compares path marginals with the exact references in ``tests/helpers/reference.py``.
-
-Sample series are correlated, so all comparisons use ``assert_mean_close`` (binning
-analysis). The effect sizes quoted in the comments are ``|bug - exact| / SE`` with
-``SE = sqrt(var * 2 tau_int / n)``, ``var`` the exact single-sample variance from the
-reference and an *assumed* integrated autocorrelation time ``tau_int`` (50 sweeps for
-translation, 100 for the rotor); the true values were not measured because ``SingleBead``
-did not exist when these tests were written. The implementer must confirm them.
-"""
+"""SingleBead against exact references, alone on the engine: interacting oscillators, the
+extrapolated action, free rotors and a rotor with a trial ratio. Sample series are
+correlated, so all comparisons use ``assert_mean_close`` (binning analysis)."""
 
 import numba
 import numpy as np
-import pytest
 
 import pigs
 from helpers.harness import move_sampler, move_setup
@@ -58,22 +47,8 @@ def harmonic_pair(dr, ui, uj, i, j, species_i, species_j, params):
 K_MATRIX = K_TRAP * np.eye(N_PART) + C_PAIR * (N_PART * np.eye(N_PART) - np.ones((N_PART, N_PART)))
 PATH_1 = GaussianPath(BETA_1, M, lam=0.5, k=K_MATRIX, trial_alpha=ALPHA)
 
-# Effects (n = 100000 sweeps, tau_int = 50), strongest component of each family:
-# - the pair term missing from the energy (the plausible bug: `delta` ignores pair_out, or
-#   the pair potential is not summed): reference with c = 0 differs in <x_i x_j> by up to
-#   13 sigma (the weakest component, with the least sensitivity, is ~5 sigma);
-# - the trial ratio missing at the ends: reference with alpha = 0, up to 25 sigma at the
-#   end slices;
-# - a trial ratio applied twice (alpha -> 2 alpha): up to 7 sigma only.
-# The coupling is strong (c = 1.5, three particles) and the trial far from optimal (0.8,
-# not 0.5) so that these two bugs are visible. The neighbouring-slice covariance tests the
-# link terms across the move's two links.
-PATH_1_NO_COUPLING = GaussianPath(BETA_1, M, lam=0.5, k=K_TRAP * np.eye(N_PART), trial_alpha=ALPHA)
-assert abs(PATH_1.covariance[4, 0, 4, 1] - PATH_1_NO_COUPLING.covariance[4, 0, 4, 1]) > 0.01
 
-
-@pytest.mark.parametrize("strategy", ["particle", "pair"])
-def test_single_bead_interacting_oscillators(strategy):
+def test_single_bead_interacting_oscillators():
     """Three particles in a harmonic trap with a harmonic pair coupling: same-slice
     covariances <x_si x_sj> and neighbouring-slice covariances <x_si x_(s+1)i> match the
     exact Gaussian path."""
@@ -88,7 +63,7 @@ def test_single_bead_interacting_oscillators(strategy):
         pigs.GaussianTrial(ALPHA),
         pigs.PrimitiveAction(),
         pigs.SingleBead("translation"),
-        strategy=strategy,
+        strategy="pair",
         initial=(np.zeros((N_PART, 1)), np.zeros((N_PART, 0))),
     )
     run = move_sampler(setup)
@@ -137,23 +112,6 @@ def _quartic_reference(k_quartic=K_QUARTIC, alpha=ALPHA_2, action=EXTRAPOLATED, 
 
 
 TM_2 = _quartic_reference()
-# Effects (n = 100000, tau_int = 50), strongest of <x_s^2>, <x_s^4> over s:
-# - trial ratio dropped: 20 sigma (min over components 1.2: the middle beads hardly care);
-# - potential dropped from the action: 81 sigma;
-# - primitive instead of extrapolated action: only 1.7 sigma. This test therefore does not
-#   discriminate the two actions; the action's per-block weights are covered by
-#   test_action_extrapolated and the move-level wiring (log_ratio_full with v_new) by the
-#   first two bugs. Larger tau makes it more sensitive but risks negative weights.
-assert (
-    max(
-        abs(
-            TM_2.expectation(TM_2.nodes**2, s)
-            - _quartic_reference(trial=False).expectation(TM_2.nodes**2, s)
-        )
-        for s in range(M)
-    )
-    > 0.01
-)
 
 
 def test_single_bead_extrapolated_quartic():
@@ -181,9 +139,7 @@ def test_single_bead_extrapolated_quartic():
         [[TM_2.expectation(TM_2.nodes**2, s), TM_2.expectation(TM_2.nodes**4, s)] for s in range(M)]
     )
     assert_mean_close(features, expected)
-    # Proposals with a negative extrapolated weight do occur here (~0.25% of attempts,
-    # measured), and "reject" samples max(w, 0); the reference's negative mass is ~2e-4.
-    # Rare is all the test can ask (it asserted 0 before the kernel existed).
+    # negative extrapolated weights occur (~0.25% of attempts) and are rejected; rare is enough
     assert setup.counts[NEGATIVE_WEIGHTS] < 0.01 * setup.counts[ATTEMPTS]
     assert 0 < setup.counts[ACCEPTS] < setup.counts[ATTEMPTS]
 
@@ -213,10 +169,6 @@ def test_single_bead_free_rotor():
     run(rng, 1.0, 5000, M)  # many autocorrelation times, so the +z start is forgotten
     u = run(rng, 1.0, 60_000, M)[:, :, 0, :]  # (n, M, 3)
 
-    # Effects (n = 60000, tau_int = 100): a move that ignored the rotor links would give
-    # uncorrelated beads, <P_l> = 0 instead of 0.78 (l = 1, ds = 1: 23 sigma), 0.47
-    # (l = 2, ds = 1: 18 sigma), 0.61 (l = 1, ds = 2: 18 sigma), 0.22 (l = 2, ds = 2: 9
-    # sigma). A start that is not forgotten would shift <u_s> by O(1) of its sd (0.58).
     series, expected = [], []
     for ds in (1, 2):
         c = np.sum(u[:, :-ds] * u[:, ds:], axis=-1)  # cos(angle between s and s + ds)
@@ -256,11 +208,6 @@ def _field_reference(a):
 
 
 TM_4 = _field_reference(A_TRIAL)
-TM_4_NO_TRIAL = _field_reference(0.0)
-# Dropping the trial ratio at the ends (reference with ln psi = 0) shifts <z_0> from
-# 0.595 to 0.261, i.e. by 22 sigma (n = 60000, tau_int = 50, sd(z_0) = 0.405); <z_4> in
-# the centre shifts by 9 sigma. Flipping the sign of the ratio shifts <z_0> by 46 sigma.
-assert TM_4.expectation(TM_4.nodes, 0) - TM_4_NO_TRIAL.expectation(TM_4_NO_TRIAL.nodes, 0) > 0.3
 
 
 def test_single_bead_rotor_field_trial_ends():

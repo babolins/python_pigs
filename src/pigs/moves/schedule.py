@@ -1,20 +1,20 @@
-"""Move schedule and the compiled sweep dispatcher.
+"""Move schedule.
 
-The whole sweep (move selection plus every move) runs in one Numba call; Python is
-entered only once per sweep. Dispatch is a generated ``if/elif`` chain over the compiled
-move kernels, selected by cumulative weight.
+The C++ engine runs the whole sweep (move selection plus every move) in one call. Each step
+draws ``u = rng.random() * total`` (``total`` the sum of the weights) and selects the first
+move ``i`` whose cumulative weight exceeds ``u`` (the last one if none does), then makes one
+attempt of it with ``scales[i]`` and the counter row ``counts[i]``.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
-from numba import njit
 
-from pigs.moves.base import Move, MoveContext, MoveStats, counter_width
+from pigs.moves.base import Move, MoveStats, counter_width
 from pigs.moves.bisection import Bisection
 from pigs.moves.rigid import RigidMove
 
@@ -122,66 +122,6 @@ class MoveSchedule:
         counts = np.zeros((len(self.moves), width), dtype=np.int64)
         stats = tuple(MoveStats(m.name, m.n_stages, counts[i]) for i, m in enumerate(self.moves))
         return counts, stats
-
-    def build_runner(self, contexts: dict[str, MoveContext]) -> Callable:
-        """Compile ``run_steps(state, scratch, rng, scales, n_steps, counts) -> None``,
-        which makes ``n_steps`` move attempts (a sweep is ``steps_per_sweep`` of them).
-
-        ``contexts`` maps a DOF name to its :class:`MoveContext`; each move's kernel is
-        built with ``move.build_kernel(contexts[move.dof])``. Each of the ``n_steps``
-        steps draws ``rng.random()``, selects move ``i`` with probability
-        ``weights[i] / sum(weights)`` and calls its kernel as
-        ``kernel(state, scratch, rng, scales[i], counts[i])``. ``scales`` is a float64
-        array and ``counts`` the array from :meth:`new_stats`, both in move order.
-        """
-        kernels = [m.build_kernel(contexts[m.dof]) for m in self.moves]
-        dispatch = _dispatch_chain(kernels)
-        cumulative = np.cumsum(self.weights)
-        total = float(cumulative[-1])
-        n_moves = len(kernels)
-
-        # Inline: see _dispatch_chain.
-        @njit(nogil=True, inline="always")
-        def run_steps(
-            state: Any, scratch: Any, rng: Any, scales: Any, n_steps: int, counts: Any
-        ) -> None:
-            for _ in range(n_steps):
-                u = rng.random() * total
-                i = 0
-                while i < n_moves - 1 and not u < cumulative[i]:
-                    i += 1
-                dispatch(i, state, scratch, rng, scales, counts)
-
-        return run_steps
-
-
-def _dispatch_chain(kernels: list[Callable]) -> Callable:
-    """Compiled ``dispatch(i, state, scratch, rng, scales, counts)`` calling kernel ``i``."""
-    # ``inline="always"`` on the chain, the kernels and ``run_steps``: a call between compiled
-    # functions costs an atomic incref/decref on each of ~25 array arguments per move attempt;
-    # inlined, they compile into one function (single-bead attempt 280 -> 178 ns).
-    first = kernels[0]
-    chain: Callable
-
-    @njit(nogil=True, inline="always")
-    def d0(i: int, state: Any, scratch: Any, rng: Any, scales: Any, counts: Any) -> None:
-        first(state, scratch, rng, scales[0], counts[0])
-
-    chain = d0
-    for k in range(1, len(kernels)):
-        chain = _extend_chain(chain, kernels[k], k)
-    return chain
-
-
-def _extend_chain(previous: Callable, kernel: Callable, k: int) -> Callable:
-    @njit(nogil=True, inline="always")
-    def dispatch(i: int, state: Any, scratch: Any, rng: Any, scales: Any, counts: Any) -> None:
-        if i == k:
-            kernel(state, scratch, rng, scales[k], counts[k])
-        else:
-            previous(i, state, scratch, rng, scales, counts)
-
-    return dispatch
 
 
 def default_schedule(system: System, grid: TimeGrid) -> MoveSchedule:

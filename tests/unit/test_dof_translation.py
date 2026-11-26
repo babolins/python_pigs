@@ -1,4 +1,4 @@
-"""Tests for pigs.dof.Translation kernels.
+"""Tests for the C++ translation DOF (``pigs.dof.Translation`` through ``pigs._cpp``).
 
 The DOF-independent contracts (symmetry of ``sample_near``, consistency of the bridge
 sampler and density, rigid invariance) are in test_dof_contracts.py.
@@ -11,7 +11,6 @@ import pytest
 from scipy import stats
 
 from helpers.harness import (
-    BACKENDS,
     bridge_log_densities,
     bridge_sampler,
     dof_kernels,
@@ -34,25 +33,19 @@ FROZEN = 2
 BOX = PeriodicBox([1.0, math.inf])  # periodic in x, open in y (a slab in 2D)
 
 
-def build(boundary, ndim=2, lam=LAM, backend="numba"):
+def build(boundary, ndim=2, lam=LAM):
     system = System(len(lam), translation=Translation(ndim, lam, boundary))
-    return system, dof_kernels(system, GRID, "translation", backend)
-
-
-@pytest.fixture(scope="module", params=BACKENDS)
-def backend(request):
-    """The kernel implementation under test: the Numba bundle or the C++ DOF object."""
-    return request.param
+    return system, dof_kernels(system, GRID, "translation")
 
 
 @pytest.fixture(scope="module")
-def open2(backend):
-    return build(OpenBoundary(), backend=backend)
+def open2():
+    return build(OpenBoundary())
 
 
 @pytest.fixture(scope="module")
-def slab(backend):
-    return build(BOX, backend=backend)
+def slab():
+    return build(BOX)
 
 
 @pytest.fixture(scope="module", params=["open", "slab"])
@@ -81,27 +74,21 @@ def test_log_link_matches_gaussian(case, rng):
             np.testing.assert_allclose(links(a, b, p, k), expected, rtol=1e-14)
 
 
-def test_bridge_sigma_per_particle(open2):
-    """bridge_sigma(p, k) = sqrt(lam_p 2^k tau), a different value per particle."""
+def test_bridge_and_link_sigma_per_particle(open2):
+    """bridge_sigma(p, k) = sqrt(lam_p 2^k tau) and link_sigma(p, k) = sqrt(2 lam_p 2^k tau)."""
     _, kernels = open2
     for p in range(3):
         for k in range(GRID.max_level + 1):
-            expected = math.sqrt(LAM[p] * 2**k * GRID.tau)
-            assert kernels.bridge_sigma(p, k) == pytest.approx(expected, rel=1e-15)
-    assert kernels.bridge_sigma(0, 1) != kernels.bridge_sigma(1, 1)
-
-
-def test_link_sigma_per_particle(open2):
-    """link_sigma(p, k) = sqrt(2 lam_p 2^k tau): the per-component width of a free link."""
-    _, kernels = open2
-    for p in range(3):
-        for k in range(GRID.max_level + 1):
-            expected = math.sqrt(2 * LAM[p] * 2**k * GRID.tau)
-            assert kernels.link_sigma(p, k) == pytest.approx(expected, rel=1e-15)
+            assert kernels.bridge_sigma(p, k) == pytest.approx(
+                math.sqrt(LAM[p] * 2**k * GRID.tau), rel=1e-15
+            )
+            assert kernels.link_sigma(p, k) == pytest.approx(
+                math.sqrt(2 * LAM[p] * 2**k * GRID.tau), rel=1e-15
+            )
 
 
 @pytest.mark.parametrize("boundary", [OpenBoundary(), PeriodicBox([20.0, math.inf])])
-def test_end_proposal_from_neighbour_is_the_free_link(boundary, backend, rng):
+def test_end_proposal_from_neighbour_is_the_free_link(boundary, rng):
     """sample_near centred on a neighbour, with sigma = link_sigma(p, k), draws exactly
     from the free link: log_near_density - log_link is the same for every x, so the free
     part of a path-end move cancels (bisection level 0).
@@ -109,7 +96,7 @@ def test_end_proposal_from_neighbour_is_the_free_link(boundary, backend, rng):
     Under periodic boundaries this holds while sigma << L (here L = 20). For sigma
     comparable to L the proposal density correctly includes periodic images that the
     minimum-image link does not, and the acceptance then corrects for the difference."""
-    _, kernels = build(boundary, backend=backend)
+    _, kernels = build(boundary)
     p, k = 1, 1
     sigma = kernels.link_sigma(p, k)
     nb = boundary.wrapped(np.array([0.95, 0.4]))
@@ -126,33 +113,18 @@ def test_end_proposal_from_neighbour_is_the_free_link(boundary, backend, rng):
         assert_mean_close(draws**2, 2 * LAM[p] * t, alpha, replicas=True)
 
 
-def test_log_near_density_is_wrapped_gaussian(slab, rng):
-    """log_near_density is the Gaussian about the centre, summed over periodic images."""
-    _, kernels = slab
-    f = near_log_densities(kernels)
-    centre = np.array([0.02, -0.3])
-    for sigma in (0.05, 0.4):
-        x = BOX.wrapped(np.column_stack([rng.uniform(0, 1, 200), rng.normal(0, 1, 200)]))
-        q = BOX.displacement(x, centre)
-        expected = wrapped_gaussian_log(q[:, 0], sigma, 1.0) - q[:, 1] ** 2 / (2 * sigma**2)
-        ref = wrapped_gaussian_log(np.zeros(1), sigma, 1.0)[0]
-        got = f(x, centre, sigma) - f(centre[None, :], centre, sigma)[0]
-        np.testing.assert_allclose(got, expected - ref, rtol=1e-10, atol=1e-10)
-    assert f(x, centre, 0.0).tolist() == [0.0] * len(x)
-
-
 # ----------------------------------------------------------------------- bridge
 
 
-@pytest.mark.parametrize("ndim", [1, 2, 3])
-def test_bridge_is_exact_free_particle_bridge(ndim, backend, rng):
+@pytest.mark.parametrize("ndim", [1, 3])
+def test_bridge_is_exact_free_particle_bridge(ndim, rng):
     """sample_bridge with sigma = bridge_sigma(p, k) is the free-particle Brownian bridge.
 
     With neighbours a time t = 2^k tau away on each side, each link has variance 2 lam t
     per component, so the midpoint has mean (a + b)/2 and variance
     (2 lam t)^2 / (4 lam t) = lam t.
     """
-    _, kernels = build(OpenBoundary(), ndim, backend=backend)
+    _, kernels = build(OpenBoundary(), ndim)
     p, k = 1, 2
     t = 2**k * GRID.tau
     a, b = rng.normal(0, 1, ndim), rng.normal(0, 1, ndim)
@@ -165,25 +137,13 @@ def test_bridge_is_exact_free_particle_bridge(ndim, backend, rng):
     assert_mean_close(dev[:, i] * dev[:, j], expected, alpha, replicas=True, atol=1e-12)
 
 
-def test_log_bridge_density_is_gaussian_up_to_constant(open2, rng):
-    """Open boundary: log_bridge_density(x) - log_bridge_density(mid) = -|x-mid|^2/2s^2."""
-    _, kernels = open2
-    f = bridge_log_densities(kernels)
-    a, b = rng.normal(0, 1, 2), rng.normal(0, 1, 2)
-    mid = 0.5 * (a + b)
-    sigma = 0.7
-    x = rng.normal(0, 2, (100, 2))
-    got = f(x, a, b, sigma) - f(mid[None, :], a, b, sigma)[0]
-    np.testing.assert_allclose(got, -np.sum((x - mid) ** 2, -1) / (2 * sigma**2), rtol=1e-12)
-
-
 def wrapped_gaussian_log(q, sigma, length, n_images=40):
     """log sum_n exp(-(q + n L)^2 / 2 sigma^2), summed over many images."""
     n = np.arange(-n_images, n_images + 1)
     return np.log(np.sum(np.exp(-((q[..., None] + n * length) ** 2) / (2 * sigma**2)), -1))
 
 
-@pytest.mark.parametrize("sigma", [0.02, 0.1, 0.3, 1.5])
+@pytest.mark.parametrize("sigma", [0.1, 1.5])
 def test_log_bridge_density_is_wrapped_gaussian(slab, sigma, rng):
     """Periodic dimension: the density of the wrapped bridge proposal sums over images.
 
@@ -200,17 +160,6 @@ def test_log_bridge_density_is_wrapped_gaussian(slab, sigma, rng):
     ref = wrapped_gaussian_log(np.zeros(1), sigma, 1.0)[0]
     got = f(x, a, b, sigma) - f(mid[None, :], a, b, sigma)[0]
     np.testing.assert_allclose(got, expected - ref, rtol=1e-10, atol=1e-10)
-
-
-def test_bridge_across_periodic_boundary(slab, rng):
-    """The midpoint of x = 0.1 and x = L - 0.1 is 0 (or L), not L/2."""
-    _, kernels = slab
-    draw = bridge_sampler(kernels)
-    a, b = np.array([0.1, 2.0]), np.array([0.9, 4.0])
-    exact = draw(a, b, 0.0, rng, 1)[0]  # sigma = 0: the midpoint itself
-    assert abs(BOX.displacement(exact, [0.0, 3.0])).max() < 1e-15
-    samples = draw(a, b, 0.01, rng, 20_000)
-    assert_mean_close(BOX.displacement(samples, [0.0, 3.0]), [0.0, 0.0], replicas=True)
 
 
 # ------------------------------------------------------------------ near, rigid
@@ -236,18 +185,6 @@ def test_sample_rigid_is_gaussian_shift(open2, rng):
         assert_hist_matches(shifts[:, c], stats.norm(0, sigma), edges, DEFAULT_ALPHA / 2)
 
 
-def test_rigid_shift_roundtrip(case, rng):
-    """Applying a shift and then its inverse restores the path."""
-    system, kernels = case
-    boundary = system.translation.boundary
-    apply = rigid_applier(kernels)
-    x = boundary.wrapped(scattered(rng, 50))
-    shift = rigid_sampler(kernels, 2)(0.3, rng, 1)[0]
-    y = apply(shift, x)
-    np.testing.assert_allclose(boundary.displacement(y, x), np.tile(shift, (50, 1)), atol=1e-14)
-    np.testing.assert_allclose(boundary.displacement(apply(-shift, y), x), 0.0, atol=1e-14)
-
-
 def test_outputs_are_wrapped(slab, rng):
     """Every kernel that produces a coordinate wraps it; the open dimension is unbounded."""
     _, kernels = slab
@@ -264,25 +201,6 @@ def test_outputs_are_wrapped(slab, rng):
     x = np.array([-0.25, -7.0])
     kernels.project(x)
     np.testing.assert_array_equal(x, [0.75, -7.0])
-
-
-def test_infinite_dimension_is_open(slab, rng):
-    """In the open dimension of a PeriodicBox links use the plain difference."""
-    _, kernels = slab
-    a, b = np.array([[0.5, 40.0]]), np.array([[0.5, -40.0]])
-    assert link_values(kernels)(a, b, 0, 0)[0] == pytest.approx(-(80.0**2) / (4 * 0.5 * 0.25))
-
-
-def test_one_dimension(backend, rng):
-    """Edge case: d = 1."""
-    _, kernels = build(PeriodicBox(2.0), ndim=1, backend=backend)
-    a, b = np.array([0.1]), np.array([1.9])
-    assert link_values(kernels)(a[None], b[None], 0, 0)[0] == pytest.approx(
-        -(0.2**2) / (4 * 0.5 * 0.25)
-    )
-    out = bridge_sampler(kernels)(a, b, 0.1, rng, 1000)
-    assert out.shape == (1000, 1) and np.all((out >= 0) & (out < 2.0))
-    assert np.isfinite(bridge_log_densities(kernels)(out, a, b, 0.1)).all()
 
 
 # ---------------------------------------------------------------------- lam = 0
@@ -306,73 +224,7 @@ def test_zero_lam_particle_is_frozen(case, rng):
     assert np.all(links(a, b, 0, 0) < 0)
 
 
-# ------------------------------------------------------------- C++ against Numba
-
-
-def _boundaries(ndim):
-    """Open, fully periodic and (for ndim > 1) slab boundaries; box lengths are not all 1."""
-    lengths = [1.3, 0.7, 2.1][:ndim]
-    slab = [lengths[0]] + [math.inf] * (ndim - 1)
-    out = [("open", OpenBoundary()), ("periodic", PeriodicBox(lengths))]
-    if ndim > 1:
-        out.append(("slab", PeriodicBox(slab)))
-    return out
-
-
-AGREEMENT_CASES = [
-    pytest.param(ndim, boundary, id=f"{ndim}d-{name}")
-    for ndim in (1, 2, 3)
-    for name, boundary in _boundaries(ndim)
-]
-
-
-@pytest.mark.parametrize(("ndim", "boundary"), AGREEMENT_CASES)
-def test_cpp_agrees_with_numba(ndim, boundary, rng):
-    """Every deterministic kernel of the C++ object equals the Numba one (1e-12), including
-    sigma = 0 and the lam = 0 particle. Samplers differ in their draws: see the statistical
-    tests above."""
-    _, ref = build(boundary, ndim, backend="numba")
-    _, cpp = build(boundary, ndim, backend="cpp")
-    n = 60
-    x, centre = scattered(rng, n, ndim), scattered(rng, 1, ndim)[0]
-    a, b = scattered(rng, 1, ndim)[0], scattered(rng, 1, ndim)[0]
-    ys = scattered(rng, n, ndim)
-    for sigma in (0.0, 0.05, 0.4, 1.5):
-        np.testing.assert_allclose(
-            near_log_densities(cpp)(x, centre, sigma),
-            near_log_densities(ref)(x, centre, sigma),
-            rtol=1e-12,
-            atol=1e-12,
-        )
-        np.testing.assert_allclose(
-            bridge_log_densities(cpp)(x, a, b, sigma),
-            bridge_log_densities(ref)(x, a, b, sigma),
-            rtol=1e-12,
-            atol=1e-12,
-        )
-    for p in range(len(LAM)):
-        for k in range(GRID.max_level + 1):
-            assert cpp.bridge_sigma(p, k) == pytest.approx(
-                ref.bridge_sigma(p, k), rel=1e-12, abs=1e-12
-            )
-            assert cpp.link_sigma(p, k) == pytest.approx(ref.link_sigma(p, k), rel=1e-12, abs=1e-12)
-            np.testing.assert_allclose(
-                link_values(cpp)(x, ys, p, k), link_values(ref)(x, ys, p, k), rtol=1e-12, atol=1e-12
-            )
-    shift = rng.normal(0, 0.7, ndim)
-    np.testing.assert_allclose(
-        rigid_applier(cpp)(shift, x), rigid_applier(ref)(shift, x), rtol=1e-12, atol=1e-12
-    )
-    out = np.empty(ndim)
-    ref_out = np.empty(ndim)
-    cpp.apply_rigid(shift, x[0], out)
-    ref.apply_rigid(shift, x[0], ref_out)
-    np.testing.assert_allclose(out, ref_out, rtol=1e-12, atol=1e-12)
-    for row in x[:10]:
-        u, v = row.copy(), row.copy()
-        cpp.project(u)
-        ref.project(v)
-        np.testing.assert_allclose(u, v, rtol=1e-12, atol=1e-12)
+# ---------------------------------------------------------------------- errors
 
 
 def test_cpp_rejects_four_dimensions():

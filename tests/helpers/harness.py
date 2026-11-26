@@ -1,17 +1,15 @@
-"""Kernel test harness: exercise compiled kernels without a ``Simulation``.
+"""Test harness: exercise the C++ components and engine without a ``Simulation``.
 
-The harness lets kernels and moves be tested before the driver exists.
-It covers the pieces below, and its tests live with the kernels it serves:
+Everything runs on the C++ core (``pigs._core``); the harness covers:
 
-- compilation bookkeeping for the closure-factory pattern;
+- compilation bookkeeping for the closure-factory pattern (the prototyping path);
 - ``Path`` construction for a ``System`` and ``TimeGrid``;
-- DOF kernel bundles, and compiled loops that run one kernel many times (so statistical
+- C++ DOF objects, and vectorised loops that run one kernel many times (so statistical
   tests do not pay a Python call per draw);
-- energy-cache kernels, consistent with the path;
-- move kernels with action, trial and energy kernels, assembled in ``Simulation.__init__``
-  order, and a compiled sampling loop;
-- compiled schedules (several moves in one sweep), and a fresh path for an existing setup
-  without recompiling;
+- the C++ energy cache, consistent with the path;
+- one move, or a schedule of moves, on a ``pigs._core.Engine`` (``pigs._cpp.build_engine``)
+  behind call shapes that also serve Python oracles of the moves, and sampling loops;
+- a fresh path for an existing setup without rebuilding;
 - a ``Simulation`` built once and restored to its just-built state for each test
   (``SharedSimulation``).
 """
@@ -24,38 +22,22 @@ from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 import numpy as np
-from numba import njit
 from numba.core.dispatcher import Dispatcher
 
+from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.action.base import Action
 from pigs.boundary import OpenBoundary, PeriodicBox
-from pigs.dof import DOFKernels, LinearRotor, Translation
-from pigs.moves.base import (
-    DOF_INDEX,
-    Move,
-    MoveContext,
-    MoveScratch,
-    MoveState,
-    MoveStats,
-    allocate_scratch,
-    counter_width,
-)
+from pigs.dof import LinearRotor, Translation
+from pigs.moves.base import DOF_INDEX, Move, MoveStats, counter_width
 from pigs.moves.schedule import MoveSchedule
 from pigs.path import InitialCondition, Path, TimeGrid
 from pigs.potentials.base import CustomPotential, Potential
-from pigs.potentials.kernels import (
-    CacheStrategy,
-    EnergyCache,
-    EnergyKernels,
-    allocate_cache,
-    make_energy_kernels,
-)
+from pigs.potentials.kernels import CacheStrategy, EnergyCache, allocate_cache
 from pigs.rng import default_rng
 from pigs.simulation import Simulation
 from pigs.state import rng_state
 from pigs.system import System
 from pigs.trial.base import CustomTrial, TrialWavefunction
-from pigs.trial.kernels import make_trial_kernels
 
 
 def signature_count(dispatcher: Dispatcher) -> int:
@@ -129,145 +111,52 @@ def make_path(
 # ------------------------------------------------------------------------ DOF kernels
 
 
-#: Implementations of the DOF kernels: the Numba engine and the C++ core (``pigs._core``).
-BACKENDS = ("numba", "cpp")
-
-
-def dof_kernels(system: System, grid: TimeGrid, dof: str, backend: str = "numba") -> Any:
-    """The kernels of the system's ``dof`` ("translation" or "rotation").
-
-    ``backend="numba"`` gives the :class:`DOFKernels` bundle; ``backend="cpp"`` gives the C++
-    DOF object from ``pigs._cpp.dof_kernels``, which has the same single-call methods plus the
-    vectorised helpers that the factories below return for it.
-    """
+def dof_kernels(system: System, grid: TimeGrid, dof: str) -> Any:
+    """The C++ DOF object (``pigs._cpp.dof_kernels``) of the system's ``dof`` ("translation"
+    or "rotation"): single-call methods plus the vectorised helpers that the factories below
+    return."""
     if dof == "translation":
         d: Any = translation_of(system)
     elif dof == "rotation":
         d = rotation_of(system)
     else:
         raise ValueError(f"unknown DOF {dof!r}")
-    if backend == "numba":
-        return d.build_kernels(grid, system)
-    if backend == "cpp":
-        return importlib.import_module("pigs._cpp").dof_kernels(d, grid, system)
-    raise ValueError(f"unknown backend {backend!r}")
-
-
-def _is_cpp(kernels: Any) -> bool:
-    """Whether ``kernels`` is a C++ DOF object (anything but a Numba :class:`DOFKernels`)."""
-    return not isinstance(kernels, DOFKernels)
+    return importlib.import_module("pigs._cpp").dof_kernels(d, grid, system)
 
 
 def near_sampler(kernels: Any) -> Callable:
     """``draw(olds (n, w), sigma, rng) -> news (n, w)``: one ``sample_near`` per row."""
-    if _is_cpp(kernels):
-        return kernels.draw_near
-    sample_near = kernels.sample_near
-
-    @njit
-    def draw(olds, sigma, rng):
-        out = np.empty_like(olds)
-        for i in range(olds.shape[0]):
-            sample_near(olds[i], sigma, rng, out[i])
-        return out
-
-    return draw
+    return kernels.draw_near
 
 
 def bridge_sampler(kernels: Any) -> Callable:
     """``draw(a, b, sigma, rng, n) -> (n, w)``: ``n`` draws of ``sample_bridge(a, b)``."""
-    if _is_cpp(kernels):
-        return kernels.draw_bridge
-    sample_bridge = kernels.sample_bridge
-
-    @njit
-    def draw(a, b, sigma, rng, n):
-        out = np.empty((n, a.shape[0]))
-        for i in range(n):
-            sample_bridge(a, b, sigma, rng, out[i])
-        return out
-
-    return draw
+    return kernels.draw_bridge
 
 
 def bridge_log_densities(kernels: Any) -> Callable:
     """``f(xs (n, w), a, b, sigma) -> (n,)``: ``log_bridge_density`` of each row."""
-    if _is_cpp(kernels):
-        return kernels.bridge_log_densities
-    log_bridge_density = kernels.log_bridge_density
-
-    @njit
-    def f(xs, a, b, sigma):
-        out = np.empty(xs.shape[0])
-        for i in range(xs.shape[0]):
-            out[i] = log_bridge_density(xs[i], a, b, sigma)
-        return out
-
-    return f
+    return kernels.bridge_log_densities
 
 
 def near_log_densities(kernels: Any) -> Callable:
     """``f(xs (n, w), centre, sigma) -> (n,)``: ``log_near_density`` of each row."""
-    if _is_cpp(kernels):
-        return kernels.near_log_densities
-    log_near_density = kernels.log_near_density
-
-    @njit
-    def f(xs, centre, sigma):
-        out = np.empty(xs.shape[0])
-        for i in range(xs.shape[0]):
-            out[i] = log_near_density(xs[i], centre, sigma)
-        return out
-
-    return f
+    return kernels.near_log_densities
 
 
 def link_values(kernels: Any) -> Callable:
     """``f(a (n, w), b (n, w), p, k) -> (n,)``: ``log_link`` of each pair of rows."""
-    if _is_cpp(kernels):
-        return kernels.link_values
-    log_link = kernels.log_link
-
-    @njit
-    def f(a, b, p, k):
-        out = np.empty(a.shape[0])
-        for i in range(a.shape[0]):
-            out[i] = log_link(a[i], b[i], p, k)
-        return out
-
-    return f
+    return kernels.link_values
 
 
 def rigid_sampler(kernels: Any, size: int) -> Callable:
     """``draw(sigma, rng, n) -> (n, size)``: ``n`` transforms from ``sample_rigid``."""
-    if _is_cpp(kernels):
-        return kernels.draw_rigid
-    sample_rigid = kernels.sample_rigid
-
-    @njit
-    def draw(sigma, rng, n):
-        out = np.empty((n, size))
-        for i in range(n):
-            sample_rigid(sigma, rng, out[i])
-        return out
-
-    return draw
+    return kernels.draw_rigid
 
 
 def rigid_applier(kernels: Any) -> Callable:
     """``f(transform, xs (n, w)) -> (n, w)``: ``apply_rigid`` to every row."""
-    if _is_cpp(kernels):
-        return kernels.apply_rigid_rows
-    apply_rigid = kernels.apply_rigid
-
-    @njit
-    def f(transform, xs):
-        out = np.empty_like(xs)
-        for i in range(xs.shape[0]):
-            apply_rigid(transform, xs[i], out[i])
-        return out
-
-    return f
+    return kernels.apply_rigid_rows
 
 
 # -------------------------------------------------------------------- energy kernels
@@ -277,7 +166,7 @@ class EnergySetup(NamedTuple):
     """Everything an energy-kernel test needs, consistent with each other."""
 
     path: Path
-    kernels: Any  # EnergyKernels or CppEnergyKernels
+    kernels: CppEnergyKernels
     cache: EnergyCache  # filled by ``kernels.recompute``, so it matches ``path``
     species: np.ndarray
     work: np.ndarray  # scratch of length ``d`` for the kernels
@@ -286,13 +175,14 @@ class EnergySetup(NamedTuple):
 
 class CppEnergyKernels:
     """The C++ ``Energy`` cache (``pigs._core.testing.Energy``) behind the call signatures of
-    :class:`EnergyKernels`, so one set of assertions runs on both backends.
+    the old Numba energy kernels (``particle_energy``, ``slice_energy``, ``delta``, ``commit``,
+    ``recompute``).
 
     ``params``, ``cache`` and ``work`` arguments are accepted and ignored: the parameters live
     in the plugins and the cache arrays are shared with the ``Energy`` at :meth:`bind`.
 
-    The binding API (fixed by the tests): ``Energy(plugins: list, strategy: str, v_slice,
-    e_particle, pair)`` with methods ``particle_energy(x_s, u_s, p, xp, up, species, pair_out)``,
+    The binding API: ``Energy(plugins: list, strategy: str, v_slice, e_particle, pair)`` with
+    methods ``particle_energy(x_s, u_s, p, xp, up, species, pair_out)``,
     ``slice_energy(x_s, u_s, species, e_out)``, ``delta(x_s, u_s, s, p, xp, up, species,
     pair_out)``, ``commit(x_s, u_s, s, p, xp, up, species, dv, pair_out)`` and
     ``recompute(x, u, species) -> drift``.
@@ -328,6 +218,20 @@ class CppEnergyKernels:
         return self.energy.recompute(x, u, species)
 
 
+def _boundary_kernels(system: System) -> Any:
+    boundary = system.translation.boundary if system.translation else OpenBoundary()
+    return boundary.build_kernels(max(system.ndim, 1))
+
+
+def _build_plugins(
+    system: System, potential: Potential | CustomPotential, trial: TrialWavefunction | CustomTrial
+) -> tuple[Any, Any]:
+    """``(energy_plugin, trial_plugin)`` of the physics, each built (compiled) once."""
+    plugins = importlib.import_module("pigs._plugins")
+    boundary = _boundary_kernels(system)
+    return plugins.energy_plugin(potential, boundary), plugins.trial_plugin(trial, boundary)
+
+
 def energy_setup(
     system: System,
     grid: TimeGrid,
@@ -335,31 +239,22 @@ def energy_setup(
     strategy: CacheStrategy = "particle",
     *,
     seed: int = 0,
-    kernels: Any = None,
-    backend: str = "numba",
+    kernels: CppEnergyKernels | None = None,
 ) -> EnergySetup:
-    """A random path for ``system`` with the energy kernels of ``potential`` and a cache
-    for ``strategy`` already filled. Call the kernels with ``potential.params``.
-
-    ``backend="cpp"`` gives a :class:`CppEnergyKernels` over the Numba-exported plugin of
-    ``potential`` (same call signatures; ``params`` and ``work`` are ignored).
+    """A random path for ``system`` with the C++ energy cache (:class:`CppEnergyKernels`, over
+    the Numba-exported plugin of ``potential``) for ``strategy``, already filled. Call the
+    kernels with ``potential.params`` (ignored).
 
     Pass ``kernels`` (built for the same potential, boundary and strategy) to reuse their
     compilation across systems that differ only in ``N`` or the seed."""
     path = make_path(system, grid, seed=seed)
     cache = allocate_cache(path, strategy)
     if kernels is None:
-        boundary = system.translation.boundary if system.translation else OpenBoundary()
-        boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
-        if backend == "cpp":
-            plugin = importlib.import_module("pigs._plugins").energy_plugin(
-                potential, boundary_kernels
-            )
-            kernels = CppEnergyKernels([plugin], strategy)
-        else:
-            kernels = make_energy_kernels(potential, boundary_kernels, strategy)
-    if isinstance(kernels, CppEnergyKernels):
-        kernels = kernels.bind(cache, strategy)
+        plugin = importlib.import_module("pigs._plugins").energy_plugin(
+            potential, _boundary_kernels(system)
+        )
+        kernels = CppEnergyKernels([plugin], strategy)
+    kernels = kernels.bind(cache, strategy)
     species = system.species_array()
     kernels.recompute(path.x, path.u, species, potential.params, cache)
     return EnergySetup(
@@ -370,23 +265,125 @@ def energy_setup(
 # ---------------------------------------------------------------------- move kernels
 
 
-class MoveSetup(NamedTuple):
-    """One move kernel with everything it runs on, assembled in ``Simulation.__init__``
-    order but without a ``Simulation``."""
+def random_index(rng: np.random.Generator, n: int) -> int:
+    """Uniform integer in ``0..n-1`` from one ``rng.random()``: the engine's index rule."""
+    return min(int(rng.random() * n), n - 1)
 
-    path: Path
-    state: MoveState  # shares x, u, v_slice and e_particle with ``path``
-    scratch: MoveScratch
-    kernel: Callable  # (state, scratch, rng, scale, counts) -> None
-    counts: np.ndarray  # int64 counter row of length counter_width(move.n_stages)
-    context: MoveContext
-    move: Move
+
+class MoveState(NamedTuple):
+    """The mutable path state and runtime parameters of a move (for Python oracles)."""
+
+    x: np.ndarray  # (M, N, d) positions (the ``Path``'s array)
+    u: np.ndarray  # (M, N, 3) orientations, trailing dimension 0 if absent
+    species: np.ndarray  # (N,) int64
+    cache: EnergyCache  # shares ``v_slice`` and ``e_particle`` with the ``Path``
+    potential_params: Any
+    trial_params: Any
+
+
+class MoveScratch(NamedTuple):
+    """Scratch arrays for Python oracles of the moves (float64)."""
+
+    v_new: np.ndarray  # (M,) proposed slice energies
+    pair_out: np.ndarray  # (N,) new pair terms
+    work: np.ndarray  # (d,) displacement scratch
+    x_new: np.ndarray  # (d,) a proposed position
+    u_new: np.ndarray  # (w,) a proposed orientation
+    x_path: np.ndarray  # (M, d) proposed positions of the moved particle, row s for slice s
+    u_path: np.ndarray  # (M, w)
+    pair_rows: np.ndarray  # (M, N) row s is the ``pair_out`` of the ``delta`` at slice s
+    dv: np.ndarray  # (M,) ``dv[s]`` is the ΔV of ``delta`` at slice s
+    x_transform: np.ndarray  # (rigid_transform_size,) of the translation DOF
+    u_transform: np.ndarray  # (rigid_transform_size,) of the rotation DOF
+
+
+def allocate_scratch(system: System, grid: TimeGrid) -> MoveScratch:
+    """A :class:`MoveScratch` sized for ``system`` on ``grid``."""
+    d, n, m = system.ndim, system.n_particles, grid.n_slices
+    w = system.orientation_width
+    translation, rotation = system.translation, system.rotation
+    return MoveScratch(
+        v_new=np.zeros(m),
+        pair_out=np.zeros(n),
+        work=np.zeros(d),
+        x_new=np.zeros(d),
+        u_new=np.zeros(w),
+        x_path=np.zeros((m, d)),
+        u_path=np.zeros((m, w)),
+        pair_rows=np.zeros((m, n)),
+        dv=np.zeros(m),
+        x_transform=np.zeros(translation.rigid_transform_size if translation else 0),
+        u_transform=np.zeros(rotation.rigid_transform_size if rotation else 0),
+    )
+
+
+class MoveContext(NamedTuple):
+    """The C++ components a move works with, for Python oracles of the moves."""
+
+    grid: TimeGrid
+    dof: Any  # C++ DOF object
+    dof_index: int  # which coordinate array the DOF occupies (0 = x, 1 = u), DOF_INDEX
+    action: Any  # C++ action object
+    energy: CppEnergyKernels
+    trial: _CppTrial
+
+
+class _CppTrial:
+    """The C++ ``Trial`` behind the call shapes of the old Numba trial kernels (``params`` and
+    ``work`` are ignored: the plugin reads the live parameters)."""
+
+    def __init__(self, trial: Any) -> None:
+        self.trial = trial
+
+    def log_ratio(self, x_end, u_end, p, xp, up, species, params, work):
+        return self.trial.log_ratio(x_end, u_end, p, xp, up, species)
+
+    def kinetic_local(self, x_end, u_end, lam, B, species, params):
+        return self.trial.kinetic_local(x_end, u_end, lam, B, species)
+
+
+class _CppMoveEnergy(CppEnergyKernels):
+    """:class:`CppEnergyKernels` whose ``delta``, ``commit`` and ``recompute`` act on the
+    ``cache`` they are given: oracles run on copies of the state and ``recompute`` fills a
+    fresh cache. The C++ ``Energy`` is bound to one cache, so an ``Energy`` is bound (and
+    kept, a few at a time) for each cache passed in."""
+
+    _KEPT = 8
+
+    def __init__(self, plugins: list, strategy: CacheStrategy, cache: EnergyCache) -> None:
+        super().__init__(plugins, strategy, cache)
+        self._primary = (cache, self.energy)
+        self._others: dict[tuple[int, ...], tuple[EnergyCache, Any]] = {}
+
+    def _energy_for(self, cache: EnergyCache) -> Any:
+        # A cache from ``allocate_cache(path, ...)`` shares ``v_slice`` and ``e_particle``
+        # with the path, so a cache is identified by all three of its arrays.
+        key = tuple(id(a) for a in cache)
+        if key == tuple(id(a) for a in self._primary[0]):
+            return self._primary[1]
+        hit = self._others.get(key)
+        if hit is None:
+            if len(self._others) >= self._KEPT:
+                del self._others[next(iter(self._others))]
+            hit = (cache, self.bind(cache).energy)  # holding ``cache`` keeps its ids unique
+            self._others[key] = hit
+        return hit[1]
+
+    def delta(self, x_s, u_s, s, p, xp, up, species, params, cache, pair_out, work):
+        return self._energy_for(cache).delta(x_s, u_s, s, p, xp, up, species, pair_out)
+
+    def commit(self, x_s, u_s, s, p, xp, up, species, params, cache, dv, pair_out, work):
+        self._energy_for(cache).commit(x_s, u_s, s, p, xp, up, species, dv, pair_out)
+
+    def recompute(self, x, u, species, params, cache):
+        return self._energy_for(cache).recompute(x, u, species)
 
 
 class _Assembly(NamedTuple):
     path: Path
     state: MoveState
     contexts: dict[str, MoveContext]  # one per DOF present in the system
+    plugins: tuple[Any, Any]  # (energy plugin, trial plugin), passed to ``build_engine``
 
 
 def _assemble(
@@ -399,30 +396,85 @@ def _assemble(
     initial: InitialCondition | None,
     seed: int,
 ) -> _Assembly:
-    """Path with a filled cache, the move state, and a ``MoveContext`` per present DOF."""
+    """Path, move state and a ``MoveContext`` per present DOF, with the C++ components. The
+    cache is filled by :func:`_build_engine`."""
     path = make_path(system, grid, initial, seed=seed)
-    boundary = system.translation.boundary if system.translation else OpenBoundary()
-    boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
-    energy = make_energy_kernels(potential, boundary_kernels, strategy)
+    energy_plugin, trial_plugin = plugins = _build_plugins(system, potential, trial)
     cache = allocate_cache(path, strategy)
-    species = system.species_array()
-    energy.recompute(path.x, path.u, species, potential.params, cache)
-    action_kernels = action.build_kernels(grid)
-    trial_kernels = make_trial_kernels(trial, boundary_kernels)
+    energy = _CppMoveEnergy([energy_plugin], strategy, cache)
+    trial_adapter = _CppTrial(importlib.import_module("pigs._core").testing.Trial(trial_plugin))
+    action_object = _cpp_action(action, grid)
     contexts = {
         dof: MoveContext(
             grid=grid,
             dof=dof_kernels(system, grid, dof),
             dof_index=index,
-            action=action_kernels,
+            action=action_object,
             energy=energy,
-            trial=trial_kernels,
+            trial=trial_adapter,
         )
         for dof, index in DOF_INDEX.items()
         if getattr(system, dof) is not None
     }
-    state = MoveState(path.x, path.u, species, cache, potential.params, trial.params)
-    return _Assembly(path, state, contexts)
+    state = MoveState(path.x, path.u, system.species_array(), cache, potential.params, trial.params)
+    return _Assembly(path, state, contexts, plugins)
+
+
+def _cpp_action(action: Action, grid: TimeGrid) -> Any:
+    """The C++ action object of ``action``."""
+    testing = importlib.import_module("pigs._core").testing
+    if isinstance(action, PrimitiveAction):
+        return testing.PrimitiveAction(grid.tau, grid.n_slices)
+    if isinstance(action, ExtrapolatedAction):
+        return testing.ExtrapolatedAction(
+            grid.tau, grid.n_slices, action.negative_policy == "raise"
+        )
+    raise TypeError(f"no C++ action for {type(action).__name__}")
+
+
+class CppRuntime(NamedTuple):
+    """The C++ engine of a setup and what restores it."""
+
+    engine: Any  # pigs._core.Engine
+    scales: np.ndarray  # shared with the engine: set before each attempt
+    potential_defaults: Any  # copies of the built params, restored by reset_path
+    trial_defaults: Any
+
+
+def _build_engine(
+    system: System,
+    grid: TimeGrid,
+    potential: Potential | CustomPotential,
+    trial: TrialWavefunction | CustomTrial,
+    action: Action,
+    schedule: MoveSchedule,
+    a: _Assembly,
+    strategy: CacheStrategy,
+    scales: np.ndarray,
+    counts: np.ndarray,
+) -> CppRuntime:
+    """The ``Engine`` of ``schedule`` on the assembly's path and cache, with its cache filled."""
+    cpp = importlib.import_module("pigs._cpp")
+    engine = cpp.build_engine(
+        system, grid, potential, trial, action, schedule,
+        a.path.x, a.path.u, a.state.cache, strategy, scales, counts, plugins=a.plugins,
+    )  # fmt: skip
+    engine.recompute()
+    return CppRuntime(engine, scales, _copy_params(potential.params), _copy_params(trial.params))
+
+
+class MoveSetup(NamedTuple):
+    """One move on a one-move C++ ``Engine`` with everything it runs on, built without a
+    ``Simulation``."""
+
+    path: Path
+    state: MoveState  # shares x, u, v_slice and e_particle with ``path``
+    scratch: MoveScratch
+    kernel: Callable  # (state, scratch, rng, scale, counts) -> None: one attempt
+    counts: np.ndarray  # int64 counter row of length counter_width(move.n_stages)
+    context: MoveContext
+    move: Move
+    cpp: CppRuntime
 
 
 def move_setup(
@@ -437,26 +489,45 @@ def move_setup(
     initial: InitialCondition | None = None,
     seed: int = 0,
 ) -> MoveSetup:
-    """Build ``move``'s kernel for ``system`` and a path with a filled energy cache.
+    """Build a one-move C++ ``Engine`` for ``system`` on a path with a filled energy cache.
+
+    ``context`` holds the C++ components (DOF object, action, and adapters with the call
+    shapes of the old Numba energy and trial kernels), so Python oracles of the moves can run
+    on them. ``kernel`` sets the engine's scale and makes one attempt (its ``state``,
+    ``scratch`` and ``counts`` arguments are ignored: the engine works on the path and counters
+    of the setup). Parameters replaced by :func:`reset_path` are written in place (the plugins
+    read them live).
 
     Runs ``move.validate(grid)`` first. The path starts from ``initial`` (default: one
     :func:`random_configuration` drawn with ``seed``, replicated to every slice). Run the
     kernel as ``setup.kernel(setup.state, setup.scratch, rng, scale, setup.counts)``, or
-    many times with :func:`move_sampler`. :func:`reset_path` starts a new chain with the
-    same compiled kernels."""
+    many times with :func:`move_sampler`. :func:`reset_path` starts a new chain on the same
+    engine."""
     move.validate(grid)
     if getattr(system, move.dof) is None:
         raise ValueError(f"the system has no {move.dof} DOF")
     a = _assemble(system, grid, potential, trial, action, strategy, initial, seed)
-    context = a.contexts[move.dof]
+    schedule = MoveSchedule([(move, 1.0)])
+    counts2d = np.zeros((1, counter_width(move.n_stages)), dtype=np.int64)
+    scales = np.array([move.scale], dtype=np.float64)
+    runtime = _build_engine(
+        system, grid, potential, trial, action, schedule, a, strategy, scales, counts2d
+    )
+    engine = runtime.engine
+
+    def kernel(state, scratch, rng, scale, counts):
+        scales[0] = scale
+        engine.attempt(rng, 0, 1)
+
     return MoveSetup(
         a.path,
         a.state,
         allocate_scratch(system, grid),
-        move.build_kernel(context),
-        np.zeros(counter_width(move.n_stages), dtype=np.int64),
-        context,
+        kernel,
+        counts2d[0],
+        a.contexts[move.dof],
         move,
+        runtime,
     )
 
 
@@ -468,49 +539,38 @@ def reset_path(
     trial_params: object = None,
     potential_params: object = None,
 ) -> MoveSetup | ScheduleSetup:
-    """Start a new chain on an existing setup without compiling anything.
+    """Start a new chain on an existing setup without rebuilding anything.
 
     The path is overwritten *in place* (so samplers built for ``setup`` keep working) from
-    ``initial`` and ``seed`` as in :func:`move_setup`, the cache is recomputed and the
-    counters are zeroed. ``trial_params`` / ``potential_params`` (if not ``None``) replace
-    the runtime parameters; they must have the same Numba type as before (e.g.
-    ``pigs.GaussianTrial(0.3).params`` for a ``GaussianTrial`` setup). Returns the setup
-    with the new state; use the returned object (its ``state`` may be a new tuple)."""
+    ``initial`` and ``seed`` as in :func:`move_setup`, and the counters are zeroed.
+    ``trial_params`` / ``potential_params`` (if not ``None``) replace the runtime parameters:
+    they are written in place into the arrays the plugins read, after restoring the built
+    values (same shapes as before, e.g. ``pigs.GaussianTrial(0.3).params`` for a
+    ``GaussianTrial`` setup); the engine then recomputes the cache. Returns the setup."""
     path = setup.path
     fresh = make_path(path.system, path.grid, initial, seed=seed)
     path.x[...] = fresh.x
     path.u[...] = fresh.u
     state = setup.state
+    _write_params(state.potential_params, setup.cpp.potential_defaults)
+    _write_params(state.trial_params, setup.cpp.trial_defaults)
     if trial_params is not None:
-        state = state._replace(trial_params=trial_params)
+        _write_params(state.trial_params, trial_params)
     if potential_params is not None:
-        state = state._replace(potential_params=potential_params)
-    energy = setup.context.energy if isinstance(setup, MoveSetup) else setup.energy
-    energy.recompute(state.x, state.u, state.species, state.potential_params, state.cache)
+        _write_params(state.potential_params, potential_params)
+    setup.cpp.engine.recompute()
     setup.counts[...] = 0
-    return setup._replace(state=state)
+    return setup
 
 
 def move_sampler(setup: MoveSetup) -> Callable:
-    """``run(rng, scale, n_samples, attempts_between, state=None) -> samples``: in one
-    compiled call, repeat ``n_samples`` times: make ``attempts_between`` attempts, then
-    record a copy of the coordinates the move acts on (``x`` or ``u``). ``samples`` has
-    shape ``(n_samples, M, N, width)``. Counters accumulate in ``setup.counts``; the path
-    and cache keep the final state, so a second call continues the chain. Pass the
-    ``state`` returned by :func:`reset_path` when it replaced the parameters."""
-    kernel = setup.kernel
-    default_state, scratch, counts = setup.state, setup.scratch, setup.counts
-    coords = setup.path.x if setup.context.dof_index == 0 else setup.path.u
-
-    @njit
-    def run_loop(state, scratch, coords, rng, scale, counts, n_samples, attempts_between):
-        m, n, w = coords.shape
-        out = np.empty((n_samples, m, n, w))
-        for i in range(n_samples):
-            for _ in range(attempts_between):
-                kernel(state, scratch, rng, scale, counts)
-            out[i] = coords
-        return out
+    """``run(rng, scale, n_samples, attempts_between, state=None) -> samples``: repeat
+    ``n_samples`` times: make ``attempts_between`` attempts, then record a copy of the
+    coordinates the move acts on (``x`` or ``u``). ``samples`` has shape
+    ``(n_samples, M, N, width)``. Counters accumulate in ``setup.counts``; the path and cache
+    keep the final state, so a second call continues the chain. ``state`` is ignored."""
+    engine, scales = setup.cpp.engine, setup.cpp.scales
+    coord = setup.context.dof_index
 
     def run(
         rng: np.random.Generator,
@@ -519,8 +579,8 @@ def move_sampler(setup: MoveSetup) -> Callable:
         attempts_between: int,
         state: MoveState | None = None,
     ):
-        st = default_state if state is None else state
-        return run_loop(st, scratch, coords, rng, scale, counts, n_samples, attempts_between)
+        scales[0] = scale
+        return engine.sample(rng, n_samples, attempts_between, coord, 0)
 
     return run
 
@@ -529,7 +589,7 @@ def move_sampler(setup: MoveSetup) -> Callable:
 
 
 class ScheduleSetup(NamedTuple):
-    """A compiled sweep over a :class:`MoveSchedule`, without a ``Simulation``."""
+    """A sweep over a :class:`MoveSchedule` on a C++ ``Engine``, without a ``Simulation``."""
 
     path: Path
     state: MoveState
@@ -538,10 +598,11 @@ class ScheduleSetup(NamedTuple):
     counts: np.ndarray  # int64, (n_moves, width), from schedule.new_stats()
     stats: tuple[MoveStats, ...]  # views of ``counts`` rows
     scales: np.ndarray  # float64 per move, initialised from move.scale; edit in place
-    energy: EnergyKernels
+    energy: CppEnergyKernels
     contexts: dict[str, MoveContext]
     schedule: MoveSchedule
     steps_per_sweep: int
+    cpp: CppRuntime
 
 
 def schedule_setup(
@@ -556,45 +617,47 @@ def schedule_setup(
     initial: InitialCondition | None = None,
     seed: int = 0,
 ) -> ScheduleSetup:
-    """Validate ``schedule`` against ``grid`` and ``system``, then compile its sweep on a
-    path with a filled energy cache (path as in :func:`move_setup`). Run it as
+    """Validate ``schedule`` against ``grid`` and ``system``, then build its C++ ``Engine`` on
+    a path with a filled energy cache (path as in :func:`move_setup`). Run it as
     ``setup.run_steps(setup.state, setup.scratch, rng, setup.scales, n_steps, setup.counts)``
-    or with :func:`schedule_sampler`."""
+    or with :func:`schedule_sampler` (``run_steps`` ignores ``state``, ``scratch`` and
+    ``counts``; the engine reads ``setup.scales`` and counts into ``setup.counts``)."""
     schedule.validate(grid, system)
     a = _assemble(system, grid, potential, trial, action, strategy, initial, seed)
     counts, stats = schedule.new_stats()
+    scales = np.array([m.scale for m in schedule.moves], dtype=np.float64)
+    runtime = _build_engine(
+        system, grid, potential, trial, action, schedule, a, strategy, scales, counts
+    )
+    engine = runtime.engine
+
+    def run_steps(state, scratch, rng, scales_in, n_steps, counts_in):
+        scales[...] = scales_in
+        engine.run_steps(rng, n_steps)
+
     return ScheduleSetup(
         a.path,
         a.state,
         allocate_scratch(system, grid),
-        schedule.build_runner(a.contexts),
+        run_steps,
         counts,
         stats,
-        np.array([m.scale for m in schedule.moves], dtype=np.float64),
+        scales,
         next(iter(a.contexts.values())).energy,
         a.contexts,
         schedule,
         schedule.resolve_steps_per_sweep(system.n_particles, grid),
+        runtime,
     )
 
 
 def schedule_sampler(setup: ScheduleSetup, dof: str = "translation") -> Callable:
-    """``run(rng, n_samples, steps_between, state=None) -> samples``: in one compiled
-    call, repeat ``n_samples`` times: run ``steps_between`` schedule steps, then record a
-    copy of the ``dof`` coordinates (``x`` or ``u``), shape ``(n_samples, M, N, width)``.
-    Counters accumulate in ``setup.counts`` and the chain continues across calls."""
-    run_steps = setup.run_steps
-    default_state, scratch, counts, scales = setup.state, setup.scratch, setup.counts, setup.scales
-    coords = setup.path.x if DOF_INDEX[dof] == 0 else setup.path.u
-
-    @njit
-    def run_loop(state, scratch, coords, rng, scales, counts, n_samples, steps_between):
-        m, n, w = coords.shape
-        out = np.empty((n_samples, m, n, w))
-        for i in range(n_samples):
-            run_steps(state, scratch, rng, scales, steps_between, counts)
-            out[i] = coords
-        return out
+    """``run(rng, n_samples, steps_between, state=None) -> samples``: repeat ``n_samples``
+    times: run ``steps_between`` schedule steps, then record a copy of the ``dof`` coordinates
+    (``x`` or ``u``), shape ``(n_samples, M, N, width)``. Counters accumulate in
+    ``setup.counts`` and the chain continues across calls."""
+    engine = setup.cpp.engine
+    coord = DOF_INDEX[dof]
 
     def run(
         rng: np.random.Generator,
@@ -602,8 +665,7 @@ def schedule_sampler(setup: ScheduleSetup, dof: str = "translation") -> Callable
         steps_between: int,
         state: MoveState | None = None,
     ):
-        st = default_state if state is None else state
-        return run_loop(st, scratch, coords, rng, scales, counts, n_samples, steps_between)
+        return engine.sample(rng, n_samples, steps_between, coord, -1)
 
     return run
 
@@ -629,15 +691,15 @@ def _write_params(params: Any, values: Any) -> None:
 
 
 class SharedSimulation:
-    """A ``Simulation`` compiled once and snapshotted right after construction.
+    """A ``Simulation`` built once and snapshotted right after construction.
 
     Wrap the build in a cached factory (``functools.cache``) so a module compiles each
     configuration once, and start every test from :meth:`fresh`, so that tests sharing the
     object do not depend on the order they run in.
 
-    The runtime parameters (``sim.trial.params``, ``sim.potential.params``) are arguments
-    of the compiled kernels, not closure constants, and the simulation's state aliases
-    these arrays; so one build serves configurations that differ only in their values.
+    The runtime parameters (``sim.trial.params``, ``sim.potential.params``) are read live by
+    the engine, and it aliases these arrays; so one build serves configurations that differ
+    only in their values.
     """
 
     def __init__(self, sim: Simulation) -> None:

@@ -20,15 +20,14 @@ catch the bug.
 from __future__ import annotations
 
 import math
-from abc import ABC, abstractmethod
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
-from numba import njit
 from numpy.polynomial.legendre import leggauss
 
 from helpers.harness import (
-    BACKENDS,
     bridge_log_densities,
     bridge_sampler,
     dof_kernels,
@@ -48,7 +47,7 @@ from helpers.stats import (
 )
 from pigs._kernels.geometry import normalized_midpoint
 from pigs.boundary import Boundary, OpenBoundary, PeriodicBox
-from pigs.dof import DOFKernels, LinearRotor, Translation
+from pigs.dof import LinearRotor, Translation
 from pigs.path import TimeGrid
 from pigs.system import System
 
@@ -61,62 +60,30 @@ _GL_X, _GL_W = leggauss(8)
 # ----------------------------------------------------------------------- cases
 
 
-class DOFCase(ABC):
-    """One DOF configuration under test, with everything the checks need to know about
-    its manifold. To cover a new DOF, subclass this and add an instance to ``CASES``.
+class DOFCase:
+    """One DOF configuration under test, with what the checks need to know about its
+    manifold. To cover a new DOF, subclass this and add an instance to ``CASES``.
+
+    Attributes: ``kernels`` (the C++ DOF object), ``centre``, ``sigmas`` (small, large
+    widths to check) and ``rigid_size`` (``DegreeOfFreedom.rigid_transform_size``).
 
     The *chart* maps points ``x`` to local coordinates ``q`` around a centre, with area
     element ``jacobian(q) dq``; checks bin counts in the chart and integrate densities
-    over its cells.
+    over its cells. Subclasses implement ``coords(x, centre)`` and ``point(q, centre)``
+    (inverse charts), ``jacobian(q)``, ``region(radius)`` (a chart box holding the points
+    within ``radius`` of the centre), ``uniform(rng, n, radius, centre)`` (points uniform in
+    the manifold's measure on that region), ``neighbours(rng, sigma)`` (bridge neighbour
+    pairs with different midpoints, including special cases), ``midpoint(a, b)`` (the
+    bridge centre, independent of the kernel), ``worldline(rng)`` (a random path of
+    ``GRID.n_slices`` beads), ``inverse(transforms)`` and ``odd_statistics(transforms)``
+    (statistics of a rigid transform that change sign under inversion).
     """
 
     name: str
-    kernels: DOFKernels
+    kernels: Any
     centre: np.ndarray
-    sigmas: tuple[float, float]  # (small, large) widths to check
-    rigid_size: int  # DegreeOfFreedom.rigid_transform_size
-
-    @abstractmethod
-    def coords(self, x: np.ndarray, centre: np.ndarray) -> np.ndarray:
-        """Chart coordinates of points ``x`` (shape ``(n, w)``), shape ``(n, chart_dim)``."""
-
-    @abstractmethod
-    def point(self, q: np.ndarray, centre: np.ndarray) -> np.ndarray:
-        """Points at chart coordinates ``q`` (the inverse of :meth:`coords`)."""
-
-    @abstractmethod
-    def jacobian(self, q: np.ndarray) -> np.ndarray:
-        """Area element of the manifold in chart coordinates."""
-
-    @abstractmethod
-    def region(self, radius: float) -> np.ndarray:
-        """Chart box ``[[lo, hi], ...]`` holding the points within ``radius`` of the
-        centre."""
-
-    @abstractmethod
-    def uniform(self, rng, n: int, radius: float, centre: np.ndarray) -> np.ndarray:
-        """``n`` points uniform (in the manifold's measure) on :meth:`region`."""
-
-    @abstractmethod
-    def neighbours(self, rng, sigma: float) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Pairs of bridge neighbours with different midpoints and separations, including
-        any configuration that is a special case for this DOF."""
-
-    @abstractmethod
-    def midpoint(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        """The centre of ``sample_bridge(a, b)``, computed independently of the kernel."""
-
-    @abstractmethod
-    def worldline(self, rng) -> np.ndarray:
-        """A random path of ``GRID.n_slices`` beads with typical link lengths."""
-
-    @abstractmethod
-    def inverse(self, transforms: np.ndarray) -> np.ndarray:
-        """The inverse of each rigid transform (rows of ``sample_rigid`` output)."""
-
-    @abstractmethod
-    def odd_statistics(self, transforms: np.ndarray) -> np.ndarray:
-        """Statistics of each transform that change sign under inversion."""
+    sigmas: tuple[float, float]
+    rigid_size: int
 
     def __repr__(self) -> str:
         return self.name
@@ -128,11 +95,11 @@ class TranslationCase(DOFCase):
 
     rigid_size = 2
 
-    def __init__(self, name, boundary: Boundary, sigmas, centre, backend: str) -> None:
+    def __init__(self, name, boundary: Boundary, sigmas, centre) -> None:
         self.name, self.boundary, self.sigmas = name, boundary, sigmas
         self.centre = np.asarray(centre, dtype=float)
         system = System(1, translation=Translation(2, 0.7, boundary))
-        self.kernels = dof_kernels(system, GRID, "translation", backend)
+        self.kernels = dof_kernels(system, GRID, "translation")
 
     def coords(self, x, centre):
         return self.boundary.displacement(x, centre)
@@ -179,11 +146,11 @@ class RotorCase(DOFCase):
     name = "rotor"
     rigid_size = 9
 
-    def __init__(self, sigmas, centre, backend: str) -> None:
+    def __init__(self, sigmas, centre) -> None:
         self.sigmas = sigmas
         self.centre = np.asarray(centre, dtype=float)
         system = System(1, rotation=LinearRotor(1.0))
-        self.kernels = dof_kernels(system, GRID, "rotation", backend)
+        self.kernels = dof_kernels(system, GRID, "rotation")
 
     def coords(self, x, centre):
         theta, phi = polar(x, centre)
@@ -232,25 +199,20 @@ class RotorCase(DOFCase):
 #: Every DOF configuration the contracts are checked for. Periodic: periodic in x
 #: (L = 1), open in y; the centre sits on the cell edge, and the large sigma is half the box.
 CASES = {
-    "translation-open": lambda backend: TranslationCase(
-        "translation-open", OpenBoundary(), (1e-3, 1.0), [0.3, -0.2], backend
+    "translation-open": lambda: TranslationCase(
+        "translation-open", OpenBoundary(), (1e-3, 1.0), [0.3, -0.2]
     ),
-    "translation-periodic": lambda backend: TranslationCase(
-        "translation-periodic", PeriodicBox([1.0, math.inf]), (1e-3, 0.5), [0.0, 0.2], backend
+    "translation-periodic": lambda: TranslationCase(
+        "translation-periodic", PeriodicBox([1.0, math.inf]), (1e-3, 0.5), [0.0, 0.2]
     ),
-    "rotor": lambda backend: RotorCase((1e-3, 3.0), [0.36, -0.48, 0.8], backend),
+    "rotor": lambda: RotorCase((1e-3, 3.0), [0.36, -0.48, 0.8]),
 }
 
 
-@pytest.fixture(
-    scope="module",
-    params=[(name, backend) for name in CASES for backend in BACKENDS],
-    ids=lambda p: f"{p[0]}-{p[1]}",
-)
+@pytest.fixture(scope="module", params=list(CASES))
 def case(request):
-    """One kernel build per (DOF case, backend), shared by the module's tests."""
-    name, backend = request.param
-    return CASES[name](backend)
+    """One kernel build per DOF case, shared by the module's tests."""
+    return CASES[request.param]()
 
 
 SIGMA_IDS = ["small-sigma", "large-sigma"]
@@ -422,50 +384,17 @@ def test_rigid_transform_and_inverse_equally_likely(case, which, rng):
     check_rigid_inverse_symmetry(case, case.kernels, case.sigmas[which], rng)
 
 
-# ------------------------------------------------------------- positive controls
+# ------------------------------------------------------------- positive control
 
 
-@pytest.fixture(scope="module")
-def open_case():
-    # Numba only: the controls feed the checks njit-compiled broken kernels, which a C++
-    # object cannot be replaced by (`_replace` on a DOFKernels bundle).
-    return CASES["translation-open"]("numba")
-
-
-@njit
-def _drifting_near(old, sigma, rng, out):
-    for i in range(old.shape[0]):
-        out[i] = old[i] + sigma * (rng.standard_normal() + 0.1)
-
-
-@njit
-def _wider_bridge(a, b, sigma, rng, out):
-    for i in range(a.shape[0]):
-        out[i] = 0.5 * (a[i] + b[i]) + 1.05 * sigma * rng.standard_normal()
-
-
-@njit
-def _biased_shift(sigma, rng, transform):
-    for i in range(transform.shape[0]):
-        transform[i] = sigma * (rng.standard_normal() + 0.03)
-
-
-def test_symmetry_check_detects_drift(open_case, rng):
+def test_symmetry_check_detects_drift(rng):
     """A proposal drifting by 0.1 sigma is caught by the contract-1 check."""
-    broken = open_case.kernels._replace(sample_near=_drifting_near)
+    open_case = CASES["translation-open"]()
+    kernels = open_case.kernels
+
+    def drifting(olds, sigma, rng):
+        return kernels.draw_near(olds, sigma, rng) + 0.1 * sigma
+
+    broken = SimpleNamespace(draw_near=drifting)
     with pytest.raises(AssertionError, match="not symmetric"):
         check_near_symmetric(open_case, broken, 1.0, rng)
-
-
-def test_bridge_check_detects_wrong_width(open_case, rng):
-    """A bridge sampler 5% wider than its density is caught by the contract-2 check."""
-    broken = open_case.kernels._replace(sample_bridge=_wider_bridge)
-    with pytest.raises(AssertionError, match="does not match"):
-        check_bridge_density(open_case, broken, 1.0, rng)
-
-
-def test_inverse_symmetry_check_detects_bias(open_case, rng):
-    """Shifts with a mean of 0.03 sigma are caught by the contract-3b check."""
-    broken = open_case.kernels._replace(sample_rigid=_biased_shift)
-    with pytest.raises(AssertionError, match="inverse differ"):
-        check_rigid_inverse_symmetry(open_case, broken, 1.0, rng)

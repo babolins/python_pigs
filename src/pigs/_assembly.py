@@ -1,29 +1,20 @@
-"""Assembly of a simulation's kernels from its validated inputs.
+"""Assembly of a simulation's C++ engine from its validated inputs.
 
 :class:`~pigs.simulation.Simulation` calls :func:`check_initial_path` and
-:func:`warn_bridge_width` before anything is compiled, then :func:`assemble`.
+:func:`warn_bridge_width` before anything is built, then :func:`assemble`.
 """
 
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
-from numba import njit
 
+from pigs._cpp import _action_object
 from pigs.boundary import Boundary, OpenBoundary
-from pigs.moves.base import DOF_INDEX, MoveContext
 from pigs.moves.bisection import Bisection
-from pigs.potentials.kernels import (
-    CacheStrategy,
-    EnergyCache,
-    EnergyKernels,
-    allocate_cache,
-    make_energy_kernels,
-)
-from pigs.trial.kernels import TrialKernels, make_trial_kernels
+from pigs.potentials.kernels import CacheStrategy, EnergyCache, allocate_cache
 
 if TYPE_CHECKING:
     from pigs.action.base import Action
@@ -35,16 +26,12 @@ if TYPE_CHECKING:
 
 
 class Assembly(NamedTuple):
-    """The compiled pieces a simulation runs on."""
+    """The pieces a simulation runs on."""
 
-    energy: EnergyKernels
-    trial: TrialKernels
+    #: The ``pigs._core.Engine`` over the path, the cache, the scales and the counts.
+    engine: Any
     #: Energy cache of the path, filled.
     cache: EnergyCache
-    #: ``run_steps(state, scratch, rng, scales, n_steps, counts)`` of the schedule.
-    run_steps: Callable
-    #: ``(coordinate index, project_all)`` per DOF present (``DOF_INDEX``).
-    projectors: tuple[tuple[int, Callable], ...]
 
 
 def boundary_of(system: System) -> Boundary:
@@ -92,8 +79,11 @@ def assemble(
     moves: MoveSchedule,
     path: Path,
     cache: CacheStrategy,
+    scales: np.ndarray,
+    counts: np.ndarray,
 ) -> Assembly:
-    """Build every kernel, filling the path's energy cache on the way.
+    """Build the C++ engine over ``path`` (and the shared ``scales`` and ``counts`` of
+    ``moves``), filling the path's energy cache on the way.
 
     Raises
     ------
@@ -101,50 +91,22 @@ def assemble(
         If an initial slice energy is not finite (naming the slice), or the initial path
         has a negative action weight (naming the block).
     """
-    boundary_kernels = boundary_of(system).build_kernels(max(system.ndim, 1))
-    energy = make_energy_kernels(potential, boundary_kernels, cache)
+    from pigs._cpp import build_engine
+
     energy_cache = allocate_cache(path, cache)
-    energy.recompute(path.x, path.u, system.species_array(), potential.params, energy_cache)
+    engine = build_engine(
+        system, grid, potential, trial, action, moves, path.x, path.u, energy_cache, cache,
+        scales, counts,
+    )  # fmt: skip
+    engine.recompute()
     bad = np.flatnonzero(~np.isfinite(path.v_slice))
     if bad.size:
         raise ValueError(
             f"the initial energy is not finite at slice {bad[0]} (V = {path.v_slice[bad[0]]})"
         )
-
-    action_kernels = action.build_kernels(grid)
     v = path.v_slice
     try:
-        action_kernels.log_ratio_full(v, v, 0, grid.n_slices - 1)
+        _action_object(action, grid).log_ratio_full(v, v, 0, grid.n_slices - 1)
     except RuntimeError as err:
-        # The action's message names the block; Numba keeps its parts as separate args.
-        raise ValueError("initial path: " + " ".join(map(str, err.args))) from err
-
-    trial_kernels = make_trial_kernels(trial, boundary_kernels)
-    contexts: dict[str, MoveContext] = {}
-    for dof, index in DOF_INDEX.items():
-        dof_obj = getattr(system, dof)
-        if dof_obj is not None:
-            contexts[dof] = MoveContext(
-                grid,
-                dof_obj.build_kernels(grid, system),
-                index,
-                action_kernels,
-                energy,
-                trial_kernels,
-            )
-    projectors = tuple(
-        (DOF_INDEX[dof], _make_projector(ctx.dof.project)) for dof, ctx in contexts.items()
-    )
-    return Assembly(energy, trial_kernels, energy_cache, moves.build_runner(contexts), projectors)
-
-
-def _make_projector(project: Any) -> Callable:
-    """A compiled loop applying ``project`` to every ``(slice, particle)`` bead."""
-
-    @njit(nogil=True)
-    def project_all(arr: np.ndarray) -> None:
-        for s in range(arr.shape[0]):
-            for p in range(arr.shape[1]):
-                project(arr[s, p])
-
-    return project_all
+        raise ValueError(f"initial path: {err}") from err
+    return Assembly(engine, energy_cache)

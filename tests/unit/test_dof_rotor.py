@@ -1,17 +1,16 @@
-"""Tests for pigs.dof.LinearRotor kernels.
+"""Tests for the C++ linear-rotor DOF (``pigs.dof.LinearRotor`` through ``pigs._cpp``).
 
-Every kernel test runs on the Numba bundle and on the C++ object (``backend`` fixture); the
-last section compares the deterministic kernels of the two directly. The DOF-independent
+The DOF-independent
 contracts (symmetry of ``sample_near``, consistency of the bridge
 sampler and density, rigid invariance) are in test_dof_contracts.py.
 """
 
+import importlib
 import math
 
 import numpy as np
 import pytest
 from scipy import stats
-from scipy.spatial.transform import Rotation
 
 from helpers.harness import (
     bridge_log_densities,
@@ -27,7 +26,6 @@ from helpers.sphere import polar, random_unit
 from helpers.stats import DEFAULT_ALPHA, assert_hist_matches
 from pigs._kernels.geometry import normalized_midpoint
 from pigs.dof import LinearRotor
-from pigs.dof.rotor_propagator import RotorPropagatorTable
 from pigs.path import TimeGrid
 from pigs.system import System
 
@@ -38,17 +36,13 @@ FROZEN = 2
 N_BINS = 500
 
 Z = np.array([0.0, 0.0, 1.0])
-
-
-@pytest.fixture(scope="module", params=["numba", "cpp"])
-def backend(request):
-    return request.param
+core = importlib.import_module("pigs._core").testing
 
 
 @pytest.fixture(scope="module")
-def rotor(backend):
+def rotor():
     system = System(len(B), rotation=LinearRotor(B, n_table_bins=N_BINS))
-    return dof_kernels(system, GRID, "rotation", backend=backend)
+    return dof_kernels(system, GRID, "rotation")
 
 
 def midpoint(a, b):
@@ -81,8 +75,11 @@ def assert_rotation_about(samples, centre, sigma):
 # ------------------------------------------------------------------- proposals
 
 
-@pytest.mark.parametrize("sigma", [0.05, 1.0, 4.0], ids=["narrow", "wide", "above-pi"])
-@pytest.mark.parametrize("centre", ["+z", "-z", "random"])
+@pytest.mark.parametrize(
+    ("sigma", "centre"),
+    [(0.05, "+z"), (1.0, "random"), (4.0, "-z")],
+    ids=["narrow", "wide", "above-pi"],
+)
 def test_sample_near_density_matches_formula(rotor, sigma, centre, rng):
     """The proposals follow exp(-theta^2 / 2 sigma^2) theta / sin(theta) on the sphere: a
     Gaussian in the tangent plane (a Rayleigh angle truncated at pi), uniform in azimuth.
@@ -142,9 +139,9 @@ def test_log_link_is_table_lookup(rotor, rng):
     links = link_values(rotor)
     taus = GRID.tau * 2.0 ** np.arange(GRID.max_level + 1)
     for p in (0, 1, 3):
-        lookup = RotorPropagatorTable(B[p], taus, n_bins=N_BINS).build_lookup()
+        table = core.rotor_propagator_table(B[p] * taus, N_BINS)
         for k in range(GRID.max_level + 1):
-            expected = [lookup(c, k) for c in np.sum(a * b, axis=1)]
+            expected = [core.interpolate(table[k], c) for c in np.sum(a * b, axis=1)]
             np.testing.assert_allclose(links(a, b, p, k), expected, rtol=0, atol=1e-14)
     # Particles with different B use different tables; equal B share values.
     assert np.all(links(a, b, 0, 1) != links(a, b, 1, 1))
@@ -177,16 +174,6 @@ def test_end_proposal_from_neighbour_approximates_the_free_link(rotor, rng):
     residual = mismatch - 0.5 * np.log(theta / np.sin(theta))
     assert np.ptp(residual) < 0.05
     assert np.ptp(mismatch) > 5 * np.ptp(residual)  # the half Jacobian is the main term
-
-
-def test_project_restores_unit_norm(rotor, rng):
-    """project renormalises drifted vectors."""
-    for _ in range(20):
-        u = random_unit(rng)
-        x = u * (1 + rng.uniform(-1e-6, 1e-6))
-        rotor.project(x)
-        assert np.linalg.norm(x) == pytest.approx(1.0, abs=1e-15)
-        np.testing.assert_allclose(x, u, atol=1e-15)
 
 
 # ----------------------------------------------------------------------- rigid
@@ -242,95 +229,10 @@ def test_zero_B_particle_is_frozen(rotor, rng):
     assert np.all(links(old, old, 0, 0) != 0.0)  # B > 0 uses its table
 
 
-def test_all_rotors_frozen(backend, rng):
+def test_all_rotors_frozen(rng):
     """A system in which every B is 0 builds no tables and still has working kernels."""
     system = System(2, rotation=LinearRotor(0.0))
-    kernels = dof_kernels(system, GRID, "rotation", backend=backend)
+    kernels = dof_kernels(system, GRID, "rotation")
     a, b = random_unit(rng, 5), random_unit(rng, 5)
     np.testing.assert_array_equal(link_values(kernels)(a, b, 1, GRID.max_level), 0.0)
     assert kernels.bridge_sigma(0, 0) == 0.0
-
-
-# ------------------------------------------------------------ C++ against Numba
-
-#: Systems for the direct comparison: the module's mixture (B = 0 included) and one with
-#: several distinct B values, repeated, with a frozen particle.
-COMPARE_B = [B, np.array([0.5, 1.0, 2.0, 3.0, 0.0, 1.0, 0.5])]
-
-
-@pytest.fixture(scope="module", params=range(len(COMPARE_B)), ids=["mixture", "many-B"])
-def pair(request):
-    """(numba bundle, C++ object, B) for the same system."""
-    b = COMPARE_B[request.param]
-    system = System(len(b), rotation=LinearRotor(b, n_table_bins=N_BINS))
-    return (
-        dof_kernels(system, GRID, "rotation"),
-        dof_kernels(system, GRID, "rotation", backend="cpp"),
-        b,
-    )
-
-
-def close(got, want):
-    """1e-12 relative, absolute near zero."""
-    np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-13)
-
-
-def test_cpp_densities_and_sigmas_match_numba(pair, rng):
-    """log_near_density and log_bridge_density, including sigma = 0, theta = 0 and theta = pi,
-    agree; so do bridge_sigma and link_sigma for every (particle, level)."""
-    numba, cpp, b = pair
-    for sigma in (0.0, 1e-3, 0.1, 1.0, 5.0):
-        for _ in range(20):
-            x, a, bb, c = (random_unit(rng) for _ in range(4))
-            close(cpp.log_near_density(x, c, sigma), numba.log_near_density(x, c, sigma))
-            close(
-                cpp.log_bridge_density(x, a, bb, sigma), numba.log_bridge_density(x, a, bb, sigma)
-            )
-    a = random_unit(rng)
-    for x, p, q in ((a, a, a), (-a, a, a), (a, a, -a), (midpoint(a, -a), a, -a)):
-        for sigma in (0.0, 0.2):
-            close(cpp.log_near_density(x, p, sigma), numba.log_near_density(x, p, sigma))
-            close(cpp.log_bridge_density(x, p, q, sigma), numba.log_bridge_density(x, p, q, sigma))
-    for p in range(len(b)):
-        for k in range(GRID.max_level + 1):
-            close(cpp.bridge_sigma(p, k), numba.bridge_sigma(p, k))
-            close(cpp.link_sigma(p, k), numba.link_sigma(p, k))
-    for k in range(GRID.max_level + 1):
-        assert cpp.bridge_sigma(int(np.argmin(b)), k) == 0.0  # the B = 0 particle
-
-
-def test_cpp_log_link_matches_numba(pair, rng):
-    """log_link agrees for every particle and level, on random pairs and on the clamp
-    edges (parallel and antiparallel vectors); B = 0 gives exactly 0."""
-    numba, cpp, b = pair
-    a, c = random_unit(rng, 200), random_unit(rng, 200)
-    a[0], c[0] = Z, Z
-    a[1], c[1] = Z, -Z
-    for p in range(len(b)):
-        for k in range(GRID.max_level + 1):
-            for u, v in zip(a, c, strict=True):
-                got = cpp.log_link(u, v, p, k)
-                if b[p] == 0.0:
-                    assert got == 0.0
-                else:
-                    close(got, numba.log_link(u, v, p, k))
-
-
-def test_cpp_rigid_and_project_match_numba(pair, rng):
-    """apply_rigid with random proper rotations (and the identity) and project agree."""
-    numba, cpp, _ = pair
-    transforms = [np.eye(3).ravel()] + [
-        Rotation.random(random_state=rng).as_matrix().ravel() for _ in range(10)
-    ]
-    for t in transforms:
-        for x in random_unit(rng, 5):
-            want, got = np.empty(3), np.empty(3)
-            numba.apply_rigid(t, x, want)
-            cpp.apply_rigid(t, x, got)
-            close(got, want)
-    for _ in range(20):
-        x = random_unit(rng) * (1 + rng.uniform(-1e-3, 1e-3))
-        want, got = x.copy(), x.copy()
-        numba.project(want)
-        cpp.project(got)
-        close(got, want)

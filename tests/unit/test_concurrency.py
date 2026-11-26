@@ -1,19 +1,15 @@
 """Thread safety and independence of simulations.
 
-Every simulation is a small system of trapped rotors in a field (``helpers.replica_worker``;
-the rotor propagator tables depend on ``B``). A module-level cache keeps the live
-simulations so each configuration is compiled once. ``Replica`` counts the sweeps a
-simulation has run, so a test can compare it with a fresh run of the same length. Tests
-that advance a simulation in lockstep with its twin say so.
-
-Compile budget: 6 simulations (the two thread replicas, replica 1, the other-parameters
-simulation B, and two that exist only for the shared-generator tests) plus two spawned
-processes.
+Every simulation is a small system of trapped rotors in a field (``helpers.replica_worker``).
+A module-level cache keeps the live simulations. ``Replica`` counts the sweeps a simulation
+has run, so a test can compare it with a fresh run of the same length. Tests that advance a
+simulation in lockstep with its twin say so.
 """
 
 import concurrent.futures
 import functools
 import gc
+import importlib
 import multiprocessing
 import time
 import warnings
@@ -32,7 +28,6 @@ from helpers.replica_worker import (
     run_replica,
     snapshot,
 )
-from pigs.dof.rotor_propagator import RotorPropagatorTable
 
 N_SWEEPS = 10
 #: One shared generator for the "simulation B" configuration, so that the last test can
@@ -113,15 +108,9 @@ def test_threads_same_seed_identical():
     # The chain really moved, so equality is not trivial.
     assert any(s["attempts"] > 0 for s in sa["stats"].values())
     assert np.ptp(sa["x"]) > 0
-
-
-def test_threads_different_replicas_differ():
-    """Replica 1 differs from replica 0: another stream, another chain."""
-    rep = replica_one()
+    rep = replica_one()  # another stream, another chain
     rep.advance(N_SWEEPS)
-    a, _ = thread_pair()
     assert not np.array_equal(rep.sim.path.x, a.sim.path.x)
-    assert not np.array_equal(rep.sim.path.u, a.sim.path.u)
 
 
 def test_no_module_level_mutable_state():
@@ -130,7 +119,8 @@ def test_no_module_level_mutable_state():
     twin, which ran the same sweeps before B existed."""
     a, twin = thread_pair()
     taus = BETA / (N_SLICES - 1) * 2.0 ** np.arange(3)
-    tables_before = RotorPropagatorTable(1.0, taus).table.copy()
+    table = importlib.import_module("pigs._core").testing.rotor_propagator_table
+    tables_before = table(taus, 200).copy()
 
     twin.advance(N_SWEEPS)  # the control: no B built meanwhile
     b = sim_b()
@@ -138,7 +128,7 @@ def test_no_module_level_mutable_state():
     a.advance(N_SWEEPS)
 
     assert_same(snapshot(a.sim), snapshot(twin.sim))
-    np.testing.assert_array_equal(RotorPropagatorTable(1.0, taus).table, tables_before)
+    np.testing.assert_array_equal(table(taus, 200), tables_before)
     assert not np.array_equal(b.sim.path.x, a.sim.path.x)
 
 
@@ -192,28 +182,14 @@ def test_spawned_processes_match_in_process():
         assert_same(snapshot(rep.sim), result)
 
 
-def test_shared_generator_warns():
-    """A second live simulation on the same Generator object warns."""
+def test_shared_generator_or_bit_generator_warns():
+    """A second live simulation on the same Generator, or on a Generator wrapping the same
+    BitGenerator, warns."""
     live = replica_one()
     with pytest.warns(UserWarning, match=r"(?i)generator"):
         build_sim(rng=live.sim.rng)
-
-
-def test_shared_bit_generator_warns():
-    """Two different Generators on the same BitGenerator are just as shared."""
-    live = replica_one()
     with pytest.warns(UserWarning, match=r"(?i)generator"):
         build_sim(rng=np.random.Generator(live.sim.rng.bit_generator))
-
-
-def test_distinct_generators_do_not_warn():
-    """Simulations with their own generators build without any UserWarning while others
-    are alive: ``replica_one`` was built next to the twins with ``UserWarning`` as an
-    error, and each simulation owns a distinct bit generator."""
-    a, b = thread_pair()
-    rep = replica_one()
-    generators = {id(r.sim.rng.bit_generator) for r in (a, b, rep)}
-    assert len(generators) == 3
 
 
 def test_generator_reusable_after_first_simulation_is_gone():

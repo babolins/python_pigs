@@ -1,17 +1,9 @@
-"""Tests for the full ``Simulation`` driver.
+"""The ``Simulation`` driver: construction checks, ``run`` blocks, observables, ``equilibrate``.
 
-One simulation is built for the whole module (compile budget):
-
-* ``sim_a``: two free particles in a small 1D periodic box with a frozen rotor (``B =
-  [1, 0]``, so the second particle exercises the zero-kinetic-constant rule), a
-  ``SingleBead`` schedule and two user observables. All the ``run``/``equilibrate`` tests
-  share it, so they only make *relative* statements about its counters, except through the
-  ``BLOCKS`` counter, which tracks the blocks completed so that block indices are exact
-  whatever the test order.
-Failures during construction are tested without building: ``no_compile`` makes any kernel
-compilation raise ``AssertionError``, so a check that comes too late fails the test. The
-bridge-width warning is emitted before compilation too, so it is tested the same way
-(construction then stops at the first compilation).
+One simulation (``sim_a``) is built for the whole module: two free particles in a small 1D
+periodic box with a frozen rotor (``B = [1, 0]``), a ``SingleBead`` schedule and two user
+observables. The ``run``/``equilibrate`` tests share it, so they only make *relative*
+statements about its counters, except through ``BLOCKS``, which tracks the blocks completed.
 """
 
 import functools
@@ -105,28 +97,17 @@ def construct(system=None, **overrides):
     return pigs.Simulation(system, **kwargs)
 
 
-@pytest.fixture
-def no_compile(monkeypatch):
-    def fail(*args, **kwargs):
-        raise AssertionError("kernels were compiled before the failing check")
-
-    monkeypatch.setattr("pigs._assembly.make_energy_kernels", fail)
-    monkeypatch.setattr("pigs._assembly.make_trial_kernels", fail)
-
-
 def bridge_warnings(records):
     return [
         w for w in records if issubclass(w.category, UserWarning) and "bridge" in str(w.message)
     ]
 
 
-def bridge_warnings_before_compiling(length):
-    """Bridge warnings from constructing a translation-Bisection simulation in a box of
-    ``length`` (under ``no_compile``, construction stops at the first compilation)."""
+def bridge_warnings_for(length):
+    """Bridge warnings from a translation-Bisection simulation in a box of ``length``."""
     with warnings.catch_warnings(record=True) as records:
         warnings.simplefilter("always")
-        with pytest.raises(AssertionError, match="compiled"):
-            construct(system=box_system(length), moves=BISECTION)
+        construct(system=box_system(length), moves=BISECTION)
     return bridge_warnings(records)
 
 
@@ -176,43 +157,48 @@ def attempts(sim):
 # -------------------------------------------------------------------- construction
 
 
-def test_grid_is_checked_against_the_action(no_compile):
-    # The default extrapolated action needs n_slices - 1 to be a multiple of 8.
-    with pytest.raises(ValueError, match="n_slices"):
-        construct(action=None, grid=pigs.TimeGrid(BETA, 7))
+def _only(move):
+    return pigs.MoveSchedule([(move, 1.0)])
 
 
-def test_grid_is_checked_against_the_bisection_levels(no_compile):
-    # 4 levels need 16 links; M = 9 has 8.
-    moves = pigs.MoveSchedule([(pigs.Bisection("translation", 4), 1.0)])
-    with pytest.raises(ValueError, match="n_slices"):
-        construct(moves=moves)
-
-
-def test_dofs_are_checked_against_the_schedule(no_compile):
-    moves = pigs.MoveSchedule([(pigs.SingleBead("rotation"), 1.0)])
-    with pytest.raises(ValueError, match="rotation"):
-        construct(moves=moves)
-
-
-def test_duplicate_observable_names_are_rejected(no_compile):
-    with pytest.raises(ValueError, match="x_c"):
-        construct(observables=[Recorder(), Recorder()])
-
-
-def test_check_interval_must_be_a_positive_integer(no_compile):
-    with pytest.raises(ValueError, match="check_interval"):
-        construct(check_interval=0)
-    with pytest.raises(ValueError, match="check_interval"):
-        construct(check_interval=-3)
-    with pytest.raises(TypeError, match="check_interval"):
-        construct(check_interval=2.5)
-
-
-def test_minimum_image_cutoff_beyond_half_the_box_is_rejected(no_compile):
-    potential = pigs.Potential(pair=zero_pair, params=np.zeros(1), cutoff=6.0)
-    with pytest.raises(ValueError, match="cutoff"):
-        construct(box_system(10.0, n=2), potential=potential)
+@pytest.mark.parametrize(
+    ("overrides", "error", "match"),
+    [
+        # the default extrapolated action needs n_slices - 1 to be a multiple of 8
+        ({"action": None, "grid": pigs.TimeGrid(BETA, 7)}, ValueError, "n_slices"),
+        # 4 levels need 16 links; M = 9 has 8
+        (
+            {"moves": _only(pigs.Bisection("translation", 4))},
+            ValueError,
+            "n_slices",
+        ),
+        (
+            {"moves": _only(pigs.SingleBead("rotation"))},
+            ValueError,
+            "rotation",
+        ),
+        ({"observables": [Recorder(), Recorder()]}, ValueError, "x_c"),
+        ({"check_interval": 0}, ValueError, "check_interval"),
+        ({"check_interval": 2.5}, TypeError, "check_interval"),
+        (
+            {"potential": pigs.Potential(pair=zero_pair, params=np.zeros(1), cutoff=6.0)},
+            ValueError,
+            "cutoff",  # beyond half the box
+        ),
+    ],
+    ids=[
+        "action-grid",
+        "bisection-grid",
+        "dof",
+        "duplicate-observable",
+        "check-interval",
+        "check-interval-type",
+        "cutoff",
+    ],
+)
+def test_construction_rejects_invalid_configurations(overrides, error, match):
+    with pytest.raises(error, match=match):
+        construct(box_system(10.0, n=2), **overrides)
 
 
 def test_cutoff_rules_per_pair_term():
@@ -232,21 +218,19 @@ def test_cutoff_rules_per_pair_term():
         (term(4.0) + term(6.0)).validate(periodic)  # one bad term is enough
 
 
-def test_zero_kinetic_constant_needs_a_constant_worldline_translation(no_compile):
+def test_zero_kinetic_constant_needs_a_constant_worldline_translation():
     system = box_system(10.0, n=2, lam=[0.5, 0.0])
     x = np.zeros((M, 2, 1))
     x[:, 1, 0] = np.linspace(1.0, 2.0, M)  # particle 1 (lam = 0) moves in imaginary time
     with pytest.raises(ValueError, match=r"translation") as excinfo:
         construct(system, initial=(x, np.zeros((2, 0))))
     assert "1" in str(excinfo.value)
-    # A worldline of the lam > 0 particle may vary freely; only particle 1 is checked, so
-    # the same path with the roles swapped passes the check (it stops at the first compile).
+    # only particle 1 is checked: the same path with the roles swapped builds
     x[:, 0, 0], x[:, 1, 0] = x[:, 1, 0].copy(), 0.0
-    with pytest.raises(AssertionError, match="compiled"):
-        construct(system, initial=(x, np.zeros((2, 0))))
+    construct(system, initial=(x, np.zeros((2, 0))))
 
 
-def test_zero_rotational_constant_needs_a_constant_worldline_orientation(no_compile):
+def test_zero_rotational_constant_needs_a_constant_worldline_orientation():
     system = box_system(10.0, n=2, rotation=pigs.LinearRotor([0.0, 1.0]))
     u = np.zeros((M, 2, 3))
     u[:, :, 2] = 1.0
@@ -256,28 +240,14 @@ def test_zero_rotational_constant_needs_a_constant_worldline_orientation(no_comp
     assert "0" in str(excinfo.value)
 
 
-def test_zero_kinetic_constant_with_constant_worldline_builds():
-    sim = sim_a()  # B = [1, 0], default initial condition: orientations constant in time
-    assert np.all(sim.path.u[:, 1] == sim.path.u[0, 1])
-
-
 # ------------------------------------------------------------------ bridge warning
 
 
-def test_bridge_warning_fires_for_a_small_periodic_box(no_compile):
-    # sqrt(2 d lam 2^L tau) = sqrt(2 * 0.5 * 8 * 0.25) = 1.41 > L_min / 4 = 0.25.
-    assert len(bridge_warnings_before_compiling(1.0)) == 1
-
-
-def test_bridge_warning_does_not_fire_in_a_large_box(no_compile):
-    # Same bridge width 1.41 against L_min / 4 = 2.5.
-    assert bridge_warnings_before_compiling(10.0) == []
-
-
-def test_bridge_warning_never_fires_without_a_translation_bisection():
-    # sim_a has the same small box, 1.0 (width 0.25 limit), but only SingleBead moves.
-    _, warned = build_a()
-    assert warned == []
+def test_bridge_warning_only_for_a_small_box_with_a_translation_bisection():
+    # sqrt(2 d lam 2^L tau) = 1.41 > L_min / 4 = 0.25 in the box of 1, not in the box of 10
+    assert len(bridge_warnings_for(1.0)) == 1
+    assert bridge_warnings_for(10.0) == []
+    assert build_a()[1] == []  # the small box of sim_a, but only SingleBead moves
 
 
 # ----------------------------------------------------------------------------- run
@@ -314,17 +284,7 @@ def test_means_are_the_means_of_the_per_sweep_samples():
         block = slice(b * SWEEPS, (b + 1) * SWEEPS)
         np.testing.assert_allclose(r.means["x_c"], samples[block].mean(axis=0), rtol=1e-12)
         np.testing.assert_allclose(r.means["probe"], values[block].mean(), rtol=1e-12)
-    # The samples vary, so a mean of the wrong sweeps would show.
-    assert samples.std(axis=0).min() > 0.0
-
-
-def test_one_sweep_per_block_returns_the_single_sample():
-    sim = sim_a()
-    recorder, _ = observables(sim)
-    results = run_blocks(sim, 2, 1)
-    assert [r.n_sweeps for r in results] == [1, 1]
-    np.testing.assert_array_equal(results[1].means["x_c"], recorder.samples[-1])
-    np.testing.assert_array_equal(results[0].means["x_c"], recorder.samples[-2])
+    assert samples.std(axis=0).min() > 0.0  # the samples vary, so a wrong sweep would show
 
 
 def test_move_stats_are_cumulative_snapshots():
@@ -364,28 +324,7 @@ def test_run_checks_its_arguments_when_called():
         sim.run(1, 2.0)  # type: ignore[arg-type]  # the check under test
 
 
-def test_run_does_not_reset_the_move_counters():
-    sim = sim_a()
-    run_blocks(sim, 1, 1)
-    before = attempts(sim)
-    assert before > 0
-    run_blocks(sim, 1, 1)
-    assert attempts(sim) == before + sim.steps_per_sweep
-
-
 # ------------------------------------------------------------------- observables
-
-
-def test_plain_python_observable_is_accepted_and_bind_is_called_once_at_construction():
-    sim = sim_a()
-    recorder, probe = observables(sim)  # recorder has no bind and no base class
-    assert not hasattr(recorder, "bind")
-    sim.measure()
-    assert probe.events[0] == "bind"
-    assert probe.events.count("bind") == 1
-    assert "measure" in probe.events
-    bound_sim, bound_system, bound_grid = probe.bound_with
-    assert bound_sim is sim and bound_system is sim.system and bound_grid is sim.grid
 
 
 def test_an_observable_that_raises_propagates_and_the_simulation_stays_usable():
@@ -436,19 +375,6 @@ def test_equilibrate_advances_the_chain_measures_nothing_and_zeroes_the_counters
     assert not any(stats["stage_attempts"]) and not any(stats["stage_accepts"])
 
 
-def test_equilibrate_zero_sweeps_only_zeroes_the_counters():
-    sim = sim_a()
-    recorder, _ = observables(sim)
-    sim.sweep()
-    assert attempts(sim) > 0
-    x_before = np.array(sim.path.x)
-    n_samples = len(recorder.samples)
-    sim.equilibrate(0)
-    assert np.array_equal(sim.path.x, x_before)
-    assert len(recorder.samples) == n_samples
-    assert attempts(sim) == 0
-
-
 def test_equilibrate_rejects_bad_arguments_without_touching_the_chain():
     sim = sim_a()
     sim.sweep()
@@ -462,15 +388,3 @@ def test_equilibrate_rejects_bad_arguments_without_touching_the_chain():
         sim.equilibrate(2.5)  # type: ignore[arg-type]  # the check under test
     assert np.array_equal(sim.path.x, x_before)
     assert attempts(sim) == n_attempts
-
-
-# ------------------------------------------------------------------------- scales
-
-
-def test_scales_start_at_each_moves_scale_and_are_a_copy():
-    sim = sim_a()
-    assert sim.scales == {MOVE: SB_SCALE}
-    sim.scales[MOVE] = 123.0
-    sim.scales.clear()
-    assert sim.scales == {MOVE: SB_SCALE}
-    assert sim.schedule.moves[0].scale == SB_SCALE

@@ -21,9 +21,9 @@ class MixedEnergy(ObservableBase):
     ``E_mix = (E_L(R_0) + E_L(R_{M-1})) / 2`` with ``E_L = V + kinetic_local`` (mixed
     estimator at the two ends), ``V_c`` is the potential at the centre slice, and
     ``T = E_mix - V_c``. ``V`` at each end and ``V_c`` come from ``view.v_slice``;
-    ``kinetic_local`` comes from the simulation's trial kernels, fetched in :meth:`bind`
-    together with the trial parameters, ``lam``, ``B`` and the species. All three values
-    are divided by ``N``. :meth:`measure` raises ``RuntimeError`` before :meth:`bind`.
+    ``kinetic_local`` comes from the simulation's C++ engine, fetched in :meth:`bind`. All
+    three values are divided by ``N``. :meth:`measure` raises ``RuntimeError`` before
+    :meth:`bind`.
     """
 
     name = "energy"
@@ -32,24 +32,16 @@ class MixedEnergy(ObservableBase):
     _bound: tuple[Any, ...] | None = None
 
     def bind(self, simulation: Simulation, system: System, grid: TimeGrid) -> None:
-        self._bound = (
-            simulation.trial_kernels.kinetic_local,
-            simulation.trial.params,
-            system.lam_array(),
-            system.B_array(),
-            system.species_array(),
-            system.n_particles,
-            grid.center_slice,
-        )
+        self._bound = (simulation._engine.kinetic_local, system.n_particles, grid.center_slice)
 
     def measure(self, view: PathView) -> np.ndarray:
         if self._bound is None:
             raise RuntimeError("MixedEnergy.measure called before bind")
-        kinetic_local, params, lam, b, species, n, center = self._bound
+        kinetic_local, n, center = self._bound
         (x0, u0), (x1, u1) = view.ends()
         e_mix = 0.0
         for s, x, u in ((0, x0, u0), (-1, x1, u1)):
-            e_mix += 0.5 * (view.v_slice[s] + kinetic_local(x, u, lam, b, species, params))
+            e_mix += 0.5 * (view.v_slice[s] + kinetic_local(x, u))
         v_c = view.v_slice[center]
         return np.array([v_c, e_mix - v_c, e_mix]) / n
 

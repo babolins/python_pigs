@@ -806,7 +806,7 @@ src/pigs/
   action/        primitive and extrapolated actions
   potentials/    potential definitions, built-ins, energy-cache kernels
   trial/         trial wavefunctions
-  moves/         bisection, single bead, rigid, schedule / compiled sweep
+  moves/         bisection, single bead, rigid, schedule (configuration; the engine is C++)
   observables/   built-in observables
   analysis/      error analysis
   testing.py     contract checkers for user components
@@ -870,10 +870,11 @@ and on demand.
   $[0, 1)$. Counters are `int64`.
 - **New moves need detailed-balance tests** (`tests/unit/test_moves_detailed_balance.py`)
   that check the sampled distribution against an exact one on a small system.
-- **New degrees of freedom** implement the `DOFKernels` bundle (`pigs/dof/base.py`).
-  Every move then works with them unchanged.
-- **New actions** implement `Action` (`pigs/action/base.py`), and must state their
-  requirement on the number of slices in `validate`.
+- **New degrees of freedom** are C++ classes with the kernels listed in `DegreeOfFreedom`
+  (`pigs/dof/base.py`). Every move then works with them unchanged.
+- **New actions** are C++ classes with an `Action` configuration class
+  (`pigs/action/base.py`), which must state their requirement on the number of slices in
+  `validate`.
 
 ---
 

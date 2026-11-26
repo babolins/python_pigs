@@ -15,32 +15,31 @@ src/pigs/
   accumulators.py          BlockAccumulator: running block means of observables
   state.py                 get_state / set_state helpers, version tag, RNG state
   testing.py               check_potential, check_trial (contract checkers for users)
-  _assembly.py             kernel assembly and pre-compilation checks for Simulation
+  _assembly.py             C++ engine assembly and pre-compilation checks for Simulation
   _validation.py           argument checks shared by the configuration classes
   dof/
-    base.py                DegreeOfFreedom interface and the DOFKernels bundle
+    base.py                DegreeOfFreedom interface (configuration for the C++ DOF kernels)
     translation.py         Translation
     linear_rotor.py        LinearRotor
-    rotor_propagator.py    free-rotor propagator: table build and lookup
   action/
-    base.py                Action interface and ActionKernels
-    primitive.py           PrimitiveAction, and the coarse trapezoid shared by all actions
+    base.py                Action interface (configuration for the C++ actions)
+    primitive.py           PrimitiveAction
     extrapolated.py        ExtrapolatedAction (6th-order block weight)
   potentials/
     base.py                Potential, composition, CustomPotential
     library.py             built-in potentials
-    kernels.py             energy-cache strategies and the delta / commit kernel factories
+    kernels.py             energy-cache arrays and the per-bead energy kernel factory
     lattice_sums.py        Ewald lattice sums (dipolar coupling tensors)
   trial/
     base.py                TrialWavefunction (Jastrow terms, composition), ConstantTrial, CustomTrial
     kernels.py             log_ratio and kinetic_local kernel factory
     library.py             built-in trial wavefunctions
   moves/
-    base.py                Move interface, MoveState, MoveScratch, MoveStats, counters
+    base.py                Move interface, MoveStats, counters
     bisection.py           Bisection
     single_bead.py         SingleBead
     rigid.py               RigidMove
-    schedule.py            MoveSchedule, the compiled sweep dispatcher, default_schedule
+    schedule.py            MoveSchedule, default_schedule
   observables/
     base.py                Observable protocol, ObservableBase
     energy.py              MixedEnergy, CenterPotential
@@ -70,9 +69,9 @@ docs/                      this documentation (Sphinx, MyST markdown)
 
 The top-level classes (`System`, `Simulation`, the potentials, trial functions and
 observables) are plain Python objects that validate their input. `Simulation.__init__`
-calls `_assembly.assemble`, which asks each component to build its compiled kernels in a
-fixed order: DOF kernels, energy kernels, action kernels, trial kernels, each move's kernel,
-and finally the schedule's `run_steps`, which closes over all of them (see
+calls `_assembly.assemble`, which builds the C++ `Engine` (`pigs._cpp.build_engine`): the
+DOF, action, energy and trial objects, then the moves and the schedule, all owned by the
+engine (see
 [Compilation](../how-it-works/compilation.md)). Components never import each other's
 kernels directly. They receive them as arguments of a factory, which keeps the dependencies
 one-way: `dof` and `action` know nothing of potentials, and potentials and trial functions
@@ -92,5 +91,5 @@ everything with a leading underscore, including `pigs._kernels`, is internal.
   `SharedSimulation`, a compiled simulation restored to its just-built state for each test;
 - `physics.py`: potentials and trial terms that exist only for tests, and the shared
   physics systems;
-- `allocations.py`, `replica_worker.py`, `sphere.py`: allocation counting, the process-pool
-  worker of the concurrency tests, and independent sphere utilities.
+- `replica_worker.py`, `sphere.py`: the process-pool worker of the concurrency tests, and
+  independent sphere utilities.

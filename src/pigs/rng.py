@@ -1,9 +1,9 @@
 """Random number generator helpers.
 
 The library does not implement a random number generator. Any
-:class:`numpy.random.Generator` is accepted (built on any NumPy ``BitGenerator``); Numba
-kernels draw from it directly. These helpers only choose a default and derive independent
-per-replica streams from a seed.
+:class:`numpy.random.Generator` is accepted (built on any NumPy ``BitGenerator``); the C++
+engine draws from its bit generator directly. These helpers only choose a default and derive
+independent per-replica streams from a seed.
 
 A :class:`~pigs.simulation.Simulation` takes ownership of its generator: never share one
 generator between simulations running in different threads.

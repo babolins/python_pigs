@@ -20,7 +20,7 @@ A system needs at least one DOF. Equality of systems is identity.
 
 ## Translation and rotation
 
-{py:class}`pigs.Translation` is a particle moving in `ndim` dimensions with
+{py:class}`pigs.Translation` is a particle moving in `ndim` (1, 2 or 3) dimensions with
 $\lambda = \hbar^2/2m$ (`lam`) and a boundary condition. {py:class}`pigs.LinearRotor` is
 a linear rotor with orientation vector $\mathbf u\in\mathbb R^3$, $|\mathbf u| = 1$, and
 rotational constant $B = \hbar^2/2I$. Each is optional: a particle may do both (a polar

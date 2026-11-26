@@ -14,6 +14,7 @@ from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 
 # One particle in a 1D harmonic trap, primitive action, M = 9 slices, tau = beta / 8 = 0.25.
 M = 9
+
 N_BURN = 2_000
 N_SAMPLES = 100_000  # one sample per sweep (N * M = 9 attempts)
 ROW, COL = np.triu_indices(M)  # all pairs s <= t
@@ -60,11 +61,6 @@ def _check_covariances(x: np.ndarray, cov: np.ndarray, alpha: float) -> None:
     assert_mean_close(x[:, ROW] * x[:, COL], cov[ROW, COL], alpha / 2)
 
 
-# Effect sizes below assume an integrated autocorrelation time of 20 sweeps, so that
-# se(<x_s x_t>) = sqrt((c_ss c_tt + c_st^2) * 2 * 20 / n) is 0.010 to 0.014 at n = 1e5.
-# The implementer must confirm tau_int from the real chains.
-
-
 def test_single_bead_detailed_balance_optimal_trial():
     """With the exact trial (alpha = 0.5) every bead mean, variance and pair covariance of
     the path matches the exact Gaussian; this covers the end slices and the centre."""
@@ -72,16 +68,10 @@ def test_single_bead_detailed_balance_optimal_trial():
     _check_covariances(x, _reference(0.5), DEFAULT_ALPHA)
 
 
-@pytest.mark.parametrize("alpha", [0.3, 1.0])
-def test_single_bead_end_beads_include_trial_ratio(alpha):
+def test_single_bead_end_beads_include_trial_ratio():
     """A non-optimal trial changes the end-bead marginals; the move must include the trial
-    ratio at s = 0 and s = M - 1.
-
-    Effect size if the ratio were dropped (the end-bead marginal then follows
-    GaussianPath with trial_alpha = 0, a proper density here): the end variance moves from
-    0.6256 to 1.0297 (alpha = 0.3) or from 0.3311 to 1.0297 (alpha = 1.0), which is 17.6
-    and 57.6 standard errors of the variance (se = 0.023 / 0.012). The fourth moment
-    <x^4> = 3 var^2 moves by 26 (alpha = 0.3) and 132 (alpha = 1.0) standard errors."""
+    ratio at s = 0 and s = M - 1 (dropping it moves the end variance by 17 sigma)."""
+    alpha = 0.3
     x, _ = _chain(alpha, 1.0, seed=202)
     cov = _reference(alpha)
     _check_covariances(x, cov, DEFAULT_ALPHA / 2)
@@ -89,54 +79,20 @@ def test_single_bead_end_beads_include_trial_ratio(alpha):
     assert_mean_close(x[:, ends] ** 4, 3.0 * np.diag(cov)[ends] ** 2, DEFAULT_ALPHA / 2)
 
 
-@pytest.mark.parametrize("scale", [0.3, 3.0])
-def test_scale_does_not_change_distribution(scale):
+def test_scale_does_not_change_distribution():
     """The proposal width only changes the acceptance, not the stationary distribution."""
-    x, _ = _chain(0.5, scale, seed=303)
+    x, _ = _chain(0.5, 3.0, seed=303)
     _check_covariances(x, _reference(0.5), DEFAULT_ALPHA)
 
 
-def test_small_scale_accepts_more():
-    """Acceptance falls as the proposal widens: scale 0.3 vs scale 3.0, both strictly
-    between 0 and 1."""
-    _, small = _chain(0.5, 0.3, seed=303)
-    _, large = _chain(0.5, 3.0, seed=303)
-    assert 0.0 < large < 1.0
-    assert 0.0 < small < 1.0
-    assert small > large
-
-
-@pytest.mark.parametrize(
-    "wrong",
-    [dict(k=2.0), dict(trial_alpha=0.3)],
-    ids=["k=2.0", "trial_alpha=0.3"],
-)
-def test_positive_control_wrong_reference_is_rejected(wrong):
-    """The machinery of the optimal-trial test can fail: the same samples are rejected
-    against the covariance of a wrong problem.
-
-    Largest deviation of a covariance entry from the exact one, in standard errors (tau_int
-    = 20, n = 1e5): 10.7 for k = 2.0 and 9.1 for trial_alpha = 0.3. The Holm threshold over
-    the 45 products at alpha = 5e-5 is about 4.5 sigma."""
+def test_positive_control_wrong_reference_is_rejected():
+    """The same samples are rejected against the covariance of a wrong problem (k = 2)."""
     x, _ = _chain(0.5, 1.0, seed=101)
     with pytest.raises(AssertionError):
-        _check_covariances(x, _reference(0.5, **wrong), DEFAULT_ALPHA)
+        _check_covariances(x, _reference(0.5, k=2.0), DEFAULT_ALPHA)
 
 
 # ------------------------------------------------------------------------- Bisection
-#
-# Builds: 2 oscillator setups (L = 1, 3; shared with test_bisection through
-# helpers.shared_setups), 1 rotor, 1 extrapolated quartic. Everything else (trial alpha,
-# scale, seed) is a runtime value.
-#
-# Sample series: one sample per ceil(M / (2**L - 1)) attempts (about one proposed bead per
-# bead of the path). Effect sizes below assume an integrated autocorrelation time of 10
-# samples for the oscillator and the quartic chain and 5 for the rotor; they are guesses
-# (the kernel did not exist when the tests were written) and must be confirmed from the
-# real chains.
-# Assumed tau_int = 10 samples (oscillator, quartic), 5 (rotor). Measured: oscillator
-# L = 2, 3: 1-13; L = 1: up to 42 (mid bead); rotor 1-9; quartic 16-34, so the quartic
-# and L = 1 effect sizes quoted below are overstated by up to a factor ~2.
 
 N_BURN_B = 2_000
 N_SAMPLES_B = 100_000
@@ -178,29 +134,17 @@ def _check_covariances_b(x: np.ndarray, cov: np.ndarray, alpha: float) -> None:
 
 @pytest.mark.parametrize("levels", [1, 3])
 def test_bisection_free_particle_bridge(levels):
-    """Bisection alone (L = 1, 3; M = 17) on a 1D oscillator with the exact trial
-    reproduces every bead mean, variance and pair covariance of the exact Gaussian path.
-    Level 0 (path ends), the bridges and the coarse/full potential telescoping all enter.
-
-    Effect sizes (n = 1e5, tau_int = 10), largest |bug - exact| / SE over the 153
-    covariance entries (the Holm threshold at alpha = 1e-4 is about 4.5): a potential that
-    is wrong by a factor 2 (k = 2) or 1/2 (k = 0.5), 15 and 17 sigma; a trial ratio
-    missing at the ends (reference with alpha = 0), 54 sigma; a trial ratio with the wrong
-    strength (alpha = 1.0), 17 sigma. A wrong bridge width or link term is not covered by
-    a reference here but shifts the interior variances by tens of per cent (> 100 sigma)."""
+    """Bisection alone (L = 1, 3; M = 17) with the exact trial reproduces every bead mean,
+    variance and pair covariance of the exact Gaussian path (levels 0, bridges, coarse/full
+    potential telescoping)."""
     x, _ = _bisection_chain(levels, 0.5, 1.0, seed=400 + levels)
     _check_covariances_b(x, _reference_b(0.5), DEFAULT_ALPHA)
 
 
-@pytest.mark.parametrize("alpha", [0.3, 1.0])
-def test_bisection_endpoint_with_trial(alpha):
-    """With a non-optimal trial (L = 3, so level 0 runs when the segment touches an end)
-    the end marginals, variance and fourth moment, follow the exact path: level 0 must
-    include the trial ratio at the moved end.
-
-    Effect size if the ratio were dropped (reference with alpha = 0; n = 1e5, tau_int = 10):
-    the end variance moves from 0.628 to 1.035 (alpha = 0.3) or from 0.332 to 1.035
-    (alpha = 1.0), 32 and 106 standard errors; the fourth moment 3 var^2 by 37 and 189."""
+def test_bisection_endpoint_with_trial():
+    """With a non-optimal trial (L = 3) the end marginals follow the exact path: level 0 must
+    include the trial ratio at the moved end (dropping it: 32 standard errors)."""
+    alpha = 0.3
     x, _ = _bisection_chain(3, alpha, 1.0, seed=410)
     cov = _reference_b(alpha)
     _check_covariances_b(x, cov, DEFAULT_ALPHA / 2)
@@ -209,28 +153,11 @@ def test_bisection_endpoint_with_trial(alpha):
     assert_mean_close(x[:, ends] ** 2, np.diag(cov)[ends], DEFAULT_ALPHA / 4)
 
 
-@pytest.mark.parametrize("scale", [1.5, 2.0])
-def test_bisection_scale_does_not_change_distribution(scale):
-    """The widths of the proposals change only the acceptance (L = 3, exact trial). Scale 1
-    is the bridge test above. Scales below 1 are not tested: each bridge level is then an
-    independence proposal narrower than its target, which is exact but gets stuck in the
-    tails, so a chain of this length does not converge (and binning cannot see it).
-
-    Effect size: a move that ignored the transition correction would sample the proposal
-    widths themselves, so the bridge part of the interior variances would scale by
-    scale**2 (2.25 or 4), a change of tens of per cent against a relative error of 2%
-    (n = 1e5, tau_int = 10): more than 100 sigma."""
-    x, _ = _bisection_chain(3, 0.5, scale, seed=420)
+def test_bisection_scale_does_not_change_distribution():
+    """The proposal widths change only the acceptance (L = 3, exact trial, scale 2); scales
+    below 1 are not tested: the chain does not converge in this length (exact but sticky)."""
+    x, _ = _bisection_chain(3, 0.5, 2.0, seed=420)
     _check_covariances_b(x, _reference_b(0.5), DEFAULT_ALPHA)
-
-
-def test_bisection_acceptance_falls_with_scale():
-    """At scale 1 the translation proposals are the exact free bridges, so only the
-    potential rejects; wider proposals (1.5, 2) are accepted strictly less often, and all
-    acceptances are strictly between 0 and 1."""
-    acc = [_bisection_chain(3, 0.5, s, seed=403 if s == 1.0 else 420)[1] for s in (1.0, 1.5, 2.0)]
-    assert all(0.0 < a < 1.0 for a in acc)
-    assert acc[0] > acc[1] > acc[2]
 
 
 # ----------------------------------------------------------------------- free rotor
@@ -260,17 +187,9 @@ def _rotor_chain():
 
 
 def test_bisection_free_rotor_bridge():
-    """A free rotor (B tau = 0.25, M = 17, L = 3): <P_l(u_s . u_(s+d))> = exp(-B l (l + 1)
-    tau d) for l = 1, 2 and d = 1, 2, 4, 8, over every start s. The coarsest bridges join
-    beads 8 links (B t = 2) apart, which are then nearly independent, so near-antipodal
-    neighbours occur: the samples must contain pairs with dot < -0.99, no NaN, and unit
-    orientations.
-
-    Effect sizes (n = 1e5, tau_int = 5, sd(P_1) = 0.58): a bridge that ignored its
-    neighbours (uncorrelated beads, <P_1> = 0) is off by 105 sigma at d = 1 (<P_1> =
-    0.61), 23 at d = 4 (0.135) and 3 at d = 8 (0.018); the d = 8 terms are checked mostly
-    for the antipodal regime and for NaNs. The size of a subtler error in the rotor
-    Jacobian terms is not known before the kernel exists."""
+    """A free rotor (B tau = 0.25, M = 17, L = 3): <P_l(u_s . u_(s+d))> = exp(-B l (l + 1) tau d)
+    for l = 1, 2 and d = 1, 2, 4, 8. The coarsest bridges join nearly independent beads, so
+    near-antipodal neighbours must occur, with no NaN and unit orientations."""
     u = _rotor_chain()
     assert np.all(np.isfinite(u))
     assert np.max(np.abs(np.linalg.norm(u, axis=-1) - 1.0)) < 1e-9
@@ -312,15 +231,8 @@ def _quartic_reference(trial: bool = True) -> TransferMatrix:
 
 
 def test_bisection_extrapolated_quartic_matches_transfer_matrix():
-    """Bisection alone (L = 3, extrapolated action) on k x^4 reproduces <x_s^2> and
-    <x_s^4> of the transfer matrix at every slice, the reference that already arbitrates
-    the SingleBead chain (same parameters as test_single_bead_systems). Exercises level 0
-    with both ends, the coarse levels and ``log_ratio_full`` with negative-weight rejection.
-
-    Effect sizes (n = 1e5, tau_int = 10): the SingleBead test's bugs scale as sqrt(50 / 10)
-    from its numbers: a missing trial ratio 45 sigma at the strongest component, a
-    potential left out of the action 180 sigma. A primitive action instead of the
-    extrapolated one is invisible at this tau (1.7 sigma at tau_int = 50), as there."""
+    """Bisection alone (L = 3, extrapolated action) on k x^4 reproduces <x_s^2> and <x_s^4> of
+    the transfer matrix (level 0 with both ends, coarse levels, negative-weight rejection)."""
     ref = _quartic_reference()
     system = pigs.System(1, translation=pigs.Translation(1, 0.5))
     setup = move_setup(

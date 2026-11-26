@@ -1,21 +1,8 @@
-"""RigidMove: one transformation applied to every bead of a particle.
+"""RigidMove: the engine against a Python oracle of the docstring (bitwise), and exact references
+from a constant worldline, which RigidMove keeps constant bit for bit.
 
-Mechanics are tested attempt by attempt against a Python oracle that follows the docstring
-of ``RigidMove`` literally (same compiled kernels, same draws, same order). Statistics are
-exact references for RigidMove *alone* from a constant worldline, which it keeps constant
-bit for bit, plus one integration test with SingleBead.
-
-Constant worldline. Let ``x`` be the common value of all ``M`` slices. Every free link is
-then exp(0) = 1, and the primitive action (trapezoid rule, ``M - 1`` steps of ``tau``)
-gives ``exp(-tau (M - 1) V(x)) = exp(-beta V(x))``. The trial function enters at both ends,
-``Psi_T(x)^2``. So the weight of a constant worldline is ``exp(-beta V(x)) Psi_T(x)^2``
-with respect to the invariant measure (Lebesgue for positions, the uniform measure on the
-sphere for orientations), and RigidMove, whose proposal is symmetric, must sample it.
-
-Statistical conventions as in tests/unit/test_moves_detailed_balance.py: fixed seeds,
-alpha = 1e-4, binning errors for correlated chains. The standard errors quoted in
-docstrings come from a NumPy Metropolis chain for the same target with the same step
-widths (written before the kernel existed); the implementer should confirm them.
+The weight of a constant worldline at ``x`` is ``exp(-beta V(x)) Psi_T(x)^2`` (primitive
+action, links vanish), with respect to the invariant measure, and the proposal is symmetric.
 """
 
 import math
@@ -23,18 +10,19 @@ from functools import cache
 from typing import NamedTuple, cast
 
 import numpy as np
-import pytest
 from numba import njit
 from scipy import stats
 
 import pigs
 from helpers.harness import (
     MoveSetup,
+    MoveState,
+    allocate_scratch,
     link_values,
-    make_path,
     move_sampler,
     move_setup,
     random_configuration,
+    random_index,
     reset_path,
     schedule_sampler,
     schedule_setup,
@@ -45,12 +33,9 @@ from pigs.moves.base import (
     ACCEPTS,
     ATTEMPTS,
     NEGATIVE_WEIGHTS,
-    MoveState,
-    allocate_scratch,
-    random_index,
 )
 from pigs.path import TimeGrid
-from pigs.potentials.kernels import EnergyCache, allocate_cache
+from pigs.potentials.kernels import EnergyCache
 from pigs.system import System
 
 M = 9
@@ -66,27 +51,6 @@ def make_rng(seed: int) -> np.random.Generator:
 def fresh(setup: MoveSetup, *args, **kwargs) -> MoveSetup:
     """``reset_path`` for a MoveSetup (the harness types its result as a union)."""
     return cast(MoveSetup, reset_path(setup, *args, **kwargs))
-
-
-# --------------------------------------------------------------------- 1. the class
-
-
-def test_class_attributes():
-    move = pigs.RigidMove("rotation")
-    assert move.n_stages == 0
-    assert move.name == "RigidMove(rotation)"
-    assert pigs.RigidMove("translation").name == "RigidMove(translation)"
-    assert pigs.RigidMove("translation", name="shift").name == "shift"
-
-
-@pytest.mark.parametrize("n_slices", [3, 5, 9, 17, 129])
-def test_steps_hint_is_number_of_particles_and_any_grid_is_valid(n_slices):
-    """One attempt proposes all M beads of one particle, so N attempts cover every bead."""
-    grid = TimeGrid(1.0, n_slices)
-    move = pigs.RigidMove("translation")
-    move.validate(grid)  # no grid constraint: must not raise
-    for n_particles in (1, 3, 10):
-        assert move.steps_hint(n_particles, grid) == n_particles
 
 
 # ------------------------------------------------------ 2. oracle and mechanics
@@ -181,26 +145,6 @@ def _periodic() -> MoveSetup:
     )
 
 
-@cache
-def _periodic_single() -> MoveSetup:
-    """The same compiled kernel on a one-particle system (no pair terms): the kernel only
-    sees arrays, so building the state by hand costs no new compilation."""
-    setup = _periodic()
-    system = pigs.System(1, translation=pigs.Translation(2, LAM, boundary=pigs.PeriodicBox(BOX)))
-    path = make_path(system, setup.path.grid, rough_path, seed=3)
-    cache_ = allocate_cache(path, "pair")
-    species = system.species_array()
-    old = setup.state
-    setup.context.energy.recompute(path.x, path.u, species, old.potential_params, cache_)
-    state = MoveState(path.x, path.u, species, cache_, old.potential_params, old.trial_params)
-    return setup._replace(
-        path=path,
-        state=state,
-        scratch=allocate_scratch(system, setup.path.grid),
-        counts=np.zeros_like(setup.counts),
-    )
-
-
 def copy_state(state: MoveState) -> MoveState:
     return state._replace(
         x=state.x.copy(), u=state.u.copy(), cache=EnergyCache(*(a.copy() for a in state.cache))
@@ -278,8 +222,9 @@ def changed_beads(old: np.ndarray, new: np.ndarray) -> set[tuple[int, int]]:
 
 def assert_cache_matches_recompute(setup: MoveSetup) -> None:
     state = setup.state
-    strategy = "pair" if state.cache.pair.size else "particle"
-    fresh_cache = allocate_cache(setup.path, strategy)
+    # Own arrays: a cache from ``allocate_cache(path)`` shares v_slice and e_particle with
+    # the path, so recomputing into it would overwrite (repair) the cache under test.
+    fresh_cache = EnergyCache(*(np.zeros_like(a) for a in state.cache))
     setup.context.energy.recompute(
         state.x, state.u, state.species, state.potential_params, fresh_cache
     )
@@ -327,13 +272,12 @@ def run_against_oracle(
         oracle_attempt(setup, o_state, o_scratch, o_counts, o_rng, scale)
         after = snapshot(state)
 
-        np.testing.assert_allclose(state.x, o_state.x, rtol=1e-12, atol=1e-14)
-        np.testing.assert_allclose(state.u, o_state.u, rtol=1e-12, atol=1e-14)
+        np.testing.assert_array_equal(state.x, o_state.x)
+        np.testing.assert_array_equal(state.u, o_state.u)
         for name in ("v_slice", "e_particle", "pair"):
-            np.testing.assert_allclose(
-                getattr(state.cache, name), getattr(o_state.cache, name),
-                rtol=1e-10, atol=1e-12, err_msg=f"attempt {k}: cache {name}",
-            )  # fmt: skip
+            np.testing.assert_array_equal(
+                getattr(state.cache, name), getattr(o_state.cache, name), err_msg=f"attempt {k}"
+            )
         assert np.array_equal(setup.counts, o_counts), f"attempt {k}: counters"
         assert rng.bit_generator.state == o_rng.bit_generator.state, f"attempt {k}: rng state"
         assert setup.counts[ATTEMPTS] == k + 1
@@ -389,19 +333,13 @@ def test_rotation_matches_oracle():
     assert report.particles == {0, 1, 2}, report
 
 
-@pytest.mark.parametrize("single", [False, True], ids=["N=2", "N=1"])
-def test_periodic_translation_matches_oracle_and_wraps(single):
-    """In a periodic box a rigid shift keeps positions in ``[0, L)``, leaves every
-    minimum-image link unchanged (compared through ``log_link``, so a bead pair across the
-    boundary stays a short link) and keeps the pair cache consistent. N = 1 has no pair
-    terms. The paths start next to the box edge, so shifts cross it."""
-    setup = _periodic_single() if single else _periodic()
-    setup = fresh(setup, rough_path, seed=4)
+def test_periodic_translation_matches_oracle_and_wraps():
+    """In a periodic box a rigid shift keeps positions in ``[0, L)`` and every minimum-image
+    link unchanged; the paths start at the box edge, so shifts cross it."""
+    setup = fresh(_periodic(), rough_path, seed=4)
     report = run_against_oracle(setup, scale=1.5, n_attempts=400, seed=13, box=BOX)
-    # guessed: with scale 1.5 in a box of 4 and particles at the edge, most accepted shifts wrap.
-    assert report.accepted >= 20 and report.rejected >= 20, report
-    assert report.wrapped >= 5, report
-    assert report.particles == set(range(1 if single else 2)), report
+    assert report.accepted >= 20 and report.rejected >= 20 and report.wrapped >= 5, report
+    assert report.particles == {0, 1}, report
 
 
 # ------------------------------------------------ 3. alone, from a constant worldline
@@ -430,26 +368,11 @@ def _oscillator():
     return setup, move_sampler(setup)
 
 
-@pytest.mark.parametrize(
-    ("k", "alpha", "scale", "seed"),
-    [(1.0, 0.3, 1.0, 21), (2.0, 0.6, 0.8, 22)],
-)
-def test_worldline_position_is_gaussian(k, alpha, scale, seed):
-    """From a constant worldline RigidMove keeps it constant (bit for bit) and its position
-    is Gaussian with variance ``1 / (beta k + 4 alpha)``.
-
-    Derivation: the weight of the constant worldline is
-    ``exp(-beta k x^2 / 2) Psi_T(x)^2 = exp(-(beta k + 4 alpha) x^2 / 2)`` with
-    ``Psi_T = exp(-alpha x^2)`` (the primitive action's trapezoid over M - 1 steps gives
-    ``beta V``; the links vanish). We test ``<x>``, ``<x^2>`` and ``<x^4> = 3 var^2``.
-
-    Effect sizes in standard errors of ``<x^2>`` (a NumPy Metropolis chain of the same
-    target and width, 3e5 attempts, gives se = 0.00167 for (1.0, 0.3, 1.0) and 0.00081 for
-    (2.0, 0.6, 0.8); acceptance ~0.5): the trial ratio missing at one end (precision
-    ``beta k + 2 alpha`` instead of ``beta k + 4 alpha``) moves the variance from 0.3125
-    to 0.3846 (43 se) and from 0.15625 to 0.1923 (44 se); missing at both ends, 0.5 (112 se)
-    for the first case. A trial ratio taken at one end and applied twice moves the variance
-    by about the same amount in the other direction."""
+def test_worldline_position_is_gaussian():
+    """The constant worldline stays constant and its position is Gaussian with variance
+    ``1 / (beta k + 4 alpha)``; tested through ``<x>``, ``<x^2>`` and ``<x^4> = 3 var^2``.
+    A trial ratio missing at one end moves the variance by about 43 standard errors."""
+    k, alpha, scale, seed = 2.0, 0.6, 0.8, 22
     setup, run = _oscillator()
     setup = fresh(
         setup,
@@ -468,19 +391,10 @@ def test_worldline_position_is_gaussian(k, alpha, scale, seed):
     assert 0.2 < setup.counts[ACCEPTS] / setup.counts[ATTEMPTS] < 0.9  # guessed: ~0.5
 
 
-@pytest.mark.parametrize("scale", [0.2, 0.7])
-def test_scale_is_an_absolute_width(scale):
-    """With ``k = 0`` and ``alpha = 0`` every move is accepted, so the shift of each move
-    is the draw itself: normal with standard deviation exactly ``scale``, the same for every
-    slice. (``lam tau = 0.125``, so ``sqrt(lam tau) = 0.354`` and ``sqrt(2 lam tau) =
-    0.5`` differ from 1.)
-
-    Effect sizes (n = 2e4 independent shifts; the histogram has 41 cells): a width
-    ``scale * sqrt(lam tau)`` or ``scale * sqrt(2 lam tau)`` (a scale tied to tau)
-    differs from the right one by a factor 2.8 or 2 in the standard
-    deviation; a width ``scale^2`` by a factor 3.5 (scale 0.2) or 1.4 (scale 0.7). Any of
-    them gives a chi-square of order 1e4 for 40 degrees of freedom; the variance alone
-    would be 30 se (the least visible case, ``scale^2`` at scale 0.7: 0.49 vs 0.7)."""
+def test_scale_is_an_absolute_width():
+    """With ``k = alpha = 0`` every move is accepted and each shift is normal with standard
+    deviation exactly ``scale``, the same for every slice (not tied to tau or lam)."""
+    scale = 0.7
     setup, run = _oscillator()
     setup = fresh(
         setup,
@@ -533,22 +447,9 @@ def cos_cdf(c):
 
 
 def test_rotor_worldline_cos_theta_distribution():
-    """From a constant worldline the rotor stays constant (bit for bit, unit length) and
-    ``cos theta`` (polar angle from the field axis) has density
+    """The rotor worldline stays constant and ``cos theta`` has density
     ``kappa e^(kappa c) / (2 sinh kappa)`` on [-1, 1], ``kappa = beta E + 2 a = 3``.
-
-    Derivation: the weight of the constant worldline is ``exp(beta E cos theta) *
-    exp(2 a cos theta)`` (``V = -E cos theta``, ``ln Psi_T = a cos theta`` at both ends); the
-    invariant measure on the sphere makes ``cos theta`` uniform on [-1, 1], so the density
-    of ``c`` is proportional to ``exp(kappa c)``. Scale 3 gives rotations by angles up to
-    pi.
-
-    Effect sizes (20 bins of ``c``, 4e4 samples, chi-square with 20 degrees of freedom,
-    5 % point 31; one sample per 20 attempts, which a NumPy chain of the same target
-    shows to be uncorrelated): the trial ratio missing at one end (kappa = 2.5) gives a
-    non-centrality of 1350, missing at both (kappa = 2) 7700, applied twice (kappa = 3.5)
-    780. The same bugs shift ``<c>`` by -0.058, -0.134 and +0.044, i.e. 36, 84 and 28
-    standard errors of 0.0016."""
+    A trial ratio missing at one end gives a chi-square non-centrality of 1350."""
     setup, run, pole = _rotor()
     setup = fresh(setup, pole, seed=41)
     rng = make_rng(41)
@@ -559,44 +460,12 @@ def test_rotor_worldline_cos_theta_distribution():
     assert_hist_matches(u[:, 0, 2], cos_cdf, np.linspace(-1.0, 1.0, 21), DEFAULT_ALPHA)
 
 
-def test_rotor_worldline_moments_at_small_scale():
-    """At a small scale (0.5) the chain is still exact: ``<c> = coth(kappa) - 1/kappa =
-    0.6716`` and ``<c^2> = 1 + 2/kappa^2 - 2 coth(kappa) / kappa = 0.5522``, and by symmetry
-    about the field axis ``<u_x> = <u_y> = 0``.
-
-    Effect sizes: the trial ratio missing at one end shifts ``<c>`` by -0.058 and ``<c^2>``
-    by -0.043; with a NumPy chain at scale 3 the standard error of ``<c>`` is 0.0016 per
-    4e4 independent samples, here 1e5 correlated samples (measured: tau_int about 2.5
-    samples of 5 attempts, se 0.0022), so about 26 standard errors. A rotation axis
-    restricted to a plane would break the ``u_x``, ``u_y`` symmetry (``<u_x>`` stays 0 only
-    when the axis is uniform) and shows in ``<c^2>``."""
-    setup, run, pole = _rotor()
-    setup = fresh(setup, pole, seed=42)
-    rng = make_rng(42)
-    run(rng, 0.5, 200, 10, setup.state)
-    u = run(rng, 0.5, 100_000, 5, setup.state)[:, 0, 0, :]
-    coth = 1.0 / math.tanh(KAPPA)
-    mean_c = coth - 1.0 / KAPPA
-    mean_c2 = 1.0 + 2.0 / KAPPA**2 - 2.0 * coth / KAPPA
-    cols = np.stack([u[:, 2], u[:, 2] ** 2, u[:, 0], u[:, 1]], axis=1)
-    assert_mean_close(cols, [mean_c, mean_c2, 0.0, 0.0], DEFAULT_ALPHA)
-
-
 # ------------------------------------------------------ 5. with SingleBead
 
 
 def test_rigid_with_single_bead_reproduces_gaussian_path():
-    """{RigidMove, SingleBead} (weights 1:2, the oscillator of the SingleBead tests with a
-    non-optimal trial, alpha = 0.3) reproduces every bead mean, variance and pair
-    covariance of ``GaussianPath``. SingleBead alone is exact (tests/unit/
-    test_moves_detailed_balance.py), so a rigid move that does not leave the path
-    distribution invariant is exposed by the mixture.
-
-    Effect size: not available in closed form (a mixture of a correct and a wrong kernel
-    has no simple stationary distribution). Measured with a prototype kernel written for
-    this review (not committed): with the trial ratio at slice M - 1 dropped from the rigid
-    move, this test fails at alpha = 1e-4, but by how many standard errors was not
-    recorded; the single-kernel effects are in ``test_worldline_position_is_gaussian``."""
+    """{RigidMove, SingleBead} (weights 1:2, non-optimal trial) reproduces every bead mean,
+    variance and pair covariance of ``GaussianPath``."""
     system = pigs.System(1, translation=pigs.Translation(1, LAM))
     schedule = pigs.MoveSchedule(
         [

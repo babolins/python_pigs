@@ -1,14 +1,15 @@
-"""Energy-cache strategies and ΔV kernel factories (internal).
+"""Energy-cache strategies, the cache arrays and the per-bead energy kernels (internal).
 
 ΔV for moving particle ``p`` at slice ``s`` is ``particle_energy(new) - e_particle[s, p]``:
 ``N - 1`` pair evaluations per proposal instead of ``2(N - 1)``. On acceptance
 the other particles' cache entries need the old pair values, which is what the strategies
-trade off.
+trade off. The C++ engine (``cpp/energy.h``) implements the strategies; here are the cache
+arrays it maintains and the ``@njit`` per-bead kernels of a potential that it calls (through
+:mod:`pigs._plugins`).
 
-All kernels take a caller-owned scratch vector ``work`` (float64, length ``d``) for the
+The kernels take a caller-owned scratch vector ``work`` (float64, length ``d``) for the
 displacement, and ``pair_out`` (length ``N``) for the partner terms, so none of them
-allocates. A move holds one ``work`` and one
-``pair_out`` per thread and reuses them across calls.
+allocates.
 """
 
 from __future__ import annotations
@@ -50,9 +51,10 @@ class EnergyCache(NamedTuple):
 
 
 class EnergyKernels(NamedTuple):
-    """Compiled energy kernels (``@njit``). ``x_s``/``u_s`` are one slice of the path,
-    shapes ``(N, d)`` and ``(N, 3)``; ``work`` is a float64 scratch vector of length
-    ``d``; ``pair_out`` a float64 vector of length ``N``."""
+    """Compiled per-bead energy kernels (``@njit``), which :mod:`pigs._plugins` exports to
+    the C++ engine. ``x_s``/``u_s`` are one slice of the path, shapes ``(N, d)`` and
+    ``(N, 3)``; ``work`` is a float64 scratch vector of length ``d``; ``pair_out`` a float64
+    vector of length ``N``."""
 
     #: ``(x_s, u_s, p, xp, up, species, params, pair_out, work) -> float``: energy of
     #: particle ``p`` placed at ``(xp, up)``: one-body plus every pair term with the other
@@ -63,20 +65,6 @@ class EnergyKernels(NamedTuple):
     #: each pair counted once; ``e_out[p]`` is the energy of particle ``p``, so
     #: ``sum(e_out) = V_one + 2 V_pair``.
     slice_energy: Callable
-    #: ``(x_s, u_s, s, p, xp, up, species, params, cache, pair_out, work) -> float``: ΔV
-    #: of moving particle ``p`` of slice ``s`` to ``(xp, up)``; fills ``pair_out`` with
-    #: the new pair terms. Changes neither the cache nor the path.
-    delta: Callable
-    #: ``(x_s, u_s, s, p, xp, up, species, params, cache, dv, pair_out, work) -> None``:
-    #: accept the move just evaluated by ``delta`` (same arguments; ``dv`` and
-    #: ``pair_out`` are its result). Updates the cache of slice ``s``, then writes
-    #: ``xp``, ``up`` into ``x_s[p]``, ``u_s[p]`` (which they may alias). May overwrite
-    #: ``pair_out``.
-    commit: Callable
-    #: ``(x, u, species, params, cache) -> float``: recompute every entry the strategy
-    #: maintains from the full path (``x`` of shape ``(M, N, d)``) and return the largest
-    #: absolute change. Allocates; meant to run rarely, and to fill a new cache.
-    recompute: Callable
 
 
 def allocate_cache(
@@ -84,7 +72,7 @@ def allocate_cache(
 ) -> EnergyCache:
     """The :class:`EnergyCache` for ``path``, sharing its ``v_slice`` and ``e_particle``.
 
-    Does not compute energies: call ``kernels.recompute`` to fill the cache.
+    Does not compute energies: call ``engine.recompute()`` to fill the cache.
 
     Raises
     ------
@@ -107,42 +95,20 @@ def allocate_cache(
 
 
 def make_energy_kernels(
-    potential: Potential | CustomPotential,
-    boundary: BoundaryKernels,
-    strategy: CacheStrategy = "particle",
+    potential: Potential | CustomPotential, boundary: BoundaryKernels
 ) -> EnergyKernels:
-    """Build the energy kernels by closing over the potential's ``@njit`` functions
-    (kernel-factory pattern).
-
-    Strategies, for a move of particle ``p`` at slice ``s`` (``v_slice[s]`` is always
-    advanced by ``dv``):
-
-    - ``"none"``: ``delta`` evaluates the particle's old and new energy (2(N-1) pair
-      calls); ``commit`` has nothing more to update.
-    - ``"particle"``: ``delta`` reads the old energy from ``e_particle[s, p]`` (N-1 pair
-      calls); ``commit`` adds ``dv`` to ``e_particle[s, p]`` and ``new - old`` pair term
-      to every other ``e_particle[s, j]``, recomputing the old terms (N-1 pair calls).
-    - ``"pair"``: as ``"particle"``, but the old terms come from ``cache.pair[s, p, j]``
-      (no extra pair calls), which ``commit`` then overwrites with the new ones.
+    """Build the per-bead energy kernels by closing over the potential's ``@njit``
+    functions (kernel-factory pattern). The C++ engine (cache strategies, ΔV, commits,
+    recomputation) is built on these.
 
     For a :class:`~pigs.potentials.base.CustomPotential` the user's two kernels are used
-    as they are (wrapped to take ``work``). ``"particle"`` and ``"pair"`` then assume
-    that ``pair_out[j]`` is exactly the change of particle ``j``'s energy, i.e. the
-    potential is pairwise; for a many-body potential use ``"none"``.
-
-    Raises
-    ------
-    ValueError
-        For an unknown ``strategy``.
+    as they are (wrapped to take ``work``). The ``"particle"`` and ``"pair"`` cache
+    strategies then assume that ``pair_out[j]`` is exactly the change of particle ``j``'s
+    energy, i.e. the potential is pairwise; for a many-body potential use ``"none"``.
     """
-    _check_strategy(strategy)
     displacement = boundary.displacement
-    # ``particle_energy``, ``delta`` and ``commit`` are ``inline="always"``: called as
-    # separate functions, each array argument costs an atomic incref/decref pair on every
-    # call, which LLVM does not remove. Inlined, a move's energy evaluations compile into
-    # the move (measured: open boundary 4.5x -> 1.7x of hand-written C at N = 8).
-    tracks_particle = strategy != "none"
-    uses_pair_cache = strategy == "pair"
+    # ``particle_energy`` is ``inline="always"``: called as a separate function, each array
+    # argument costs an atomic incref/decref pair on every call, which LLVM does not remove.
 
     if isinstance(potential, CustomPotential):
         has_pair = True
@@ -227,108 +193,7 @@ def make_energy_kernels(
                         total += v
             return total
 
-    @njit(nogil=True, inline="always")
-    def delta(
-        x_s: np.ndarray,
-        u_s: np.ndarray,
-        s: int,
-        p: int,
-        xp: np.ndarray,
-        up: np.ndarray,
-        species: np.ndarray,
-        params: object,
-        cache: EnergyCache,
-        pair_out: np.ndarray,
-        work: np.ndarray,
-    ) -> float:
-        if tracks_particle:
-            old = cache.e_particle[s, p]
-        else:
-            # pair_out is overwritten by the call for the new position, which comes last.
-            old = particle_energy(x_s, u_s, p, x_s[p], u_s[p], species, params, pair_out, work)
-        new = particle_energy(x_s, u_s, p, xp, up, species, params, pair_out, work)
-        return new - old
-
-    @njit(nogil=True, inline="always")
-    def commit(
-        x_s: np.ndarray,
-        u_s: np.ndarray,
-        s: int,
-        p: int,
-        xp: np.ndarray,
-        up: np.ndarray,
-        species: np.ndarray,
-        params: object,
-        cache: EnergyCache,
-        dv: float,
-        pair_out: np.ndarray,
-        work: np.ndarray,
-    ) -> None:
-        cache.v_slice[s] += dv
-        if tracks_particle:
-            cache.e_particle[s, p] += dv
-            if has_pair:
-                n = x_s.shape[0]
-                if uses_pair_cache:
-                    for j in range(n):
-                        if j != p:
-                            cache.e_particle[s, j] += pair_out[j] - cache.pair[s, p, j]
-                            cache.pair[s, p, j] = pair_out[j]
-                            cache.pair[s, j, p] = pair_out[j]
-                else:
-                    # The old terms come from the same kernel (the only one a
-                    # CustomPotential has); it overwrites pair_out, so add the new first.
-                    for j in range(n):
-                        if j != p:
-                            cache.e_particle[s, j] += pair_out[j]
-                    particle_energy(x_s, u_s, p, x_s[p], u_s[p], species, params, pair_out, work)
-                    for j in range(n):
-                        if j != p:
-                            cache.e_particle[s, j] -= pair_out[j]
-        # Last, because the old coordinates were needed above.
-        for a in range(xp.shape[0]):
-            x_s[p, a] = xp[a]
-        for a in range(up.shape[0]):
-            u_s[p, a] = up[a]
-
-    @njit(nogil=True)
-    def recompute(
-        x: np.ndarray, u: np.ndarray, species: np.ndarray, params: object, cache: EnergyCache
-    ) -> float:
-        n_slices, n = x.shape[0], x.shape[1]
-        work = np.empty(x.shape[2])
-        e_out = np.empty(n)
-        pair_out = np.empty(n)
-        drift = 0.0
-        for s in range(n_slices):
-            v = slice_energy(x[s], u[s], species, params, e_out, work)
-            drift = max(drift, abs(v - cache.v_slice[s]))
-            cache.v_slice[s] = v
-            if tracks_particle:
-                for p in range(n):
-                    drift = max(drift, abs(e_out[p] - cache.e_particle[s, p]))
-                    cache.e_particle[s, p] = e_out[p]
-            if uses_pair_cache and has_pair:
-                for p in range(n):
-                    particle_energy(
-                        x[s], u[s], p, x[s, p], u[s, p], species, params, pair_out, work
-                    )
-                    for j in range(n):
-                        if j != p:
-                            drift = max(drift, abs(pair_out[j] - cache.pair[s, p, j]))
-                            cache.pair[s, p, j] = pair_out[j]
-        return drift
-
-    return EnergyKernels(particle_energy, slice_energy, delta, commit, recompute)
-
-
-def drift_exceeds(old: float, new: float, *, rtol: float = 1e-8, atol: float = 1e-10) -> bool:
-    """Whether ``new`` differs from ``old`` by more than ``atol + rtol * max(|old|, |new|)``.
-
-    Absolute plus relative tolerance, so a zero energy is fine (a relative-only
-    check would divide by V). A NaN anywhere counts as exceeding.
-    """
-    return not abs(new - old) <= atol + rtol * max(abs(old), abs(new))
+    return EnergyKernels(particle_energy, slice_energy)
 
 
 def _check_strategy(strategy: str) -> None:

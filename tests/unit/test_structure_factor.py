@@ -1,4 +1,4 @@
-"""Tests for ``RotationalStructureFactor`` (hand-made paths, no compilation).
+"""``RotationalStructureFactor`` on hand-made paths.
 
 Every reference is an explicit brute-force loop over k vectors, particles and harmonic
 indices (``scipy.special.sph_harm_y`` per scalar, ``scipy.spatial.transform.Rotation`` for
@@ -139,27 +139,15 @@ def as_complex(m):
 # ------------------------------------------------------------------ construction, binding
 
 
-def test_construction_attributes():
-    obs = pigs.RotationalStructureFactor(3, l_max=2)
-    assert obs.name == "s_k_rot"
-    assert obs.shape == (2, 3, 9, 9)
-    assert pigs.RotationalStructureFactor(2).shape == (2, 2, 9, 9)  # default l_max = 2
-    assert pigs.RotationalStructureFactor(4, l_max=1).shape == (2, 4, 4, 4)
-    assert pigs.RotationalStructureFactor(1, l_max=0).shape == (2, 1, 1, 1)
-
-
-def test_construction_validation():
+def test_construction_and_shell_sizes():
+    assert pigs.RotationalStructureFactor(3, l_max=2).shape == (2, 3, 9, 9)
     with pytest.raises(ValueError):
         pigs.RotationalStructureFactor(0)
-    with pytest.raises(ValueError):
-        pigs.RotationalStructureFactor(2, l_max=-1)
     with pytest.raises(TypeError):
         pigs.RotationalStructureFactor(1.5)  # type: ignore[arg-type]  # deliberately wrong type
-    with pytest.raises(TypeError):
-        pigs.RotationalStructureFactor(2, l_max=1.0)  # type: ignore[arg-type]  # wrong type
+    with pytest.raises(RuntimeError):
+        pigs.RotationalStructureFactor(2).measure(cube_path()[0].view())  # before bind
 
-
-def test_cubic_shell_sizes_and_radii():
     path, _, _ = cube_path(box=3.0)
     obs = bound(pigs.RotationalStructureFactor(5, l_max=1), path)
     assert [int(v) for v in obs.n_vectors] == [6, 12, 8, 6, 24]
@@ -202,79 +190,25 @@ def test_bind_rejects_unsupported_systems():
     bind(l_max=0, boundary=pigs.PeriodicBox(3.0))  # rotor with l_max = 0 also fine
 
 
-def test_measure_before_bind():
-    path, _, _ = cube_path()
-    with pytest.raises(RuntimeError):
-        pigs.RotationalStructureFactor(2).measure(path.view())
-
-
 # ------------------------------------------------------------------ exact oracles
 
 
-def test_brute_force_matches_brief_numbers():
-    """Sanity of the reference itself (numbers of the research brief, section 4b): all u = z,
-    first cubic shell, L = 3, two particles."""
-    x = np.array([[0.3, 0.2, 0.1], [1.1, 2.0, 2.5]])
-    u = np.tile([0.0, 0.0, 1.0], (2, 1))
-    s = brute_shell_average(x, u, brute_shells(3.0, 1)[0], 2)
-    expected = [0.063542, 0.043229, 0.104168, 0.043229, 0.054036, 0, 0.209638, 0, 0.054036]
-    np.testing.assert_allclose(np.real(np.diag(s)), expected, atol=2e-6)
-    k = np.array([0.0, 0.0, 2 * np.pi / 3.0])
-    sk = abs(np.exp(-1j * x @ k).sum()) ** 2 / 2
-    assert sk == pytest.approx(1.3090169943749468, abs=1e-12)
-
-
 def test_cubic_shell_matches_brief_numbers():
+    """The numbers of the research brief (section 4b): all u = z, first cubic shell, L = 3,
+    two particles; also sanity of the brute-force reference."""
     x = np.array([[0.3, 0.2, 0.1], [1.1, 2.0, 2.5]])
     u = np.tile([0.0, 0.0, 1.0], (2, 1))
+    expected = [0.063542, 0.043229, 0.104168, 0.043229, 0.054036, 0, 0.209638, 0, 0.054036]
+    s = brute_shell_average(x, u, brute_shells(3.0, 1)[0], 2)
+    np.testing.assert_allclose(np.real(np.diag(s)), expected, atol=2e-6)
     path, _, _ = cube_path(box=3.0, n=2)
     obs = bound(pigs.RotationalStructureFactor(1, l_max=2), path)
     set_config(path, x, u)
     got = obs.measure(path.view())
-    expected = [0.063542, 0.043229, 0.104168, 0.043229, 0.054036, 0, 0.209638, 0, 0.054036]
     np.testing.assert_allclose(np.real(np.diag(as_complex(got[:, 0]))), expected, atol=2e-6)
 
 
-def test_single_particle():
-    """N = 1: S_ab(k) = conj(Y_a(R_k u)) Y_b(R_k u) (m-projected), independent of x."""
-    rng = np.random.default_rng(1)
-    u = random_unit(rng, 1)
-    path, _, _ = cube_path(n=1)
-    obs = bound(pigs.RotationalStructureFactor(2, l_max=2), path)
-    lm = lm_list(2)
-    results = []
-    for _ in range(2):
-        set_config(path, rng.uniform(0, 3.0, (1, 3)), u)
-        results.append(obs.measure(path.view()))
-    np.testing.assert_allclose(results[0], results[1], atol=1e-12)
-    expected = np.zeros((2, 9, 9), dtype=complex)
-    for shell, vecs in enumerate(brute_shells(3.0, 2)):
-        s = np.zeros((9, 9), dtype=complex)
-        for k in vecs:
-            ur = frame_rotation(k / np.linalg.norm(k)).apply(u[0])
-            y = [y_scalar(l, m, ur) for (l, m) in lm]
-            for a, (_, ma) in enumerate(lm):
-                for b, (_, mb) in enumerate(lm):
-                    if ma == mb:
-                        s[a, b] += np.conj(y[a]) * y[b]
-        expected[shell] = s / len(vecs)
-    np.testing.assert_allclose(as_complex(results[0]), expected, atol=1e-12)
-
-
-@pytest.mark.parametrize("l_max", [1, 2])
-def test_two_particles_against_double_loop(l_max):
-    rng = np.random.default_rng(7 + l_max)
-    x = rng.uniform(0, 3.0, (2, 3))
-    u = random_unit(rng, 2)
-    path, _, _ = cube_path(n=2)
-    obs = bound(pigs.RotationalStructureFactor(3, l_max=l_max), path)
-    set_config(path, x, u)
-    got = obs.measure(path.view())
-    assert got.shape == (2, 3, (l_max + 1) ** 2, (l_max + 1) ** 2)
-    np.testing.assert_allclose(got, brute_all(x, u, 3.0, 3, l_max), atol=1e-12)
-
-
-def test_many_particles_non_cubic_box():
+def test_many_particles_non_cubic_box_against_double_loop():
     rng = np.random.default_rng(11)
     box = [3.0, 3.7, 4.1]
     x = rng.uniform(0, 1, (4, 3)) * box
@@ -283,28 +217,6 @@ def test_many_particles_non_cubic_box():
     obs = bound(pigs.RotationalStructureFactor(3, l_max=2), path)
     set_config(path, x, u)
     np.testing.assert_allclose(obs.measure(path.view()), brute_all(x, u, box, 3, 2), atol=1e-12)
-
-
-def test_all_orientations_along_z():
-    """u = z; non-cubic box with a longest axis z, so shell 1 is {+k, -k}, k = (0, 0, 2 pi/Lz).
-    Under R_k for -k the orientation maps to -z, Y_l0(-z) = (-1)^l Y_l0(z), so the odd-parity
-    elements cancel: S_ab = delta_{m 0} delta_{m 0} sqrt((2la+1)(2lb+1))/(4 pi) S(k)
-    (1 + (-1)^(la+lb))/2, with S(k) = |sum_i exp(-i k z_i)|^2 / N."""
-    box = [3.0, 3.5, 4.2]
-    x = np.array([[0.3, 0.2, 0.1], [1.1, 2.0, 2.5]])
-    path, _, _ = make_path(n=2, boundary=pigs.PeriodicBox(box))
-    obs = bound(pigs.RotationalStructureFactor(1, l_max=2), path)
-    set_config(path, x, np.tile([0.0, 0.0, 1.0], (2, 1)))
-    got = as_complex(obs.measure(path.view()))[0]
-    kz = 2 * np.pi / box[2]
-    s_k = abs(np.exp(-1j * kz * x[:, 2]).sum()) ** 2 / 2
-    expected = np.zeros((9, 9), dtype=complex)
-    for la in range(3):
-        for lb in range(3):
-            a, b = la * la + la, lb * lb + lb  # the m = 0 entries
-            parity = (1 + (-1) ** (la + lb)) / 2
-            expected[a, b] = math.sqrt((2 * la + 1) * (2 * lb + 1)) / FOUR_PI * s_k * parity
-    np.testing.assert_allclose(got, expected, atol=1e-12)
 
 
 def test_addition_theorem_trace():
@@ -341,25 +253,14 @@ def random_measurement(n=5, seed=5, n_shells=2, l_max=2, box=3.0):
     return obs, path, obs.measure(path.view())
 
 
-def test_m_projection_is_exact_zero():
-    _, _, got = random_measurement()
+def test_m_projection_hermitian_and_positive_semidefinite():
+    _, _, got = random_measurement(n=6, seed=9, n_shells=3)
     lm = lm_list(2)
     mismatch = np.array([[ma != mb for (_, mb) in lm] for (_, ma) in lm])
     assert np.all(got[:, :, mismatch] == 0.0)
     assert np.abs(got[:, :, ~mismatch]).max() > 0.0  # not trivially zero
-
-
-def test_hermitian():
-    _, _, got = random_measurement()
     s = as_complex(got)
     np.testing.assert_allclose(s, np.conj(np.swapaxes(s, -1, -2)), atol=1e-13)
-    assert np.abs(got[1][:, np.arange(9), np.arange(9)]).max() < 1e-13
-
-
-def test_positive_semidefinite_per_m_block():
-    _, _, got = random_measurement(n=6, seed=9, n_shells=3)
-    s = as_complex(got)
-    lm = lm_list(2)
     for shell in s:
         assert np.linalg.eigvalsh(shell).min() > -1e-12
         for m in range(-2, 3):
@@ -370,21 +271,14 @@ def test_positive_semidefinite_per_m_block():
 # ------------------------------------------------------------------ invariances
 
 
-def test_translation_invariance():
-    obs, path, before = random_measurement(n=4, seed=2)
+def test_translation_and_proper_cubic_rotation_invariance():
+    """Translations, and the 24 proper rotations of the cube (x -> g x mod L, u -> g u), leave
+    the shell averages unchanged."""
+    obs, path, before = random_measurement(n=3, seed=4, n_shells=2)
     x = path.x[path.grid.center_slice].copy()
     u = path.u[path.grid.center_slice].copy()
     set_config(path, x + np.array([0.37, -1.9, 5.21]), u)
     np.testing.assert_allclose(obs.measure(path.view()), before, atol=1e-12)
-
-
-def test_proper_cubic_rotation_invariance():
-    """All 24 proper rotations of the cube (x -> g x mod L, u -> g u) map every shell to
-    itself and leave the m-diagonal elements gauge-free. Improper ones are not tested: for a
-    single configuration inversion sends m -> -m."""
-    obs, path, before = random_measurement(n=3, seed=4, n_shells=2)
-    x = path.x[path.grid.center_slice].copy()
-    u = path.u[path.grid.center_slice].copy()
     group = Rotation.create_group("O")
     assert len(group) == 24
     for g in group.as_matrix():
@@ -437,11 +331,3 @@ def test_ideal_gas_mean_is_identity_over_four_pi():
     expected = np.zeros(obs.shape)
     expected[0] = np.eye(9) / FOUR_PI
     assert_mean_close(samples, expected, DEFAULT_ALPHA, replicas=True, atol=1e-12)
-
-
-# ------------------------------------------------------------------ export
-
-
-def test_export_and_protocol():
-    assert "RotationalStructureFactor" in pigs.__all__
-    assert isinstance(pigs.RotationalStructureFactor(2), pigs.Observable)

@@ -1,6 +1,8 @@
-"""Smoke tests for the package skeleton: everything in the public API imports."""
+"""Smoke tests for the package: everything in the public API imports, and the C++ extension
+(pigs._core) loads and ships its headers."""
 
 import importlib
+import importlib.resources
 
 import pytest
 
@@ -12,7 +14,6 @@ SUBMODULES = [
     "pigs.analysis",
     "pigs.boundary",
     "pigs.dof",
-    "pigs.dof.rotor_propagator",
     "pigs.moves",
     "pigs.observables",
     "pigs.path",
@@ -36,3 +37,12 @@ def test_submodule_imports(name):
 def test_public_api_resolves():
     missing = [name for name in pigs.__all__ if not hasattr(pigs, name)]
     assert missing == []
+
+
+def test_core_extension_and_headers():
+    core = importlib.import_module("pigs._core")
+    assert isinstance(core.ABI_VERSION, int) and core.ABI_VERSION >= 1
+    info = core.build_info()
+    assert {"compiler", "cxx_flags", "native", "build_type"} <= set(info)
+    header = importlib.resources.files("pigs") / "include" / "pigs" / "version.h"
+    assert "PIGS_ABI_VERSION" in header.read_text()

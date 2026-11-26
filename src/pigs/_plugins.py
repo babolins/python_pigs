@@ -125,7 +125,7 @@ def energy_plugin(potential: Potential | CustomPotential, boundary: BoundaryKern
     from pigs.potentials.base import CustomPotential
     from pigs.potentials.kernels import make_energy_kernels
 
-    kernels = make_energy_kernels(potential, boundary, "none")
+    kernels = make_energy_kernels(potential, boundary)
     table, buffers = context(potential.params)
     cfuncs = _energy_cfuncs(kernels, make_rebuild(potential.params))
     pairwise = bool(getattr(potential, "pairwise", True))

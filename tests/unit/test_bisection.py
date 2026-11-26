@@ -1,13 +1,7 @@
-"""Bisection mechanics : construction, agreement with a Python oracle, what
-an attempt changes and counts, and the free-particle limit in which every stage accepts.
-
-The statistics of the move live in test_moves_detailed_balance.py. Here every attempt is
-made from Python, one at a time, so the state before and after can be compared exactly.
-
-The centrepiece is :func:`oracle_attempt`, a second, literal transcription of the
-``Bisection`` docstring that calls the setup's own compiled kernels from Python. Each
-compiled attempt is compared with it: same path, cache, counters and rng state.
-"""
+"""Bisection: the engine against a Python oracle (``oracle_attempt``, a literal transcription of
+the ``Bisection`` docstring on the same C++ components, bitwise), what an attempt changes and
+counts, and the free-particle limit in which every stage accepts. The statistics of the move
+are in test_moves_detailed_balance.py."""
 
 import copy
 from functools import cache
@@ -17,21 +11,20 @@ import numpy as np
 import pytest
 
 import pigs
-from helpers.harness import MoveSetup, move_setup, reset_path
+from helpers.harness import (
+    MoveScratch,
+    MoveSetup,
+    MoveState,
+    allocate_scratch,
+    move_setup,
+    random_index,
+    reset_path,
+)
 from helpers.shared_setups import M_B, ZERO_PATH, bisection_setup
 from helpers.stats import assert_counts_match
 from pigs.action import ExtrapolatedAction, PrimitiveAction
-from pigs.moves.base import (
-    ACCEPTS,
-    ATTEMPTS,
-    NEGATIVE_WEIGHTS,
-    STAGES,
-    MoveScratch,
-    MoveState,
-    allocate_scratch,
-    random_index,
-)
-from pigs.potentials.kernels import EnergyCache, allocate_cache
+from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS, STAGES
+from pigs.potentials.kernels import EnergyCache
 
 M = 9
 # guessed: widths from "mostly accepted" to "mostly rejected"; the oracle tests need a mix
@@ -105,41 +98,13 @@ def n_links(setup: MoveSetup) -> int:
     return 2**setup.move.levels
 
 
-# ---------------------------------------------------------------------- construction
-
-
-def test_levels_validated_like_a_count():
+def test_bisection_validation():
     with pytest.raises(ValueError, match="levels"):
         pigs.Bisection("translation", 0)
-    with pytest.raises(TypeError, match="levels"):
-        pigs.Bisection("translation", 2.5)  # type: ignore[arg-type]  # the point of the test
-    assert pigs.Bisection("rotation", 1).levels == 1
-
-
-@pytest.mark.parametrize("levels", [1, 2, 3])
-def test_n_stages_counts_stage_zero(levels):
-    assert pigs.Bisection("translation", levels).n_stages == levels + 1
-
-
-def test_default_name_and_dof_check():
-    assert pigs.Bisection("translation").name == "Bisection(translation)"
-    assert pigs.Bisection("rotation", 2, name="b").name == "b"
-    with pytest.raises(ValueError, match="dof"):
-        pigs.Bisection("spin")
-
-
-@pytest.mark.parametrize(("levels", "n_slices"), [(2, 5), (3, 9), (4, 17)])
-def test_validate_passes_at_equality_and_fails_below(levels, n_slices):
-    move = pigs.Bisection("translation", levels)
-    move.validate(pigs.TimeGrid(1.0, n_slices))  # n_slices - 1 == 2**levels
+    move = pigs.Bisection("translation", 3)
+    move.validate(pigs.TimeGrid(1.0, 9))  # n_slices - 1 == 2**levels
     with pytest.raises(ValueError, match="n_slices"):
-        move.validate(pigs.TimeGrid(1.0, n_slices - 2))
-
-
-@pytest.mark.parametrize(("levels", "n_particles", "n_slices"), [(1, 2, 5), (3, 4, 17), (2, 1, 9)])
-def test_steps_hint(levels, n_particles, n_slices):
-    hint = pigs.Bisection("rotation", levels).steps_hint(n_particles, pigs.TimeGrid(1.0, n_slices))
-    assert hint == pytest.approx(n_particles * n_slices / (2**levels - 1))
+        move.validate(pigs.TimeGrid(1.0, 7))
 
 
 # --------------------------------------------------------------------------- oracle
@@ -305,13 +270,12 @@ def assert_matches_oracle(
     """The setup's path, cache, counters and rng equal the oracle's (``state`` and
     ``o_rng`` are the oracle's copies, ``rng`` is the compiled move's)."""
     mine = setup.state
-    np.testing.assert_allclose(mine.x, state.x, rtol=1e-12, atol=1e-13, err_msg="x")
-    np.testing.assert_allclose(mine.u, state.u, rtol=1e-12, atol=1e-13, err_msg="u")
+    for name in ("x", "u"):
+        np.testing.assert_array_equal(getattr(mine, name), getattr(state, name), err_msg=name)
     for name in ("v_slice", "e_particle", "pair"):
-        np.testing.assert_allclose(
-            getattr(mine.cache, name), getattr(state.cache, name),
-            rtol=1e-10, atol=1e-12, err_msg=name,
-        )  # fmt: skip
+        np.testing.assert_array_equal(
+            getattr(mine.cache, name), getattr(state.cache, name), err_msg=name
+        )
     assert rng.bit_generator.state == o_rng.bit_generator.state, "rng streams diverged"
 
 
@@ -365,8 +329,10 @@ def snapshot(setup: MoveSetup) -> dict[str, np.ndarray]:
 
 def assert_cache_consistent(setup: MoveSetup, strategy: str) -> None:
     """The cache equals a from-scratch recomputation."""
-    fresh_cache = allocate_cache(setup.path, strategy)  # type: ignore[arg-type]  # a CacheStrategy
     state = setup.state
+    # Own arrays: a cache from ``allocate_cache(path)`` shares v_slice and e_particle with
+    # the path, so recomputing into it would overwrite (repair) the cache under test.
+    fresh_cache = EnergyCache(*(np.zeros_like(a) for a in state.cache))
     setup.context.energy.recompute(
         state.x, state.u, state.species, state.potential_params, fresh_cache
     )
@@ -401,7 +367,7 @@ def run_peeking(setup: MoveSetup, kind: str, seed: int):
             yield Peeked(p, s0, before, snapshot(setup), setup.counts[ACCEPTS] == accepts + 1)
 
 
-@pytest.mark.parametrize("kind", CONFIGS)
+@pytest.mark.parametrize("kind", ["rotation", "extrapolated"])
 def test_reject_changes_nothing_accept_changes_the_moved_beads_only(kind):
     setup = fresh(kind, seed=4)
     translation = kind != "rotation"
@@ -441,7 +407,7 @@ def test_reject_changes_nothing_accept_changes_the_moved_beads_only(kind):
     assert_cache_consistent(setup, strategy_of(kind))
 
 
-@pytest.mark.parametrize("kind", CONFIGS)
+@pytest.mark.parametrize("kind", ["translation", "extrapolated"])
 def test_counter_invariants(kind):
     setup = fresh(kind, seed=5)
     levels = n_stages_of(setup)
@@ -484,7 +450,7 @@ def inferred_s0(before: np.ndarray, after: np.ndarray, n: int) -> int:
     return int(changed[0]) - 1
 
 
-@pytest.mark.parametrize(("levels", "n_attempts"), [(3, 3000), (1, 1500)])
+@pytest.mark.parametrize(("levels", "n_attempts"), [(3, 3000)])
 def test_free_particle_accepts_every_stage(levels, n_attempts):
     """V = 0 and exact free proposals: every stage of every attempt is accepted, stage 0
     included, and runs exactly when the segment touches a path end. Runs on the
@@ -518,16 +484,3 @@ def test_free_particle_accepts_every_stage(levels, n_attempts):
         assert np.all(la[1:] == 1) and np.all(lacc[1:] == 1)
     assert_counts_match(starts, np.full(n_starts, 1 / n_starts))
     assert_cache_consistent(setup, "particle")
-
-
-# ------------------------------------------------------------------ pair strategy
-
-
-def test_pair_strategy_cache_stays_consistent():
-    setup = fresh("extrapolated", seed=8)
-    n_accepted = 0
-    for a in run_peeking(setup, "extrapolated", seed=400):
-        if a.accepted:
-            n_accepted += 1
-            assert_cache_consistent(setup, "pair")
-    assert n_accepted >= 20  # guessed

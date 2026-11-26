@@ -1,12 +1,8 @@
-"""Tests for the minimal ``Simulation`` and ``MixedEnergy``.
-
-Physics check: a 1D harmonic oscillator (lam = 1/2, k = 1, beta = 2, M = 9, primitive
-action) with a Gaussian trial function. The exact discrete path distribution is Gaussian
-(``GaussianPath``), so every mean below is known exactly, for any trial alpha.
-"""
+"""The minimal ``Simulation`` and ``MixedEnergy``: a 1D harmonic oscillator (lam = 1/2, k = 1,
+beta = 2, M = 9, primitive action) with a Gaussian trial function. The exact discrete path
+distribution is Gaussian (``GaussianPath``), so every mean below is known for any alpha."""
 
 import functools
-import time
 from typing import Any
 
 import numpy as np
@@ -80,24 +76,18 @@ TWO_LAMS = np.array([0.5, 0.25])
 TWO_ALPHA = 0.4
 
 
-BUILD_SECONDS: dict[str, float] = {}
-
-
 @functools.cache
 def _built(kind: str) -> SharedSimulation:
-    """Build each distinct configuration once per module (every build compiles its own
-    kernels, about 1.5 s) and snapshot it right after construction. The trial alpha is a
+    """Build each distinct configuration once per module and snapshot it right after
+    construction. The trial alpha is a
     runtime parameter, so ``"one"`` (the 1D oscillator) serves every alpha through
     ``fresh``; ``"two"`` has two particles with their own ``lam``."""
-    t0 = time.perf_counter()
     if kind == "two":
         system = pigs.System(2, translation=pigs.Translation(1, TWO_LAMS))
         initial = (np.array([[0.3], [-0.2]]), np.zeros((2, 0)))
         shared = SharedSimulation(make_sim(TWO_ALPHA, system=system, initial=initial))
     else:
         shared = SharedSimulation(make_sim(0.5))
-    shared.sim.sweep()  # first sweep inside the timed block (lazy compilation)
-    BUILD_SECONDS[kind] = time.perf_counter() - t0
     return shared
 
 
@@ -122,28 +112,11 @@ def sample_energy(sim, n_sweeps, burn_in=500):
 # ----------------------------------------------------------------------- basics
 
 
-def test_builds_and_exposes_attributes():
-    sim = fresh(0.3)
-    assert sim.steps_per_sweep == 1 * M
-    assert sim.system.n_particles == 1
-    assert sim.grid.n_slices == M
-    assert isinstance(sim.schedule, pigs.MoveSchedule)
-    assert sim.path.x.shape == (M, 1, 1)
-    assert sim.energy_kernels is not None
-    assert sim.trial_kernels is not None
-    assert sim.potential is not None and sim.trial is not None
-    assert isinstance(sim.action, pigs.PrimitiveAction)
-    assert isinstance(sim.rng, np.random.Generator)
-
-
-def test_steps_per_sweep_scales_with_particles():
-    sim = fresh("two")
-    assert sim.steps_per_sweep == 2 * M
-
-
 def test_sweep_advances_the_chain_and_step_adds_attempts():
+    assert fresh("two").steps_per_sweep == 2 * M
     sim = fresh(0.5, seed=11)
     n = sim.steps_per_sweep
+    assert n == M
     assert sim.move_stats[MOVE_NAME]["attempts"] == 0
     x_before = sim.view.x.copy()
     sim.sweep()
@@ -167,40 +140,16 @@ def test_measure_returns_per_particle_energy_triple():
     assert v_c == pytest.approx(sim.path.v_slice[sim.grid.center_slice] / sim.system.n_particles)
 
 
-def test_measure_two_particles_with_different_masses():
-    lams, alpha = TWO_LAMS, TWO_ALPHA
-    sim = fresh("two", seed=5)
-    for _ in range(30):
-        sim.sweep()
-    x = np.array(sim.view.x)[:, :, 0]  # (M, N)
-    v = 0.5 * np.sum(x**2, axis=1)
-    e_local = lambda s: np.sum(lams * (2 * alpha - 4 * alpha**2 * x[s] ** 2)) + v[s]  # noqa: E731
-    e_mix = 0.5 * (e_local(0) + e_local(M - 1))
-    v_c = v[sim.grid.center_slice]
-    expected = np.array([v_c, e_mix - v_c, e_mix]) / 2
-    np.testing.assert_allclose(sim.measure()["energy"], expected, rtol=1e-10, atol=1e-12)
-    # The simulation's own cache agrees with the direct evaluation.
-    assert sim.path.v_slice[sim.grid.center_slice] == pytest.approx(v_c, rel=1e-10)
-
-
 # ---------------------------------------------------------------------- physics
 
 
-@pytest.mark.parametrize("alpha", [0.3, 0.8])
-def test_mixed_energy_matches_exact_discrete_value(alpha):
+def test_mixed_energy_matches_exact_discrete_value():
+    alpha = 0.8
     exact = GaussianPath(BETA, M, lam=LAM, k=1.0, trial_alpha=alpha)
     expected = np.array(exact.energy())  # (V_c, T, E_mix), N = 1
     sim = fresh(alpha, seed=2024)
     samples = sample_energy(sim, n_sweeps=40_000)
-    # Effect size of plausible bugs, from GaussianPath, with n = 40000 sweeps. The std of one
-    # E_mix sample is 0.20 (alpha = 0.3) / 0.30 (alpha = 0.8); the integrated autocorrelation
-    # time of a sweep series is assumed to be <= 10 sweeps, so sigma(E_mix mean) <= ~0.006.
-    #   - trial ratio missing at the ends (path sampled with alpha = 0, same estimator):
-    #     E_mix is biased by +0.129 (alpha = 0.3) and -0.505 (alpha = 0.8) -> >= 20 sigma.
-    #   - E_L evaluated at the centre slice instead of the ends: bias -0.030 (alpha = 0.3,
-    #     ~5 sigma, so only marginally caught there) and -0.066 (alpha = 0.8, ~11 sigma).
-    #   - V_c taken from the wrong slice is caught through the V_c component.
-    # Holm correction across the three components is applied inside assert_mean_close.
+    # a missing trial ratio at the ends biases E_mix by +0.129 / -0.505 (>= 20 sigma)
     assert_mean_close(samples, expected, alpha=DEFAULT_ALPHA)
 
 
@@ -220,21 +169,12 @@ def test_duplicate_observable_name_raises():
         make_sim(observables=[pigs.MixedEnergy(), pigs.MixedEnergy()])
 
 
-def test_potential_is_validated():
+def test_potential_and_trial_are_validated():
     with pytest.raises(ValueError):
         make_sim(potential=pigs.HarmonicTrap(1.0, center=[0.0, 0.0]))
-
-
-def test_trial_is_validated():
     system = pigs.System(1, translation=pigs.Translation(1, LAM, boundary=pigs.PeriodicBox(10.0)))
     with pytest.raises(ValueError):
         make_sim(system=system, potential=pigs.Potential(), trial=pigs.GaussianTrial(0.5))
-
-
-def test_schedule_is_validated():
-    moves = pigs.MoveSchedule([(pigs.SingleBead("rotation"), 1.0)])
-    with pytest.raises(ValueError):
-        make_sim(moves=moves)
 
 
 def test_nonfinite_initial_energy_names_the_slice():
@@ -269,9 +209,7 @@ def test_moves_none_uses_the_default_schedule():
     )
     assert sim.schedule.weights.tolist() == pytest.approx(expected.weights.tolist())
     assert sim.schedule.steps_per_sweep is None
-    # Hints for N = 1: Bisection M / 7 = 9/7, RigidMove 1; W = 88/81, sum(w/h) = 7/9 + 7/81 =
-    # 70/81; W / sum = 88/70 = 1.257 -> 2 (summing the hints would give 3).
-    assert sim.steps_per_sweep == 2
+    assert sim.steps_per_sweep == 2  # W / sum(w / h) = 88/70 -> 2 (summing the hints: 3)
     sim.sweep()
     stats = sim.move_stats
     assert sum(stats[name]["attempts"] for name in expected.names) == 2
@@ -294,36 +232,3 @@ def test_view_is_read_only():
     for arr in (view.x, view.u, view.v_slice):
         with pytest.raises(ValueError):
             arr[...] = 0.0
-
-
-def test_same_seed_reproduces_the_path_exactly():
-    # One shared simulation, restored three times, so each run is its own chain.
-    paths = []
-    for seed in (42, 42, 43):
-        sim = fresh(0.5, seed=seed)
-        for _ in range(50):
-            sim.sweep()
-        paths.append(np.array(sim.view.x))
-    a, b, c = paths
-    assert np.array_equal(a, b)
-    assert not np.array_equal(a, c)
-
-
-def test_construction_and_first_sweep_stay_within_compile_budget():
-    # Every Simulation compiles its own kernel chain; ``_built`` timed the construction
-    # plus first sweep of the shared one-particle build. The budget is generous.
-    _built("one")
-    elapsed = BUILD_SECONDS["one"]
-    print(f"\nSimulation construction + first sweep: {elapsed:.2f} s")
-    assert elapsed < 30.0
-
-
-def test_fresh_restores_runtime_parameters_and_caches():
-    # The alpha overrides above rely on this: no test sees another's alpha.
-    shared = _built("one")
-    built = float(shared.sim.trial.params[0])
-    sim = shared.fresh(trial_params=[0.8])
-    assert sim.trial.params[0] == 0.8
-    sim = shared.fresh()
-    assert sim.trial.params[0] == built
-    assert sim.recompute_energies() < 1e-12

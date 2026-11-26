@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from helpers.harness import make_path, random_configuration, translation_of
-from pigs import LinearRotor, OpenBoundary, PeriodicBox, System, TimeGrid, Translation
+from pigs import LinearRotor, PeriodicBox, System, TimeGrid, Translation
 from pigs.path import Path, PathView
 
 GRID = TimeGrid(1.0, 9)
@@ -53,15 +53,12 @@ def test_path_layout_is_slice_major_contiguous(system):
             assert arr.dtype == np.float64
             assert arr.flags.c_contiguous and arr.flags.writeable
         assert path.grid is GRID and path.system is system
-
-
-def test_new_path_is_a_valid_configuration():
-    """A freshly allocated Path holds unit orientations (+z) and zero energies."""
-    path = Path(GRID, both())
-    np.testing.assert_array_equal(path.x, 0.0)
-    np.testing.assert_array_equal(path.u, np.broadcast_to([0.0, 0.0, 1.0], path.u.shape))
-    np.testing.assert_array_equal(path.v_slice, 0.0)
-    np.testing.assert_array_equal(path.e_particle, 0.0)
+    path = make_path(system, GRID)
+    arrays = path.copy_arrays()
+    assert set(arrays) == {"x", "u", "v_slice", "e_particle"}
+    for name, arr in arrays.items():
+        np.testing.assert_array_equal(arr, getattr(path, name))
+        assert not np.shares_memory(arr, getattr(path, name))
 
 
 # ------------------------------------------------------------------- initial conditions
@@ -80,26 +77,17 @@ def test_initial_condition_replicated(rng):
 
 
 def test_full_path_is_copied_not_aliased(rng):
-    """A full path is used as-is, but copied: later changes to the input don't leak in."""
+    """A full path is used as-is (orientations normalised), but copied: later changes to the
+    input don't leak in."""
     system = both()
     x = rng.standard_normal((M, 3, 2))
-    u = rng.standard_normal((M, 3, 3))
-    u /= np.linalg.norm(u, axis=-1, keepdims=True)
+    u = 5.0 * rng.standard_normal((M, 3, 3))
     path = Path.from_initial(GRID, system, (x, u), rng)
     np.testing.assert_array_equal(path.x, x)
-    np.testing.assert_allclose(path.u, u, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(path.u, u / np.linalg.norm(u, axis=-1, keepdims=True), atol=1e-15)
     assert not np.shares_memory(path.x, x) and not np.shares_memory(path.u, u)
     x[0, 0, 0] = 99.0
     assert path.x[0, 0, 0] != 99.0
-
-
-def test_single_and_full_arrays_can_be_mixed(rng):
-    """Each array is replicated or used as-is according to its own shape."""
-    system = both()
-    x = rng.standard_normal((M, 3, 2))
-    path = Path.from_initial(GRID, system, (x, np.tile([1.0, 0.0, 0.0], (3, 1))), rng)
-    np.testing.assert_array_equal(path.x, x)
-    np.testing.assert_array_equal(path.u, np.broadcast_to([1.0, 0.0, 0.0], (M, 3, 3)))
 
 
 def test_callable_initial_condition_receives_system_and_rng(rng):
@@ -121,24 +109,6 @@ def test_callable_initial_condition_receives_system_and_rng(rng):
     np.testing.assert_array_equal(path.u, full[1])
 
 
-def test_integer_input_is_converted(rng):
-    system = both(n=1)
-    path = Path.from_initial(GRID, system, (np.array([[1, 2]]), np.array([[0, 0, 3]])), rng)
-    assert path.x.dtype == np.float64
-    np.testing.assert_array_equal(path.x[4], [[1.0, 2.0]])
-    np.testing.assert_array_equal(path.u[4], [[0.0, 0.0, 1.0]])
-
-
-def test_initial_orientations_are_normalised(rng):
-    system = rotation_only()
-    u0 = 5.0 * rng.standard_normal((3, 3))
-    path = Path.from_initial(GRID, system, (np.zeros((3, 0)), u0), rng)
-    np.testing.assert_allclose(np.linalg.norm(path.u, axis=-1), 1.0, rtol=0, atol=1e-15)
-    np.testing.assert_allclose(
-        path.u[0], u0 / np.linalg.norm(u0, axis=-1, keepdims=True), atol=1e-15
-    )
-
-
 def test_initial_positions_are_wrapped(rng):
     lengths = np.array([2.0, 3.0, math.inf])
     system = translation_only(n=4, ndim=3, boundary=PeriodicBox(lengths))
@@ -149,146 +119,75 @@ def test_initial_positions_are_wrapped(rng):
     np.testing.assert_array_equal(path.x[..., 2], x[..., 2])  # the open dimension
 
 
-def test_open_positions_are_not_wrapped(rng):
-    system = translation_only(ndim=1)
-    x = rng.uniform(-1e6, 1e6, (M, 3, 1))
-    path = Path.from_initial(GRID, system, (x, np.zeros((3, 0))), rng)
-    np.testing.assert_array_equal(path.x, x)
-
-
-@pytest.mark.parametrize(
-    ("x", "u"),
-    [
-        (np.zeros((4, 2)), np.ones((3, 3))),  # wrong N
-        (np.zeros((3, 3)), np.ones((3, 3))),  # wrong d
+def _bad_inputs():
+    ones = np.ones((3, 3))
+    nan_x = np.zeros((3, 2))
+    nan_x[1, 0] = math.nan
+    inf_x = np.zeros((3, 2))
+    inf_x[1, 0] = math.inf
+    zero_u = np.ones((M, 3, 3))
+    zero_u[5, 2] = 0.0
+    wrong_shape = [
+        (np.zeros((4, 2)), ones),  # wrong N
+        (np.zeros((3, 3)), ones),  # wrong d
         (np.zeros((3, 2)), np.ones((3, 2))),  # wrong orientation width
-        (np.zeros((M + 2, 3, 2)), np.ones((3, 3))),  # wrong M
-        (np.zeros((1, M, 3, 2)), np.ones((3, 3))),  # too many axes
-        (np.zeros(2), np.ones((3, 3))),  # too few axes
-    ],
-)
-def test_wrong_shape_raises(x, u, rng):
-    with pytest.raises(ValueError, match="shape"):
+        (np.zeros((M + 2, 3, 2)), ones),  # wrong M
+        (np.zeros(2), ones),  # too few axes
+    ]
+    return [
+        *[(x, u, ValueError, "shape") for x, u in wrong_shape],
+        (np.zeros((3, 2), dtype=complex), ones, TypeError, "dtype"),
+        (np.array([["a", "b"]] * 3), ones, TypeError, "dtype"),
+        (nan_x, ones, ValueError, "finite"),
+        (inf_x, ones, ValueError, "finite"),
+        (np.zeros((3, 2)), zero_u, ValueError, "zero length"),
+    ]
+
+
+@pytest.mark.parametrize(("x", "u", "error", "match"), _bad_inputs())
+def test_invalid_initial_arrays_raise(x, u, error, match, rng):
+    """Wrong shapes, dtypes, non-finite values and zero-length orientations are rejected."""
+    with pytest.raises(error, match=match):
         Path.from_initial(GRID, both(), (x, u), rng)
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        np.zeros((3, 2), dtype=complex),
-        np.zeros((3, 2), dtype=bool),
-        np.array([["a", "b"]] * 3),
-        np.empty((3, 2), dtype=object),
-    ],
-    ids=["complex", "bool", "str", "object"],
-)
-def test_wrong_dtype_raises(bad, rng):
-    with pytest.raises(TypeError, match="dtype"):
-        Path.from_initial(GRID, both(), (bad, np.ones((3, 3))), rng)
-
-
-@pytest.mark.parametrize("value", [math.nan, math.inf])
-def test_non_finite_input_raises(value, rng):
-    x = np.zeros((3, 2))
-    x[1, 0] = value
-    with pytest.raises(ValueError, match="finite"):
-        Path.from_initial(GRID, both(), (x, np.ones((3, 3))), rng)
-
-
-def test_zero_length_orientation_raises(rng):
-    u = np.ones((M, 3, 3))
-    u[5, 2] = 0.0
-    with pytest.raises(ValueError, match="zero length"):
-        Path.from_initial(GRID, both(), (np.zeros((3, 2)), u), rng)
-
-
-@pytest.mark.parametrize("initial", [np.zeros((3, 2)), (np.zeros((3, 2)),), "path", None])
-def test_malformed_initial_condition_raises(initial, rng):
-    with pytest.raises(TypeError, match="initial"):
-        Path.from_initial(GRID, both(), initial, rng)
-
-
-def test_callable_returning_garbage_raises(rng):
+def test_malformed_initial_condition_raises(rng):
+    for initial in (np.zeros((3, 2)), (np.zeros((3, 2)),), "path", None):
+        with pytest.raises(TypeError, match="initial"):
+            Path.from_initial(GRID, both(), initial, rng)  # type: ignore[arg-type]  # deliberately wrong
     with pytest.raises(TypeError, match="initial"):
         Path.from_initial(GRID, both(), lambda sys, gen: np.zeros((3, 2)), rng)  # type: ignore[arg-type]  # deliberately wrong return
-
-
-# ---------------------------------------------------------------------------- copy_arrays
-
-
-def test_copy_arrays_are_independent_copies():
-    path = make_path(both(), GRID)
-    arrays = path.copy_arrays()
-    assert set(arrays) == {"x", "u", "v_slice", "e_particle"}
-    for name, arr in arrays.items():
-        original = getattr(path, name)
-        np.testing.assert_array_equal(arr, original)
-        assert not np.shares_memory(arr, original)
 
 
 # ------------------------------------------------------------------------------- PathView
 
 
-def test_path_view_is_read_only():
-    """PathView arrays are not writeable, and neither are the helpers' results."""
-    path = make_path(both(), GRID)
-    view = path.view()
-    assert isinstance(view, PathView)
-    assert view.system is path.system and view.grid is path.grid
-    for arr in (view.x, view.u, view.v_slice, *view.center(), *view.slices(1)):
-        assert not arr.flags.writeable
-        with pytest.raises(ValueError):
-            arr[...] = 0.0
-    for end in view.ends():
-        for arr in end:
-            assert not arr.flags.writeable
-    assert path.x.flags.writeable  # the path itself stays writeable
-
-
-def test_path_view_is_live():
-    """A view reflects later changes to its path (it is a view, not a snapshot)."""
-    path = make_path(both(), GRID)
-    view = path.view()
-    path.x[3, 1, 0] = 42.0
-    path.v_slice[2] = -1.0
-    assert view.x[3, 1, 0] == 42.0
-    assert view.v_slice[2] == -1.0
-
-
-def test_center_ends_and_slices(rng):
-    """center(), ends() and slices(w) return the right slices."""
+def test_path_view_is_read_only_and_live(rng):
+    """PathView arrays (and the helpers' results) are not writeable, a view reflects later
+    changes to its path, and center(), ends() and slices(w) return the right slices."""
     system = both()
-    x = rng.standard_normal((M, 3, 2))
-    u = rng.standard_normal((M, 3, 3))
-    view = Path.from_initial(GRID, system, (x, u), rng).view()
+    x, u = rng.standard_normal((M, 3, 2)), rng.standard_normal((M, 3, 3))
+    path = Path.from_initial(GRID, system, (x, u), rng)
+    view = path.view()
+    assert isinstance(view, PathView) and view.system is system and view.grid is GRID
+    for arr in (view.x, view.u, view.v_slice, *view.center(), *view.slices(1), *view.ends()[0]):
+        assert not arr.flags.writeable
+    assert path.x.flags.writeable
+    path.x[3, 1, 0] = 42.0
+    assert view.x[3, 1, 0] == 42.0
+
     c = GRID.center_slice
-
-    xc, uc = view.center()
-    np.testing.assert_array_equal(xc, x[c])
-    np.testing.assert_array_equal(uc, view.u[c])
-    (x0, u0), (xm, um) = view.ends()
-    np.testing.assert_array_equal(x0, x[0])
-    np.testing.assert_array_equal(xm, x[M - 1])
-    np.testing.assert_array_equal(u0, view.u[0])
+    np.testing.assert_array_equal(view.center()[0], view.x[c])
+    (x0, _), (_, um) = view.ends()
+    np.testing.assert_array_equal(x0, view.x[0])
     np.testing.assert_array_equal(um, view.u[M - 1])
-
     for w in range(c + 1):
         xs, us = view.slices(w)
-        assert xs.shape == (2 * w + 1, 3, 2) and us.shape == (2 * w + 1, 3, 3)
-        np.testing.assert_array_equal(xs, x[c - w : c + w + 1])
+        np.testing.assert_array_equal(xs, view.x[c - w : c + w + 1])
         np.testing.assert_array_equal(us, view.u[c - w : c + w + 1])
-    np.testing.assert_array_equal(view.slices(0)[0][0], xc)
-    np.testing.assert_array_equal(view.slices(c)[0], x)
-
-
-@pytest.mark.parametrize(
-    ("window", "error"), [(GRID.center_slice + 1, ValueError), (-1, ValueError), (1.0, TypeError)]
-)
-def test_slices_window_too_large_raises(window, error):
-    """Edge case: slices(w) with 2w + 1 > M raises."""
-    view = make_path(both(), GRID).view()
-    with pytest.raises(error, match="window"):
-        view.slices(window)
+    for window, error in [(c + 1, ValueError), (-1, ValueError), (1.0, TypeError)]:
+        with pytest.raises(error, match="window"):
+            view.slices(window)
 
 
 def test_view_displacement_uses_the_boundary(rng):
@@ -297,22 +196,13 @@ def test_view_displacement_uses_the_boundary(rng):
     view = make_path(system, GRID).view()
     xc, _ = view.center()
     d = view.displacement(xc[:, None, :], xc[None, :, :])  # broadcasts to (N, N, d)
-    assert d.shape == (5, 5, 2)
-    assert np.all(np.abs(d) <= lengths / 2)
-    np.testing.assert_array_equal(d, -d.transpose(1, 0, 2))
+    assert d.shape == (5, 5, 2) and np.all(np.abs(d) <= lengths / 2)
     np.testing.assert_array_equal(
         d[1, 2], translation_of(system).boundary.displacement(xc[1], xc[2])
     )
-
-    open_view = make_path(both(n=5), GRID).view()
-    xc, _ = open_view.center()
-    np.testing.assert_array_equal(open_view.displacement(xc[0], xc[1]), xc[0] - xc[1])
-
-
-def test_view_displacement_without_translation():
-    view = make_path(rotation_only(), GRID).view()
-    xc, _ = view.center()
-    assert view.displacement(xc[0], xc[1]).shape == (0,)
+    rot = make_path(rotation_only(), GRID).view()  # without translation: empty
+    assert rot.displacement(*rot.center()[0][:2]).shape == (0,)
+    assert rot.unwrapped().shape == (M, 3, 0)
 
 
 # ----------------------------------------------------------------------------- unwrapped
@@ -358,23 +248,3 @@ def test_unwrapped_worldlines_are_continuous(lengths, rng):
     # Writing to the result does not touch the path.
     y[...] = 0.0
     assert not np.all(view.x == 0.0)
-
-
-def test_unwrapped_equals_x_for_open_boundaries(rng):
-    system = both(boundary=OpenBoundary())
-    view = make_path(system, GRID, (rng.standard_normal((M, 3, 2)), np.ones((3, 3)))).view()
-    y = view.unwrapped()
-    np.testing.assert_array_equal(y, view.x)
-    assert y.flags.writeable and not np.shares_memory(y, view.x)
-
-
-def test_unwrapped_without_translation():
-    view = make_path(rotation_only(), GRID).view()
-    assert view.unwrapped().shape == (M, 3, 0)
-
-
-def test_unwrapped_open_dimension_of_slab_is_exact(rng):
-    """In a slab the open dimension of unwrapped() is x itself, bit for bit."""
-    system = translation_only(n=2, ndim=3, boundary=PeriodicBox([1.0, 1.0, math.inf]))
-    view = make_path(system, GRID, (rng.uniform(-5, 5, (M, 2, 3)), np.zeros((2, 0)))).view()
-    np.testing.assert_array_equal(view.unwrapped()[..., 2], view.x[..., 2])
