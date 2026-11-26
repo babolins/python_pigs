@@ -115,6 +115,8 @@ public:
         if (e->n_slices() != M_ || e->n_particles() != N_)
             throw nb::value_error("the energy cache does not match the path (M, N)");
         energy_ = e->build(d_, w_);
+        if (nb::isinstance<nb::list>(trial_obj_))  // a list of trial plugins
+            trial_obj_ = nb::type<PyTrial>()(trial_obj_);
         if (!nb::isinstance<PyTrial>(trial_obj_))
             throw nb::type_error("trial must be a testing.Trial");
         auto* tr = nb::cast<PyTrial*>(trial_obj_);

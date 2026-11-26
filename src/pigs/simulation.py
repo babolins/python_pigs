@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 
 from pigs._assembly import assemble, check_initial_path, warn_bridge_width
+from pigs._params import leaves
 from pigs._validation import as_count
 from pigs.accumulators import BlockAccumulator
 from pigs.action import ExtrapolatedAction
@@ -76,13 +77,6 @@ class BlockResult:
     energy_drift: float
     #: Wall-clock seconds spent in the block.
     wall_time: float
-
-
-def _leaves(params: Any) -> list[Any]:
-    """The arrays (or ``None``) of a params structure, flattened."""
-    if isinstance(params, tuple):
-        return [leaf for p in params for leaf in _leaves(p)]
-    return [params]
 
 
 class Simulation:
@@ -285,12 +279,12 @@ class Simulation:
 
     def _snapshot_params(self) -> None:
         """Remember the potential's parameter values the energy caches correspond to."""
-        self._params_snapshot = [np.array(a) for a in _leaves(self.potential.params)]
+        self._params_snapshot = [np.array(a) for a in leaves(self.potential.params)]
 
     def _sync_potential_params(self) -> None:
         """Recompute the energy caches if the potential's params changed since they were
         computed (a sweep on stale caches would mix old and new physics)."""
-        live = _leaves(self.potential.params)
+        live = leaves(self.potential.params)
         if any(not np.array_equal(a, b) for a, b in zip(live, self._params_snapshot, strict=True)):
             self.recompute_energies()
 

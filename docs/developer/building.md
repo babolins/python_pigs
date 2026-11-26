@@ -7,7 +7,8 @@
 
 ## Requirements
 
-- A C++20 compiler: GCC ≥ 10 or Clang ≥ 13. Verified: GCC 12.
+- A C++20 compiler: GCC ≥ 10 or Clang ≥ 13. Verified: GCC 12. It is also needed at run time
+  to compile user C++ terms (below), not for the built-in potentials and trial wavefunctions.
 - CMake ≥ 3.18 (a newer system CMake is used if present; otherwise the build fetches the
   `cmake` wheel from PyPI).
 - Python ≥ 3.10. NumPy, nanobind and scikit-build-core are Python dependencies, installed
@@ -20,6 +21,29 @@
 - `src/pigs/include/pigs/`: public headers. They ship inside the package so that user C++
   can be compiled against them at run time
   (`importlib.resources.files("pigs") / "include"`).
+
+## Compiler and cache for C++ terms
+
+User terms (`Potential.from_cpp`, `TrialWavefunction.from_cpp`, `CustomPotential.from_cpp`)
+are compiled the first time a simulation or `pigs.testing.check_*` needs them, by
+`pigs/_cxx.py`. All user terms of one potential (or trial) become one shared library for the
+system's dimension and boundary kind (open or periodic), loaded with `ctypes`.
+
+- **Compiler:** `$PIGS_CXX`, else `$CXX`, else `c++`. Flags: `-std=c++20 -O3 -march=native
+  -Wno-psabi -fPIC -shared -fvisibility=hidden -I<pigs/include>`, plus `$PIGS_CXXFLAGS`.
+- **Cache:** `$PIGS_CACHE_DIR`, else `$XDG_CACHE_HOME/pigs`, else `~/.cache/pigs`. A library's
+  name is the SHA-256 of the generated source, the digest of every pigs header, the compiler
+  (path and `--version`) and the flags, so a change to any of them rebuilds. Builds write a
+  temporary file under an `fcntl.flock` on the key and `os.replace` it, so concurrent
+  processes compile once and never see a half-written library. Delete the directory to clear
+  the cache.
+- **Errors:** a failed compilation raises `pigs.CompileError` with the command, the last 3000
+  characters of the compiler's output and the path of the saved source (kept next to the
+  cache entry).
+- **Headers:** `src/pigs/include/pigs/` (the ABI in `abi.h`, version 3, and the term API in
+  `potential.h`, `trial.h`, `plugin.h`, `vmath.h`). `vmath.h` is built on a vendored copy of
+  [xsimd](https://github.com/xtensor-stack/xsimd) 14.1.0 (BSD-3-Clause; its licence text is in
+  `src/pigs/include/xsimd/`), which only terms that use SIMD batches pay for including.
 
 ## Development loop
 

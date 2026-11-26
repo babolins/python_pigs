@@ -35,6 +35,7 @@ class BoundaryKernels(NamedTuple):
     min_image: Callable  # (d, a) -> float: minimum image of difference d in dimension a
     displacement: Callable  # (xi, xj, out) -> None: min_image of xi - xj, componentwise
     wrap: Callable  # (x) -> None, in place
+    box: np.ndarray  # (ndim,) box lengths, inf for an open dimension
 
 
 class _Compiled(NamedTuple):
@@ -45,9 +46,10 @@ class _Compiled(NamedTuple):
     wrap_rows: Callable  # (x (n, d)) -> None, in place
 
 
-def _compile(min_image: Callable, wrap: Callable, ndim: int) -> _Compiled:
-    """Derive ``displacement`` from ``min_image`` for ``ndim`` dimensions (a compile-time
+def _compile(min_image: Callable, wrap: Callable, box: np.ndarray) -> _Compiled:
+    """Derive ``displacement`` from ``min_image`` for ``len(box)`` dimensions (a compile-time
     constant, so the loop unrolls), plus the row loops for Python callers."""
+    ndim = box.shape[0]
 
     @njit(nogil=True)
     def displacement(xi: np.ndarray, xj: np.ndarray, out: np.ndarray) -> None:
@@ -64,7 +66,7 @@ def _compile(min_image: Callable, wrap: Callable, ndim: int) -> _Compiled:
         for n in range(x.shape[0]):
             wrap(x[n])
 
-    kernels = BoundaryKernels(min_image=min_image, displacement=displacement, wrap=wrap)
+    kernels = BoundaryKernels(min_image, displacement, wrap, box)
     return _Compiled(kernels, displacement_rows, wrap_rows)
 
 
@@ -162,7 +164,9 @@ def _open_wrap(x: np.ndarray) -> None:
 
 
 #: One build per ``ndim``, shared by every OpenBoundary.
-_open_kernels = functools.cache(lambda ndim: _compile(_open_min_image, _open_wrap, ndim))
+_open_kernels = functools.cache(
+    lambda ndim: _compile(_open_min_image, _open_wrap, np.full(ndim, math.inf))
+)
 
 
 class OpenBoundary(Boundary):
@@ -215,7 +219,7 @@ def _make_periodic_kernels(lengths: np.ndarray) -> _Compiled:
                     r -= length
                 x[a] = r
 
-    return _compile(min_image, wrap, ndim)
+    return _compile(min_image, wrap, lengths)
 
 
 class PeriodicBox(Boundary):

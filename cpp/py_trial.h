@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#include <nanobind/stl/vector.h>
 
 #include "trial.h"
 
@@ -26,10 +29,11 @@ inline void require(bool ok, const char* what) {
 // Holds the plugin object: its cfuncs, context table and param arrays outlive every call.
 class PyTrial {
 public:
-    explicit PyTrial(nb::object plugin)
-        : plugin_(std::move(plugin)),
-          trial_(*reinterpret_cast<const PigsTrialTerm*>(
-              nb::cast<std::uintptr_t>(plugin_.attr("address")))) {}
+    // `plugins`: list of trial plugin objects (each with `address` of a PigsTrialTerm); the
+    // trial is their product. An empty list is the constant trial.
+    explicit PyTrial(const nb::list& plugins) : trial_(collect(plugins)) {
+        for (nb::handle h : plugins) plugins_.push_back(nb::borrow(h));
+    }
 
     double log_ratio(Mat x_end, Mat u_end, std::int64_t p, Vec xp, Vec up, Species species) {
         const std::size_t n = x_end.shape(0), d = x_end.shape(1), w = u_end.shape(1);
@@ -52,16 +56,26 @@ public:
                                     lam.data(), B.data());
     }
 
-    const Trial& trial() const { return trial_; }
+    Trial& trial() { return trial_; }
 
 private:
+    static std::vector<PigsTrialTerm> collect(const nb::list& plugins) {
+        std::vector<PigsTrialTerm> terms;
+        for (nb::handle h : plugins) {
+            const auto address = nb::cast<std::uintptr_t>(h.attr("address"));
+            if (address == 0) throw std::invalid_argument("trial plugin without a term");
+            terms.push_back(*reinterpret_cast<const PigsTrialTerm*>(address));
+        }
+        return terms;
+    }
+
     static void check(const Mat& x_end, const Mat& u_end, const Species& species) {
         require(u_end.shape(0) == x_end.shape(0), "x_end and u_end must have the same rows");
         require(species.shape(0) == x_end.shape(0), "species must have length n");
         require(x_end.shape(1) <= PIGS_WORK_SIZE, "d exceeds PIGS_WORK_SIZE");
     }
 
-    nb::object plugin_;
+    std::vector<nb::object> plugins_;  // keep the plugins (cfuncs, params) alive
     Trial trial_;
 };
 

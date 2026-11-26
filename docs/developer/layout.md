@@ -15,6 +15,10 @@ src/pigs/
   accumulators.py          BlockAccumulator: running block means of observables
   state.py                 get_state / set_state helpers, version tag, RNG state
   testing.py               check_potential, check_trial (contract checkers for users)
+  _params.py               ownership of params; CppParams (named params of C++ terms)
+  _cxx.py                  run-time compiler and cache for user C++ terms; ctypes mirror of abi.h
+  _plugins.py              energy/trial plugins: Numba cfuncs, built-in and user C++ terms
+  _cpp.py                  builds the C++ Engine and its components from pigs objects
   _assembly.py             C++ engine assembly and pre-compilation checks for Simulation
   _validation.py           argument checks shared by the configuration classes
   dof/
@@ -27,13 +31,13 @@ src/pigs/
     extrapolated.py        ExtrapolatedAction (6th-order block weight)
   potentials/
     base.py                Potential, composition, CustomPotential
-    library.py             built-in potentials
+    library.py             built-in potentials (C++ terms, constructors and validation)
     kernels.py             energy-cache arrays and the per-bead energy kernel factory
     lattice_sums.py        Ewald lattice sums (dipolar coupling tensors)
   trial/
     base.py                TrialWavefunction (Jastrow terms, composition), ConstantTrial, CustomTrial
-    kernels.py             log_ratio and kinetic_local kernel factory
-    library.py             built-in trial wavefunctions
+    kernels.py             log_ratio and derivs kernel factory (the @njit terms)
+    library.py             built-in trial wavefunctions (C++ terms)
   moves/
     base.py                Move interface, MoveStats, counters
     bisection.py           Bisection

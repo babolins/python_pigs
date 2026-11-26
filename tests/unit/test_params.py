@@ -235,18 +235,18 @@ def test_simulation_sees_params_assignments_and_in_place_changes():
     sim = _fresh()
     np.testing.assert_allclose(sim.get_state()["v_slice"], _v_slice_expected(sim, K0))
     np.testing.assert_allclose(sim.measure()["energy"][2], _mixed_energy_expected(sim, K0, ALPHA0))
-    sim.potential.params = np.array([3.0])
+    sim.potential.params = {"k": 3.0, "center": np.zeros(3)}
     sim.recompute_energies()
     np.testing.assert_allclose(sim.get_state()["v_slice"], _v_slice_expected(sim, 3.0))
-    sim.potential.params[0] = 50.0
+    sim.potential.params["k"] = 50.0
     sim.sweep()  # incremental updates use the new k; a stale k would be inconsistent
     assert sim.recompute_energies() < 1e-9
     np.testing.assert_allclose(sim.get_state()["v_slice"], _v_slice_expected(sim, 50.0))
-    sim.trial.params = np.array([0.9])
+    sim.trial.params = {"alpha": 0.9}
     np.testing.assert_allclose(
         sim.measure()["energy"][2], _mixed_energy_expected(sim, 50.0, 0.9), rtol=1e-12
     )
-    sim.trial.params[0] = 0.2
+    sim.trial.params["alpha"] = 0.2
     np.testing.assert_allclose(
         sim.measure()["energy"][2], _mixed_energy_expected(sim, 50.0, 0.2), rtol=1e-12
     )

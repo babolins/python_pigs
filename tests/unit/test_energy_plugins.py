@@ -23,9 +23,11 @@ N = 5
 
 
 def energy_plugin(potential: Any) -> Any:
+    """The single (Numba) plugin of an ``@njit`` ``potential``."""
     from pigs._plugins import energy_plugin as build
 
-    return build(potential, BOX.build_kernels(2))
+    (plugin,) = build(potential, BOX.build_kernels(2))
+    return plugin
 
 
 @njit(nogil=True)

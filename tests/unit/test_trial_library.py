@@ -5,12 +5,12 @@ closed-form formulas and exact ground states (which exercise the value and deriv
 functions). The references are re-implemented here, not taken from the code under test.
 """
 
-import importlib
 import math
 
 import numpy as np
 import pytest
 
+from helpers.harness import cpp_trial
 from helpers.sphere import random_unit
 from pigs import LinearRotor, OpenBoundary, PairGaussianTrial, PeriodicBox, System, Translation
 from pigs.trial.library import (
@@ -38,9 +38,9 @@ def test_constructors_and_validators():
         for bad in (-0.1, math.nan):
             with pytest.raises(ValueError, match="alpha"):
                 cls(bad)
-    np.testing.assert_allclose(
-        FieldAlignedRotorTrial(-2.0, axis=[3.0, 0.0, 4.0]).params, [-2.0, 0.6, 0.0, 0.8]
-    )
+    aligned = FieldAlignedRotorTrial(-2.0, axis=[3.0, 0.0, 4.0])
+    assert aligned.params["a"] == -2.0
+    np.testing.assert_allclose(aligned.params["axis"], [0.6, 0.0, 0.8])
     with pytest.raises(ValueError, match="axis"):
         FieldAlignedRotorTrial(1.0, axis=[0.0, 0.0, 0.0])
     rotor_only = sys_of(2, ndim=0, rotation=True)
@@ -62,27 +62,16 @@ def test_constructors_and_validators():
 # ------------------------------------------------------ the C++ Trial, closed-form formulas
 
 
-class _Evaluator:
-    """The C++ ``Trial`` of ``trial`` over its plugin, with the boundary of ``system``."""
-
-    def __init__(self, trial, system):
-        boundary = system.translation.boundary if system.translation else OpenBoundary()
-        self.plugin = importlib.import_module("pigs._plugins").trial_plugin(
-            trial, boundary.build_kernels(max(system.ndim, 1))
-        )
-        self.trial = importlib.import_module("pigs._core").testing.Trial(self.plugin)
-
-
 def build(trial, system):
-    return _Evaluator(trial, system)
+    return cpp_trial(trial, system)
 
 
 def kinetic(kernels, trial, x, u, lam, B):
-    return kernels.trial.kinetic_local(x, u, lam, B, np.zeros(len(x), dtype=np.int64))
+    return kernels.kinetic_local(x, u, lam, B, np.zeros(len(x), dtype=np.int64))
 
 
 def log_ratio(kernels, trial, x, u, p, xp, up):
-    return kernels.trial.log_ratio(x, u, p, xp, up, np.zeros(len(x), dtype=np.int64))
+    return kernels.log_ratio(x, u, p, xp, up, np.zeros(len(x), dtype=np.int64))
 
 
 def test_single_dipole_formula():
@@ -114,7 +103,7 @@ def test_gaussian_is_the_harmonic_oscillator_ground_state(d=3):
         kin = kinetic(kern, trial, x, np.zeros((n, 0)), np.full(n, lam), np.zeros(n))
         assert v + kin == pytest.approx(n * d * math.sqrt(lam * k_trap / 2), rel=1e-10)
     xp = rng.standard_normal(d)
-    expected_lr = -trial.params[0] * (xp @ xp - x[2] @ x[2])
+    expected_lr = -trial.params["alpha"] * (xp @ xp - x[2] @ x[2])
     assert log_ratio(kern, trial, x, np.zeros((n, 0)), 2, xp, NO_U) == pytest.approx(expected_lr)
 
 

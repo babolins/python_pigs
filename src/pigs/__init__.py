@@ -5,6 +5,8 @@ Everything re-exported here is
 public API; anything else (in particular ``pigs._kernels``) is internal.
 """
 
+from pigs._cxx import CompileError
+from pigs._params import CppParams
 from pigs.accumulators import BlockAccumulator
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.boundary import OpenBoundary, PeriodicBox
@@ -52,8 +54,10 @@ __all__ = [
     "BlockAccumulator",
     "BlockResult",
     "CenterPotential",
+    "CompileError",
     "ConstantTrial",
     "CouplingTensor",
+    "CppParams",
     "CustomPotential",
     "CustomTrial",
     "DipoleDipole",

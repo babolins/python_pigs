@@ -1,19 +1,23 @@
 """Contract checkers for user-supplied components. Run these once when you write a new
-potential or trial wavefunction; the simulation itself does not re-check them."""
+potential or trial wavefunction; the simulation itself does not re-check them. They work for
+every kind of term (``@njit``, built-in, C++) because they call the same plugins the C++ engine
+does."""
 
 from __future__ import annotations
 
+import importlib
 import math
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
 from pigs._kernels.geometry import perpendicular_basis
-from pigs.boundary import BoundaryKernels, OpenBoundary
+from pigs._plugins import energy_plugin, trial_plugin
+from pigs.boundary import OpenBoundary
 from pigs.potentials.base import CustomPotential, Potential
 from pigs.system import System
 from pigs.trial.base import CustomTrial, TrialWavefunction
-from pigs.trial.kernels import make_trial_kernels
 
 
 def check_potential(
@@ -29,24 +33,31 @@ def check_potential(
     First ``potential.validate(system)`` is called (its errors propagate). Then, on
     ``n_trials`` random configurations (positions uniform in periodic dimensions and
     ``length_scale`` times a standard normal in open ones; orientations uniform on the
-    sphere), a :class:`~pigs.potentials.base.Potential` must have a finite one-body term
-    for every particle and, for ``N >= 2``, a finite pair term that is symmetric under
-    ``i <-> j`` for random pairs. A
-    :class:`~pigs.potentials.base.CustomPotential` must have a finite ``slice_energy``
-    whose per-particle energies equal ``particle_energy`` evaluated at the particle's
-    current coordinates.
+    sphere), through the energy plugins the engine uses:
+
+    * ``slice_energy`` and the per-particle energies it writes must be finite;
+    * each per-particle energy must equal ``particle_energy`` evaluated at the particle's
+      current coordinates;
+    * for a pairwise potential with ``N >= 2``, the pair contributions that
+      ``particle_energy`` writes must be symmetric under ``i <-> j`` for random pairs.
 
     Only configurations are sampled, so a fault confined to a small region can be missed:
     raise ``n_trials`` for suspicious potentials. The message names the offending
     configuration and values.
     """
     potential.validate(system)
+    n = system.n_particles
+    plugins = energy_plugin(potential, _boundary_kernels(system), system.ndim)
+    core = importlib.import_module("pigs._core").testing
+    energy = core.Energy(plugins, "none", np.zeros(1), np.zeros((1, n)), np.zeros((0, 0, 0)))
     for trial in range(n_trials):
         x, u = _random_configuration(system, rng, length_scale)
-        if isinstance(potential, CustomPotential):
-            _check_custom(potential, system, x, u, trial)
-        else:
-            _check_terms(potential, system, x, u, rng, trial)
+        _check_energy(energy, system, x, u, rng, trial, potential.pairwise)
+
+
+def _boundary_kernels(system: System) -> Any:
+    boundary = system.translation.boundary if system.translation else OpenBoundary()
+    return boundary.build_kernels(max(system.ndim, 1))
 
 
 def _random_configuration(
@@ -68,58 +79,38 @@ def _describe(trial: int, x: np.ndarray, u: np.ndarray) -> str:
     return f"trial {trial}, configuration x={x.tolist()}, u={u.tolist()}"
 
 
-def _check_terms(
-    potential: Potential,
+def _check_energy(
+    energy: Any,
     system: System,
     x: np.ndarray,
     u: np.ndarray,
     rng: np.random.Generator,
     trial: int,
-) -> None:
-    n = system.n_particles
-    species = system.species_array()
-    params = potential.params
-    for p in range(n):
-        v = potential.one_body(x[p], u[p], p, species[p], params)
-        assert math.isfinite(v), f"one_body is {v} for particle {p}; {_describe(trial, x, u)}"
-    if n < 2:
-        return
-    displacement = None
-    if system.translation is not None:
-        displacement = system.translation.boundary.build_kernels(system.ndim).displacement
-    for _ in range(min(n * (n - 1) // 2, 10)):
-        i, j = rng.choice(n, size=2, replace=False)
-        dr_ij = np.zeros(system.ndim)
-        dr_ji = np.zeros(system.ndim)
-        if displacement is not None:
-            displacement(x[i], x[j], dr_ij)
-            displacement(x[j], x[i], dr_ji)
-        v_ij = potential.pair(dr_ij, u[i], u[j], i, j, species[i], species[j], params)
-        v_ji = potential.pair(dr_ji, u[j], u[i], j, i, species[j], species[i], params)
-        where = f"pair ({i}, {j}); {_describe(trial, x, u)}"
-        assert math.isfinite(v_ij) and math.isfinite(v_ji), (
-            f"pair is not finite: pair(i, j) = {v_ij}, pair(j, i) = {v_ji} for {where}"
-        )
-        assert math.isclose(v_ij, v_ji, rel_tol=1e-10, abs_tol=1e-12), (
-            f"pair is not symmetric: pair(i, j) = {v_ij!r}, pair(j, i) = {v_ji!r} for {where}"
-        )
-
-
-def _check_custom(
-    potential: CustomPotential, system: System, x: np.ndarray, u: np.ndarray, trial: int
+    pairwise: bool,
 ) -> None:
     n = system.n_particles
     species = system.species_array()
     e_out = np.zeros(n)
-    v = potential.slice_energy(x, u, species, potential.params, e_out)
+    v = energy.slice_energy(x, u, species, e_out)
     assert math.isfinite(v) and np.all(np.isfinite(e_out)), (
-        f"slice_energy is not finite: {v}, e_out={e_out.tolist()}; {_describe(trial, x, u)}"
+        f"the energy is not finite (a one_body or pair term gives nan or inf): "
+        f"slice_energy = {v}, e_out = {e_out.tolist()}; {_describe(trial, x, u)}"
     )
-    pair_out = np.zeros(n)
+    pairs = np.zeros((n, n))
+    e_particle = [
+        energy.particle_energy(x, u, p, x[p].copy(), u[p].copy(), species, pairs[p])
+        for p in range(n)
+    ]
+    if pairwise:
+        for _ in range(min(n * (n - 1) // 2, 10)):
+            i, j = (int(k) for k in rng.choice(n, size=2, replace=False))
+            assert math.isclose(pairs[i, j], pairs[j, i], rel_tol=1e-10, abs_tol=1e-12), (
+                f"pair is not symmetric: pair(i, j) = {pairs[i, j]!r}, pair(j, i) = "
+                f"{pairs[j, i]!r} for pair ({i}, {j}); {_describe(trial, x, u)}"
+            )
     for p in range(n):
-        e_p = potential.particle_energy(x, u, p, x[p], u[p], species, potential.params, pair_out)
-        assert math.isclose(e_out[p], e_p, rel_tol=1e-10, abs_tol=1e-12), (
-            f"slice_energy e_out[{p}] = {e_out[p]!r} but particle_energy = {e_p!r}; "
+        assert math.isclose(e_out[p], e_particle[p], rel_tol=1e-10, abs_tol=1e-12), (
+            f"slice_energy e_out[{p}] = {e_out[p]!r} but particle_energy = {e_particle[p]!r}; "
             f"{_describe(trial, x, u)}"
         )
 
@@ -141,8 +132,9 @@ def check_trial(
     :func:`check_potential`), in this order:
 
     1. ``kinetic_local`` must be finite.
-    2. For a :class:`~pigs.trial.base.TrialWavefunction` with a pair term and ``N >= 2``,
-       ``pair`` must be finite and symmetric under ``i <-> j`` for a random pair.
+    2. For ``N >= 2``, moving two particles one after the other must give the same total
+       ``log_ratio`` in either order (``ln Psi`` is a function of the configuration; this
+       fails for a pair term that is not symmetric under ``i <-> j``).
     3. ``log_ratio`` must vanish for a null move of a random particle and, for a random
        new position (wrapped into the box) and orientation, be finite and equal to minus
        the ``log_ratio`` of the reverse move.
@@ -180,59 +172,62 @@ def check_trial(
             raise ValueError(f"{name} must be > 0, got {value}")
     trial.validate(system)
     boundary = system.translation.boundary if system.translation else OpenBoundary()
-    boundary_kernels = boundary.build_kernels(max(system.ndim, 1))
-    kernels = make_trial_kernels(trial, boundary_kernels)
+    core = importlib.import_module("pigs._core").testing
+    engine_trial = core.Trial(trial_plugin(trial, _boundary_kernels(system), system.ndim))
     lam = system.lam_array()
     B = system.B_array()
     species = system.species_array()
-    work = np.empty(system.ndim)
     scale = float(np.sum(lam) + np.sum(B))
 
     def wrap(xp: np.ndarray) -> np.ndarray:
         return boundary.wrapped(xp) if system.ndim else xp
 
     def log_ratio(x: np.ndarray, u: np.ndarray, p: int, xp: np.ndarray, up: np.ndarray) -> float:
-        return kernels.log_ratio(x, u, p, xp, up, species, trial.params, work)
+        return engine_trial.log_ratio(x, u, p, xp, up, species)
 
     for t in range(n_trials):
         x, u = _random_configuration(system, rng, length_scale)
         where = _describe(t, x, u)
-        k = kernels.kinetic_local(x, u, lam, B, species, trial.params)
+        k = engine_trial.kinetic_local(x, u, lam, B, species)
         assert math.isfinite(k), f"kinetic_local is not finite: K = {k}; {where}"
-        if isinstance(trial, TrialWavefunction) and trial.has_pair and system.n_particles >= 2:
-            _check_pair_symmetry(trial, system, boundary_kernels, x, u, species, rng, where)
+        if system.n_particles >= 2:
+            _check_order(system, log_ratio, wrap, x, u, rng, length_scale, where)
         _check_log_ratio(system, log_ratio, wrap, x, u, rng, length_scale, where)
         k_fd = _finite_difference_kinetic(system, log_ratio, wrap, x, u, lam, B, h)
         assert abs(k - k_fd) <= rtol * max(abs(k), abs(k_fd), scale), (
             f"kinetic_local disagrees with the finite-difference Laplacian: K = {k!r}, "
-            f"K_fd = {k_fd!r} (h = {h}, rtol = {rtol}, scale = {scale}); {where}"
+            f"K_fd = {k_fd!r} (h = {h}, rtol = {rtol}, scale = {scale}); {where}. If the "
+            "trial has a pair term, check that it is symmetric under i <-> j and that its "
+            "derivatives follow the dr = x_i - x_j convention"
         )
 
 
-def _check_pair_symmetry(
-    trial: TrialWavefunction,
+def _check_order(
     system: System,
-    boundary_kernels: BoundaryKernels,
+    log_ratio: Callable[..., float],
+    wrap: Callable[[np.ndarray], np.ndarray],
     x: np.ndarray,
     u: np.ndarray,
-    species: np.ndarray,
     rng: np.random.Generator,
+    length_scale: float,
     where: str,
 ) -> None:
     i, j = (int(k) for k in rng.choice(system.n_particles, size=2, replace=False))
-    dr_ij = np.zeros(system.ndim)
-    dr_ji = np.zeros(system.ndim)
-    boundary_kernels.displacement(x[i], x[j], dr_ij)
-    boundary_kernels.displacement(x[j], x[i], dr_ji)
-    w_ij = trial.pair(dr_ij, u[i], u[j], i, j, species[i], species[j], trial.params)
-    w_ji = trial.pair(dr_ji, u[j], u[i], j, i, species[j], species[i], trial.params)
-    assert (
-        math.isfinite(w_ij)
-        and math.isfinite(w_ji)
-        and math.isclose(w_ij, w_ji, rel_tol=1e-10, abs_tol=1e-12)
-    ), (
-        f"pair is not finite and symmetric: pair(i, j) = {w_ij!r}, pair(j, i) = {w_ji!r} "
-        f"for pair ({i}, {j}); {where}"
+    x_new, u_new = _random_configuration(system, rng, length_scale)
+
+    def moved(first: int, second: int) -> float:
+        xs, us = x.copy(), u.copy()
+        total = 0.0
+        for p in (first, second):
+            xp = wrap(x_new[p])
+            total += log_ratio(xs, us, p, xp, u_new[p])
+            xs[p], us[p] = xp, u_new[p]
+        return total
+
+    ij, ji = moved(i, j), moved(j, i)
+    assert math.isclose(ij, ji, rel_tol=1e-9, abs_tol=1e-11), (
+        f"log_ratio depends on the order of moves (the pair term is not symmetric?): moving "
+        f"{i} then {j} gives {ij!r}, {j} then {i} gives {ji!r}; {where}"
     )
 
 

@@ -12,6 +12,7 @@ void bind_rotor(nanobind::module_& m);        // propagator, LinearRotorDOF (cpp
 void bind_action(nanobind::module_& m);       // actions                   (cpp/bind_action.cpp)
 void bind_energy(nanobind::module_& m);       // Energy (cache + plugins)  (cpp/bind_energy.cpp)
 void bind_trial(nanobind::module_& m);        // Trial (plugin)            (cpp/bind_trial.cpp)
+void bind_builtins(nanobind::module_& m);     // builtin_terms, builtin_plugin (cpp/bind_builtins.cpp)
 void bind_engine(nanobind::module_& m);       // Engine (pigs._core, not testing) (cpp/bind_engine.cpp)
 
 }  // namespace pigs

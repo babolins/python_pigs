@@ -63,12 +63,15 @@ so there is no C or Fortran to write and nothing to rebuild when the physics cha
 **Extensibility**
 
 - User-written potentials (one-body plus pairwise, or anything via `CustomPotential`),
-  trial wavefunctions and observables.
-- Parameters are runtime arguments, so you can scan a coupling constant without
-  recompiling.
+  trial wavefunctions and observables, either as Numba `@njit` functions (quick to try) or in
+  C++ (`Potential.from_cpp`, `TrialWavefunction.from_cpp`, `CustomPotential.from_cpp`),
+  which `pigs` compiles with the system C++ compiler on first use and caches on disk. A
+  potential or trial may mix built-in, Numba and C++ terms.
+- Parameters are runtime arguments (named fields for C++ terms), so you can scan a coupling
+  constant without recompiling.
 - Built-in components:
-  - potentials: harmonic and quartic traps, external field, dipole–dipole, coupling
-    tensor;
+  - potentials (C++ terms compiled into the package): harmonic and quartic traps, external
+    field, dipole–dipole, coupling tensor;
   - trial wavefunctions: Gaussian, exponential, field-aligned rotor;
   - observables: energy, $g(r)$, radial density, polarisation, orientation histogram.
 - Contract checkers (`pigs.testing`) for new components.
@@ -395,7 +398,8 @@ pot = pigs.Potential(pair=soft_core, params=np.array([[1.0, 0.3], [0.3, 2.0]]))
   Python objects.
 - **Put every parameter in `params`.** Numba freezes global variables at compile time, so
   changing a global afterwards has no effect. Values in `params` are read at call time, so
-  change them in place (`pot.params[0] = 2.0`) or assign `pot.params = ...` (copied into the
+  change them in place (`pot.params[0] = 2.0`; for built-in and C++ terms `params` is a
+  mapping, `pot.params["k"] = 2.0`) or assign `pot.params = ...` (copied into the
   existing arrays, so a built `Simulation` sees it) without recompiling. `params` is `None`,
   a float64 array (other numbers are converted), or a tuple of such arrays; the shape cannot
   change after construction. Changing a potential's params between sweeps is detected and the

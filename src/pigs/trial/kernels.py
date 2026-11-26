@@ -1,15 +1,11 @@
-"""Compiled trial-wavefunction kernels (kernel-factory pattern).
+"""Compiled trial-wavefunction kernels (kernel-factory pattern), exported to the C++ engine
+by :mod:`pigs._plugins`.
 
-The two kernels, with the signatures of :class:`~pigs.trial.base.CustomTrial`::
-
-    log_ratio(x_end, u_end, p, xp, up, species, params, work) -> float
-    kinetic_local(x_end, u_end, lam, B, species, params) -> float
-
-``log_ratio`` runs on every proposal that moves an end bead, so it never allocates
-(``work`` is caller-owned scratch of length d). ``kinetic_local`` runs once per
-measurement and allocates its O(N) gradient buffers. For a
-:class:`~pigs.trial.base.TrialWavefunction` both are assembled from its combined term
-kernels; a :class:`~pigs.trial.base.CustomTrial` supplies them itself.
+``log_ratio(x_end, u_end, p, xp, up, species, params, work) -> float`` runs on every proposal
+that moves an end bead, so it never allocates (``work`` is caller-owned scratch of length d).
+A :class:`~pigs.trial.base.TrialWavefunction` also has ``derivs`` (below), from which the C++
+engine assembles the kinetic term; a :class:`~pigs.trial.base.CustomTrial` supplies
+``log_ratio`` and ``kinetic_local(x_end, u_end, lam, B, species, params) -> float`` itself.
 """
 
 from __future__ import annotations
@@ -25,19 +21,14 @@ from pigs.boundary import BoundaryKernels
 from pigs.trial.base import CustomTrial, TrialWavefunction
 
 
-@njit(nogil=True)
-def _norm_sq(v: np.ndarray) -> float:
-    s = 0.0
-    for a in range(v.shape[0]):
-        s += v[a] * v[a]
-    return s
-
-
 class TrialKernels(NamedTuple):
-    """Compiled trial kernels (signatures in the module docstring)."""
+    """Compiled trial kernels (signatures in the module docstring); ``derivs`` is ``None`` for
+    a :class:`~pigs.trial.base.CustomTrial` and ``kinetic_local`` for a
+    :class:`~pigs.trial.base.TrialWavefunction`."""
 
     log_ratio: Callable
-    kinetic_local: Callable
+    derivs: Callable | None
+    kinetic_local: Callable | None
 
 
 def make_trial_kernels(
@@ -49,15 +40,15 @@ def make_trial_kernels(
     A :class:`CustomTrial` returns its own kernels. Otherwise, with ``F = ln Psi``,
     ``log_ratio`` is the change of ``F`` when particle ``p`` moves, and::
 
-        kinetic_local = sum_i [ -lam_i (L_x,i + |G_x,i|^2) - B_i (L_u,i + |G_u,i|^2) ]
+        derivs(x_end, u_end, species, params, grad_x, grad_u, lap_x, lap_u) -> None
 
-    where ``G`` and ``L`` are the gradients and (Laplace-Beltrami) Laplacians of ``F``
-    from the term derivatives, each pair visited once (``i < j``). Terms of a particle
-    with ``lam_i == 0`` (or ``B_i == 0``) are skipped.
+    ADDS the gradients (``(N, d)``, ``(N, w)`` tangential) and the Laplacians (``(N,)``,
+    Laplace-Beltrami for ``u``) of ``F`` into the caller's arrays, each pair visited once
+    (``i < j``). The engine combines them into ``kinetic_local`` (``pigs/abi.h``).
     """
     if isinstance(trial, CustomTrial):
         return TrialKernels(
-            numpy_error_model(trial.log_ratio), numpy_error_model(trial.kinetic_local)
+            numpy_error_model(trial.log_ratio), None, numpy_error_model(trial.kinetic_local)
         )
 
     one_body = trial.one_body
@@ -92,60 +83,39 @@ def make_trial_kernels(
         return total
 
     @njit(nogil=True)
-    def kinetic_local(
+    def derivs(
         x_end: np.ndarray,
         u_end: np.ndarray,
-        lam: np.ndarray,
-        B: np.ndarray,
         species: np.ndarray,
         params: object,
-    ) -> float:
+        grad_x: np.ndarray,
+        grad_u: np.ndarray,
+        lap_x: np.ndarray,
+        lap_u: np.ndarray,
+    ) -> None:
         n = x_end.shape[0]
-        d = x_end.shape[1]
-        k = u_end.shape[1]
-        gx = np.zeros((n, d))
-        gu = np.zeros((n, k))
-        lx = np.zeros(n)
-        lu = np.zeros(n)
-        sx = np.zeros(d)
-        su = np.zeros(k)
         for i in range(n):
-            sx[:] = 0.0
-            su[:] = 0.0
-            ax, au = one_body_derivs(x_end[i], u_end[i], i, species[i], params, sx, su)
-            gx[i] += sx
-            gu[i] += su
-            lx[i] += ax
-            lu[i] += au
+            ax, au = one_body_derivs(
+                x_end[i], u_end[i], i, species[i], params, grad_x[i], grad_u[i]
+            )
+            lap_x[i] += ax
+            lap_u[i] += au
         if has_pair:
-            dr = np.zeros(d)
-            g_dr = np.zeros(d)
-            g_ui = np.zeros(k)
-            g_uj = np.zeros(k)
+            dr = np.zeros(x_end.shape[1])
+            g_dr = np.zeros(x_end.shape[1])
             for i in range(n):
                 for j in range(i + 1, n):
                     g_dr[:] = 0.0
-                    g_ui[:] = 0.0
-                    g_uj[:] = 0.0
                     displacement(x_end[i], x_end[j], dr)
-                    si, sj = species[i], species[j]
                     ax, ai, aj = pair_derivs(
-                        dr, u_end[i], u_end[j], i, j, si, sj, params, g_dr, g_ui, g_uj
-                    )
-                    gx[i] += g_dr
-                    gx[j] -= g_dr
-                    gu[i] += g_ui
-                    gu[j] += g_uj
-                    lx[i] += ax
-                    lx[j] += ax
-                    lu[i] += ai
-                    lu[j] += aj
-        total = 0.0
-        for i in range(n):
-            if lam[i] != 0.0:
-                total -= lam[i] * (lx[i] + _norm_sq(gx[i]))
-            if B[i] != 0.0:
-                total -= B[i] * (lu[i] + _norm_sq(gu[i]))
-        return total
+                        dr, u_end[i], u_end[j], i, j, species[i], species[j], params,
+                        g_dr, grad_u[i], grad_u[j],
+                    )  # fmt: skip
+                    grad_x[i] += g_dr
+                    grad_x[j] -= g_dr
+                    lap_x[i] += ax
+                    lap_x[j] += ax
+                    lap_u[i] += ai
+                    lap_u[j] += aj
 
-    return TrialKernels(log_ratio, kinetic_local)
+    return TrialKernels(log_ratio, derivs, None)

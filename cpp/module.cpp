@@ -62,5 +62,6 @@ NB_MODULE(_core, m) {
     pigs::bind_action(testing);
     pigs::bind_energy(testing);
     pigs::bind_trial(testing);
+    pigs::bind_builtins(m);
     pigs::bind_engine(m);
 }

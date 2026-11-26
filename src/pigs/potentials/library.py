@@ -1,18 +1,18 @@
-"""Built-in potentials. Each returns a :class:`~pigs.potentials.base.Potential` whose
-parameters live in ``params`` (so they can be changed in place without recompiling).
-
-The formula functions are plain module-level ``@njit`` functions that never allocate.
+"""Built-in potentials. Each is a :class:`~pigs.potentials.base.Potential` made of one C++
+term precompiled into the extension (``pigs/include/pigs/builtins.h``); its parameters live in
+``params``, a :class:`~pigs.CppParams` with the field names given in each class, so they can
+be changed in place without recompiling.
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
+from typing import Any, Literal
 
 import numpy as np
-from numba import njit
 from numpy.typing import ArrayLike
 
+from pigs._cxx import CppTerm
 from pigs._validation import (
     finite_scalar,
     need_rotation,
@@ -23,136 +23,28 @@ from pigs._validation import (
 from pigs.potentials.base import Potential
 from pigs.system import System
 
-# ----------------------------------------------------------------------------- formulas
+
+class _BuiltinPotential(Potential):
+    """A potential of one built-in C++ term."""
+
+    def _builtin(
+        self,
+        term: str,
+        params: dict[str, Any],
+        validator: Callable[[System], None],
+        images: Literal["minimum", "included"] = "minimum",
+    ) -> None:
+        super().__init__()
+        self._init_cpp(
+            CppTerm(term, None), params, float("inf"), images, type(self).__name__, validator
+        )
 
 
-@njit(nogil=True)
-def harmonic_origin(
-    x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray
-) -> float:
-    """``params = [k]``: ``k |x|^2 / 2``."""
-    s = 0.0
-    for a in range(x.shape[0]):
-        s += x[a] * x[a]
-    return 0.5 * params[0] * s
-
-
-@njit(nogil=True)
-def harmonic_centered(
-    x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray
-) -> float:
-    """``params = [k, c_0, ..., c_{d-1}]``: ``k |x - c|^2 / 2``."""
-    s = 0.0
-    for a in range(x.shape[0]):
-        d = x[a] - params[1 + a]
-        s += d * d
-    return 0.5 * params[0] * s
-
-
-@njit(nogil=True)
-def quartic(x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray) -> float:
-    """``params = [k]``: ``k sum_a x_a^4``."""
-    s = 0.0
-    for a in range(x.shape[0]):
-        x2 = x[a] * x[a]
-        s += x2 * x2
-    return params[0] * s
-
-
-@njit(nogil=True)
-def field(x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray) -> float:
-    """``params = [strength, n_x, n_y, n_z]`` (n a unit vector): ``-strength n.u``."""
-    return -params[0] * (params[1] * u[0] + params[2] * u[1] + params[3] * u[2])
-
-
-@njit(nogil=True, error_model="numpy")
-def dipole_dipole(
-    dr: np.ndarray,
-    ui: np.ndarray,
-    uj: np.ndarray,
-    i: int,
-    j: int,
-    species_i: int,
-    species_j: int,
-    params: np.ndarray,
-) -> float:
-    """``params = [C]``: ``C/(4 pi) (ui.uj - 3 (ui.rhat)(uj.rhat)) / r^3`` with ``dr``
-    embedded in the first ``len(dr)`` of 3 components. ``r == 0`` gives ``+inf``."""
-    r2 = 0.0
-    ui_dr = 0.0
-    uj_dr = 0.0
-    for a in range(dr.shape[0]):
-        r2 += dr[a] * dr[a]
-        ui_dr += ui[a] * dr[a]
-        uj_dr += uj[a] * dr[a]
-    if r2 == 0.0:
-        return np.inf
-    uiuj = ui[0] * uj[0] + ui[1] * uj[1] + ui[2] * uj[2]
-    return params[0] / (4.0 * np.pi) * (uiuj - 3.0 * ui_dr * uj_dr / r2) / (r2 * math.sqrt(r2))
-
-
-@njit(nogil=True, error_model="numpy")
-def dipole_dipole_fixed(
-    dr: np.ndarray,
-    ui: np.ndarray,
-    uj: np.ndarray,
-    i: int,
-    j: int,
-    species_i: int,
-    species_j: int,
-    params: np.ndarray,
-) -> float:
-    """``params = [C, n_x, n_y, n_z]``: :func:`dipole_dipole` with both dipoles along the
-    unit vector n; ``ui`` and ``uj`` are never read."""
-    r2 = 0.0
-    n_dr = 0.0
-    for a in range(dr.shape[0]):
-        r2 += dr[a] * dr[a]
-        n_dr += params[1 + a] * dr[a]
-    if r2 == 0.0:
-        return np.inf
-    nn = params[1] * params[1] + params[2] * params[2] + params[3] * params[3]
-    return params[0] / (4.0 * np.pi) * (nn - 3.0 * n_dr * n_dr / r2) / (r2 * math.sqrt(r2))
-
-
-@njit(nogil=True)
-def tensor_pair(
-    dr: np.ndarray,
-    ui: np.ndarray,
-    uj: np.ndarray,
-    i: int,
-    j: int,
-    species_i: int,
-    species_j: int,
-    params: np.ndarray,
-) -> float:
-    """``params = S`` of shape (N, N, 3, 3): ``ui^T S_ij uj`` (``dr`` is ignored)."""
-    s = 0.0
-    for a in range(3):
-        for b in range(3):
-            s += ui[a] * params[i, j, a, b] * uj[b]
-    return s
-
-
-@njit(nogil=True)
-def tensor_one_body(
-    x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray
-) -> float:
-    """``params = S`` of shape (N, N, 3, 3): ``u^T S_pp u``."""
-    s = 0.0
-    for a in range(3):
-        for b in range(3):
-            s += u[a] * params[p, p, a, b] * u[b]
-    return s
-
-
-# --------------------------------------------------------------------------- potentials
-
-
-class HarmonicTrap(Potential):
+class HarmonicTrap(_BuiltinPotential):
     """Isotropic harmonic trap ``V = k |x - center|^2 / 2``.
 
     ``center`` defaults to the origin; if given, its length must equal the dimension.
+    ``params`` has the fields ``k`` and ``center`` (shape ``(3,)``, zeros, if not given).
     Rejected (``ValueError`` from :meth:`validate`) under any periodic dimension: a
     function of the wrapped position is discontinuous at the box edge.
     """
@@ -160,19 +52,14 @@ class HarmonicTrap(Potential):
     def __init__(self, k: float, center: ArrayLike | None = None) -> None:
         k = finite_scalar(k, "k")
         if center is None:
-            params = np.array([k])
-            one_body: Callable = harmonic_origin
+            c = np.zeros(3)
             self._center = None
         else:
             c = np.array(center, dtype=np.float64)
             if c.ndim != 1 or c.size == 0 or not np.all(np.isfinite(c)):
                 raise ValueError(f"center must be a finite 1-D array, got {c}")
-            params = np.concatenate(([k], c))
-            one_body = harmonic_centered
             self._center = c
-        super().__init__(
-            one_body=one_body, params=params, name="HarmonicTrap", validator=self._validate
-        )
+        self._builtin("HarmonicTrap", {"k": k, "center": c}, self._validate)
 
     def _validate(self, system: System) -> None:
         need_translation(system, "HarmonicTrap")
@@ -184,17 +71,12 @@ class HarmonicTrap(Potential):
             )
 
 
-class QuarticTrap(Potential):
-    """Quartic trap ``V = k * sum_a x_a^4``. Rejected under any periodic dimension, like
-    :class:`HarmonicTrap`."""
+class QuarticTrap(_BuiltinPotential):
+    """Quartic trap ``V = k * sum_a x_a^4`` (``params`` field ``k``). Rejected under any
+    periodic dimension, like :class:`HarmonicTrap`."""
 
     def __init__(self, k: float) -> None:
-        super().__init__(
-            one_body=quartic,
-            params=np.array([finite_scalar(k, "k")]),
-            name="QuarticTrap",
-            validator=self._validate,
-        )
+        self._builtin("QuarticTrap", {"k": finite_scalar(k, "k")}, self._validate)
 
     @staticmethod
     def _validate(system: System) -> None:
@@ -202,25 +84,24 @@ class QuarticTrap(Potential):
         reject_periodic(system, "QuarticTrap")
 
 
-class ExternalField(Potential):
+class ExternalField(_BuiltinPotential):
     """Orientational coupling to a uniform field: ``V = -strength * (axis . u)``.
 
     ``axis`` defaults to +z; it is normalised, and a zero or non-finite axis raises
-    ``ValueError``.
+    ``ValueError``. ``params`` fields: ``strength``, ``axis`` (shape ``(3,)``).
     """
 
     def __init__(self, strength: float, axis: ArrayLike | None = None) -> None:
         strength = finite_scalar(strength, "strength")
         n = unit_vector([0.0, 0.0, 1.0] if axis is None else axis, "axis")
-        super().__init__(
-            one_body=field,
-            params=np.concatenate(([strength], n)),
-            name="ExternalField",
-            validator=lambda system: need_rotation(system, "ExternalField"),
+        self._builtin(
+            "ExternalField",
+            {"strength": strength, "axis": n},
+            lambda system: need_rotation(system, "ExternalField"),
         )
 
 
-class DipoleDipole(Potential):
+class DipoleDipole(_BuiltinPotential):
     """Point dipole-dipole interaction
     ``V = C/(4 pi) * (ui.uj - 3 (ui.rhat)(uj.rhat)) / r^3``.
 
@@ -231,7 +112,8 @@ class DipoleDipole(Potential):
 
     Under a periodic box :meth:`validate` raises: the interaction is long-ranged, and
     moving dipoles under periodic boundaries are not supported (silent truncation is not
-    allowed).
+    allowed). The fields of ``params`` are ``strength``, and ``axis`` (shape ``(3,)``) with
+    ``fixed_axis``.
 
     Parameters
     ----------
@@ -246,12 +128,10 @@ class DipoleDipole(Potential):
         strength = finite_scalar(strength, "strength")
         self._fixed = fixed_axis is not None
         if fixed_axis is None:
-            params = np.array([strength])
-            pair: Callable = dipole_dipole
+            self._builtin("DipoleDipole", {"strength": strength}, self._validate)
         else:
-            params = np.concatenate(([strength], unit_vector(fixed_axis, "fixed_axis")))
-            pair = dipole_dipole_fixed
-        super().__init__(pair=pair, params=params, name="DipoleDipole", validator=self._validate)
+            axis = unit_vector(fixed_axis, "fixed_axis")
+            self._builtin("DipoleDipoleFixed", {"strength": strength, "axis": axis}, self._validate)
 
     def _validate(self, system: System) -> None:
         need_translation(system, "DipoleDipole")
@@ -261,14 +141,14 @@ class DipoleDipole(Potential):
             raise ValueError(f"DipoleDipole needs at most 3 spatial dimensions, got {system.ndim}")
 
 
-class CouplingTensor(Potential):
+class CouplingTensor(_BuiltinPotential):
     """Orientational couplings through a precomputed tensor:
     ``V = sum_{i<j} u_i^T S_ij u_j + sum_i u_i^T S_ii u_i``.
 
     Covers lattice-pinned rotor models with precomputed lattice sums.
     ``tensor`` has shape ``(N, N, 3, 3)`` with ``S_ij = S_ji^T``. Positions are ignored, so
     translation is normally frozen. The lattice sums are in the tensor, so the pair term is
-    declared ``images="included"``.
+    declared ``images="included"``. ``params`` has the single field ``tensor``.
     """
 
     def __init__(self, tensor: ArrayLike) -> None:
@@ -280,14 +160,7 @@ class CouplingTensor(Potential):
         if not np.allclose(s, s.transpose(1, 0, 3, 2), rtol=1e-12, atol=1e-14 * np.abs(s).max()):
             raise ValueError("tensor must satisfy S[i, j] == S[j, i].T")
         self._n = s.shape[0]
-        super().__init__(
-            one_body=tensor_one_body,
-            pair=tensor_pair,
-            params=s,
-            name="CouplingTensor",
-            images="included",
-            validator=self._validate,
-        )
+        self._builtin("CouplingTensor", {"tensor": s}, self._validate, images="included")
 
     def _validate(self, system: System) -> None:
         need_rotation(system, "CouplingTensor")

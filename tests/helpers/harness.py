@@ -16,7 +16,7 @@ Everything runs on the C++ core (``pigs._core``); the harness covers:
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -197,13 +197,35 @@ def _boundary_kernels(system: System) -> Any:
     return boundary.build_kernels(max(system.ndim, 1))
 
 
+def _as_list(plugins: Any) -> list:
+    return list(plugins) if isinstance(plugins, list | tuple) else [plugins]
+
+
+def energy_plugins(potential: Potential | CustomPotential, system: System) -> list:
+    """The C++ energy plugins of ``potential`` for ``system``'s boundary (built-in, user C++
+    and Numba terms each get their own), as a list for :class:`CppEnergyKernels`."""
+    plugins = importlib.import_module("pigs._plugins")
+    return _as_list(plugins.energy_plugin(potential, _boundary_kernels(system), system.ndim))
+
+
+def cpp_trial(trial: TrialWavefunction | CustomTrial, system: System) -> Any:
+    """The C++ ``Trial`` (``pigs._core.testing.Trial``) over the plugins of ``trial``, with
+    methods ``log_ratio(x, u, p, xp, up, species)`` and ``kinetic_local(x, u, lam, B, species)``."""
+    plugins = importlib.import_module("pigs._plugins")
+    made = _as_list(plugins.trial_plugin(trial, _boundary_kernels(system), system.ndim))
+    return importlib.import_module("pigs._core").testing.Trial(made)
+
+
 def _build_plugins(
     system: System, potential: Potential | CustomPotential, trial: TrialWavefunction | CustomTrial
 ) -> tuple[Any, Any]:
     """``(energy_plugin, trial_plugin)`` of the physics, each built (compiled) once."""
     plugins = importlib.import_module("pigs._plugins")
     boundary = _boundary_kernels(system)
-    return plugins.energy_plugin(potential, boundary), plugins.trial_plugin(trial, boundary)
+    return (
+        plugins.energy_plugin(potential, boundary, system.ndim),
+        plugins.trial_plugin(trial, boundary, system.ndim),
+    )
 
 
 def energy_setup(
@@ -224,10 +246,7 @@ def energy_setup(
     path = make_path(system, grid, seed=seed)
     cache = allocate_cache(path, strategy)
     if kernels is None:
-        plugin = importlib.import_module("pigs._plugins").energy_plugin(
-            potential, _boundary_kernels(system)
-        )
-        kernels = CppEnergyKernels([plugin], strategy)
+        kernels = CppEnergyKernels(energy_plugins(potential, system), strategy)
     kernels = kernels.bind(cache, strategy)
     species = system.species_array()
     kernels.recompute(path.x, path.u, species, potential.params, cache)
@@ -373,10 +392,10 @@ def _assemble(
     """Path, move state and a ``MoveContext`` per present DOF, with the C++ components. The
     cache is filled by :func:`_build_engine`."""
     path = make_path(system, grid, initial, seed=seed)
-    energy_plugin, trial_plugin = plugins = _build_plugins(system, potential, trial)
+    energy_plugins_, trial_plugins = plugins = _build_plugins(system, potential, trial)
     cache = allocate_cache(path, strategy)
-    energy = _CppMoveEnergy([energy_plugin], strategy, cache)
-    trial_adapter = _CppTrial(importlib.import_module("pigs._core").testing.Trial(trial_plugin))
+    energy = _CppMoveEnergy(energy_plugins_, strategy, cache)
+    trial_adapter = _CppTrial(importlib.import_module("pigs._core").testing.Trial(trial_plugins))
     action_object = _cpp_action(action, grid)
     contexts = {
         dof: MoveContext(
@@ -645,7 +664,9 @@ def schedule_sampler(setup: ScheduleSetup, dof: str = "translation") -> Callable
 
 
 def _copy_params(params: Any) -> Any:
-    """Copy of ``params``: an array, or a tuple of them (a sum of terms)."""
+    """Copy of ``params``: an array, a ``CppParams`` mapping, or a tuple of them (a sum)."""
+    if isinstance(params, Mapping):
+        return {k: np.array(v) for k, v in params.items()}
     if isinstance(params, tuple):
         return tuple(_copy_params(p) for p in params)
     return None if params is None else np.array(params)
@@ -656,7 +677,10 @@ def _write_params(params: Any, values: Any) -> None:
     entries of a tuple are left alone; parameterless terms (``None``) have nothing to restore."""
     if params is None:
         return
-    if isinstance(params, tuple):
+    if isinstance(params, Mapping):
+        for k, v in values.items():
+            params[k][...] = v
+    elif isinstance(params, tuple):
         for p, v in zip(params, values, strict=True):
             if v is not None:
                 _write_params(p, v)

@@ -17,6 +17,11 @@ buffers) does not trigger recompilation.
 A :class:`Potential` exposes combined compiled kernels ``one_body`` and ``pair`` with the
 same signatures, taking the potential's ``params``; the energy layer
 (:mod:`pigs.potentials.kernels`) calls those, never the user functions directly.
+
+Terms can also be written in C++ (:meth:`Potential.from_cpp`, :meth:`CustomPotential.from_cpp`)
+and the built-in potentials are C++ terms. Such a term has named parameters
+(:class:`~pigs._params.CppParams`) and no Python-callable ``one_body`` / ``pair``; one
+potential may mix ``@njit``, built-in and user C++ terms.
 """
 
 from __future__ import annotations
@@ -28,14 +33,16 @@ from typing import Any, Literal, NamedTuple, cast
 from numba import njit
 from numba.core.dispatcher import Dispatcher
 
+from pigs._cxx import PIGS_CUSTOM_POTENTIAL, PIGS_POTENTIAL_TERM, CppTerm, parse_source
 from pigs._errmodel import numpy_error_model
-from pigs._params import get_params, set_params
+from pigs._params import CppParams, get_params, set_params
 from pigs.system import System
 
 
 class PotentialTerm(NamedTuple):
     """One term of a :class:`Potential`: the user's functions and how to treat them. The
-    parameters are not part of a term: :attr:`Potential.params` is their only home."""
+    parameters are not part of a term: :attr:`Potential.params` is their only home. A C++
+    term has ``cpp`` set and no ``one_body`` / ``pair``."""
 
     one_body: Callable | None  # a numba Dispatcher
     pair: Callable | None
@@ -43,6 +50,7 @@ class PotentialTerm(NamedTuple):
     images: Literal["minimum", "included"]
     name: str | None
     validator: Callable[[System], None] | None
+    cpp: CppTerm | None = None
 
 
 def _check_dispatcher(f: object, what: str) -> None:
@@ -195,8 +203,17 @@ def _combine(terms: tuple[PotentialTerm, ...]) -> _Combined:
     return _Combined(*(cast(Dispatcher, f) for f in (one_body, pair, pair_split, pair_params)))
 
 
+def _compose(terms: tuple[PotentialTerm, ...], params: tuple[Any, ...]) -> Potential:
+    """The potential of ``terms`` whose ``params`` are these arrays (shared, not copied)."""
+    result = Potential()
+    result._set_terms(terms, None)
+    result._params = params if len(terms) > 1 else (params[0] if terms else None)
+    return result
+
+
 class Potential:
-    """One-body plus pairwise potential built from user ``@njit`` functions.
+    """One-body plus pairwise potential built from user ``@njit`` functions (or C++ terms:
+    :meth:`from_cpp`).
 
     Parameters
     ----------
@@ -235,7 +252,8 @@ class Potential:
     terms
         Flat tuple of :class:`PotentialTerm`; ``(A + B) + C`` has three.
     params
-        For one term, that term's ``params``; for a sum, the flat tuple of each term's
+        For one term, that term's ``params`` (a :class:`~pigs._params.CppParams` for a C++
+        term: ``pot.params["eps"] = 2.0``); for a sum, the flat tuple of each term's
         ``params`` in order (term ``k`` receives ``params[k]``). Change values in place
         (``pot.params[0] = 2.0``) or by assignment (``pot.params = (3.0, 4.0)``, copied into
         the existing buffers; a different structure raises ``ValueError``): nothing
@@ -244,10 +262,11 @@ class Potential:
     name
         Label, or ``None``.
     has_one_body, has_pair
-        Whether any term has a one-body or pair function.
+        Whether any ``@njit`` term has a one-body or pair function.
     one_body, pair
-        Combined compiled kernels with the user signatures, taking the combined
-        :attr:`params`. They return ``0.0`` if no term has such a function.
+        Combined compiled kernels of the ``@njit`` terms with the user signatures, taking the
+        combined :attr:`params`. They return ``0.0`` if no ``@njit`` term has such a function.
+        C++ terms (built-in or from :meth:`from_cpp`) have no such kernels.
     pair_params, pair_split
         ``pair(..., params)`` is ``pair_split(..., pair_params(params))``. The energy
         kernels select once per particle and loop with ``pair_split``, which avoids
@@ -301,12 +320,68 @@ class Potential:
         """Compose two potentials into one whose kernels sum both."""
         if not isinstance(other, Potential):
             return NotImplemented
-        terms = self.terms + other.terms
-        params = self._term_params() + other._term_params()
+        return _compose(self.terms + other.terms, self._term_params() + other._term_params())
+
+    @classmethod
+    def from_cpp(
+        cls,
+        source: str,
+        params: dict[str, Any] | None = None,
+        *,
+        cutoff: float = float("inf"),
+        images: Literal["minimum", "included"] = "minimum",
+        name: str | None = None,
+        validator: Callable[[System], None] | None = None,
+    ) -> Potential:
+        """A potential written in C++, compiled the first time a simulation (or
+        :func:`pigs.testing.check_potential`) needs it and cached on disk.
+
+        ``source`` defines one struct registered with ``PIGS_POTENTIAL(Name, fields...)``
+        (see the user guide, "Writing terms in C++"); ``params`` maps each field name to a
+        float64 scalar or array and becomes a :class:`~pigs._params.CppParams`. The other
+        arguments are as for :class:`Potential`.
+
+        Raises
+        ------
+        ValueError
+            If ``source`` does not register exactly one ``PIGS_POTENTIAL`` struct, or (when
+            compiled) the fields do not match the keys of ``params``.
+        """
         result = Potential()
-        result._set_terms(terms, None)
-        result._params = params if len(terms) > 1 else (params[0] if terms else None)
+        result._init_cpp(
+            parse_source(source, PIGS_POTENTIAL_TERM), params, cutoff, images, name, validator
+        )
         return result
+
+    def _init_cpp(
+        self,
+        term: CppTerm,
+        params: dict[str, Any] | None,
+        cutoff: float,
+        images: Literal["minimum", "included"],
+        name: str | None,
+        validator: Callable[[System], None] | None,
+    ) -> None:
+        """Make this (empty) potential the single C++ ``term``."""
+        if images not in ("minimum", "included"):
+            raise ValueError(f"images must be 'minimum' or 'included', got {images!r}")
+        if math.isnan(cutoff) or cutoff <= 0:
+            raise ValueError(f"cutoff must be > 0, got {cutoff}")
+        if math.isfinite(cutoff) and images == "included":
+            raise ValueError("a finite cutoff needs images='minimum'")
+        self._set_terms((PotentialTerm(None, None, cutoff, images, name, validator, term),), name)
+        self._params = CppParams(params)
+
+    def _njit_part(self) -> Potential | None:
+        """The potential of the ``@njit`` terms only (``self`` if all are; ``None`` if none),
+        sharing their params."""
+        keep = [k for k, t in enumerate(self.terms) if t.cpp is None]
+        if not keep:
+            return None
+        if len(keep) == len(self.terms):
+            return self
+        params = self._term_params()
+        return _compose(tuple(self.terms[k] for k in keep), tuple(params[k] for k in keep))
 
     _params: Any
     params = property(get_params, set_params)
@@ -319,11 +394,17 @@ class Potential:
 
         With a translational DOF, every ``images="minimum"`` pair term needs
         ``cutoff <= L_min / 2``, so under :class:`~pigs.boundary.PeriodicBox` an unbounded
-        one is rejected. Then each term's own validator runs.
+        one is rejected. Then each term's own validator runs. (User C++ terms are compiled
+        here, if that has not happened yet, to find out whether they have a pair term.)
         """
+        from pigs._plugins import term_infos
+
+        infos = term_infos(self, "energy", system)
         for k, t in enumerate(self.terms):
             label = f"potential term {k}" + (f" ({t.name!r})" if t.name else "")
-            if system.translation is not None and t.pair is not None and t.images == "minimum":
+            info = infos[k]
+            has_pair = t.pair is not None or (info is not None and info["has_pair"])
+            if system.translation is not None and has_pair and t.images == "minimum":
                 half = system.translation.boundary.min_periodic_length / 2
                 if t.cutoff > half:
                     raise ValueError(
@@ -359,6 +440,7 @@ class CustomPotential:
 
     Pass ``pairwise=False`` for such a many-body potential: the cache strategies
     ``"particle"`` and ``"pair"`` are then rejected by the C++ engine (``cache="none"`` only).
+    :meth:`from_cpp` builds the same thing from C++ source.
     """
 
     def __init__(
@@ -376,9 +458,46 @@ class CustomPotential:
         self.pairwise = pairwise
         self.params = params
         self.name = name
+        self.cpp: CppTerm | None = None
+        self.validator: Callable[[System], None] | None = None
+
+    @classmethod
+    def from_cpp(
+        cls,
+        source: str,
+        params: dict[str, Any] | None = None,
+        *,
+        pairwise: bool = True,
+        name: str | None = None,
+        validator: Callable[[System], None] | None = None,
+    ) -> CustomPotential:
+        """A many-body potential written in C++ (``PIGS_CUSTOM_POTENTIAL(Name, fields...)``,
+        see the user guide), compiled on first use. ``particle_energy`` and ``slice_energy``
+        are then C++ members, not Python attributes. Other arguments as for
+        :meth:`Potential.from_cpp`; ``pairwise`` as above.
+
+        Raises
+        ------
+        ValueError
+            If ``source`` does not register exactly one ``PIGS_CUSTOM_POTENTIAL`` struct.
+        """
+        result = cls.__new__(cls)
+        result.particle_energy = result.slice_energy = None
+        result.pairwise = pairwise
+        result._params = CppParams(params)
+        result.name = name
+        result.cpp = parse_source(source, PIGS_CUSTOM_POTENTIAL)._replace(not_pairwise=not pairwise)
+        result.validator = validator
+        return result
 
     _params: Any
     params = property(get_params, set_params)
 
     def validate(self, system: System) -> None:
-        """Nothing to check: the kernels are the user's responsibility."""
+        """Run the validator, if any (the kernels are the user's responsibility)."""
+        if self.cpp is not None:
+            from pigs._plugins import term_infos
+
+            term_infos(self, "energy", system)  # compiles, checks the params keys
+        if self.validator is not None:
+            self.validator(system)

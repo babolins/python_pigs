@@ -88,7 +88,8 @@ recompile. `pigs` uses this on purpose for structure and avoids it for values:
   of bisection levels) are closed over by the kernels. They belong to the one build, are
   read-only afterwards, and are never shared through global state.
 - **Parameters are runtime arguments.** The `params` of a potential or trial function is an
-  argument of every call: `None`, a float64 array, or a tuple of float64 arrays. Changing a coupling constant, a trap frequency or a field strength therefore needs
+  argument of every call: `None`, a float64 array, or a tuple of float64 arrays (for a C++ term, a
+  `CppParams`: field name to float64 array). Changing a coupling constant, a trap frequency or a field strength therefore needs
   no recompile, and a scan over a parameter reuses the compiled kernels (by assigning new
   `params`, not by closing over a Python float). Precomputed tables, such as a lattice sum
   stored in a `CouplingTensor`, are passed the same way. Each potential owns its arrays:

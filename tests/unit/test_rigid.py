@@ -337,7 +337,7 @@ def test_worldline_position_is_gaussian():
         zeros_start,
         seed=seed,
         trial_params=pigs.GaussianTrial(alpha).params,
-        potential_params=np.array([k]),
+        potential_params=pigs.HarmonicTrap(k).params,
     )
     rng = make_rng(seed)
     run(rng, scale, 2_000, 1, setup.state)

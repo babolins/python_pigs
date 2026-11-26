@@ -69,8 +69,9 @@ nothing for that degree of freedom.
 
 ## Combining trial wavefunctions
 
-Multiply trial wavefunctions with `*`, which adds their $\ln\Psi_T$. As for potentials, the
-`params` of a product is the tuple of the factors' `params` in order. Change its values in
+Multiply trial wavefunctions with `*`, which adds their $\ln\Psi_T$. The factors may be built-in,
+`@njit` or C++ terms. As for potentials, the `params` of a product is the tuple of the factors'
+`params` in order. Change its values in
 place or by assignment (copied into the existing arrays, so a built `Simulation` sees it):
 
 ```python
@@ -207,11 +208,61 @@ pigs.testing.check_trial(trial, rotors, pigs.default_rng(1))
   compiled kernels yourself (see its docstring). It cannot be multiplied with other trial
   wavefunctions.
 
+## Writing terms in C++
+
+`TrialWavefunction.from_cpp(source, params, cutoff=...)` takes C++ source for a struct whose
+fields are the parameters, registered with `PIGS_TRIAL(Name, field, ...)`, and compiles it
+when a simulation (or `check_trial`) first needs it. It multiplies with `@njit` and built-in
+terms like any other. The functions are the scalar ones (a trial acts on the end slices
+only): `double one_body(const pigs::Bead&) const` with `pigs::Laplacians
+one_body_derivs(const pigs::Bead&, double* grad_x, double* grad_u) const`, and
+`double pair(const pigs::Pair<double>&) const` with `pigs::PairLaplacians
+pair_derivs(const pigs::Pair<double>&, double* grad_dr, double* grad_ui, double* grad_uj)
+const`. The conventions are those of the Numba functions above: the derivative functions add
+into the gradient buffers and return the Laplacians (`{lap_x, lap_u}`, `{lap_dr, lap_ui,
+lap_uj}`), and `dr` is `q.dr` (`q.r2` is its square norm).
+
+```python
+quartic = pigs.TrialWavefunction.from_cpp(
+    """
+    struct Quartic {
+        double a;
+        double one_body(const pigs::Bead& b) const {
+            double s = 0.0;
+            for (int k = 0; k < b.d; ++k) s += b.x[k] * b.x[k] * b.x[k] * b.x[k];
+            return -a * s;
+        }
+        pigs::Laplacians one_body_derivs(const pigs::Bead& b, double* grad_x,
+                                         double* grad_u) const {
+            double lap = 0.0;
+            for (int k = 0; k < b.d; ++k) {
+                grad_x[k] += -4.0 * a * b.x[k] * b.x[k] * b.x[k];
+                lap += -12.0 * a * b.x[k] * b.x[k];
+            }
+            return {lap, 0.0};
+        }
+    };
+    PIGS_TRIAL(Quartic, a)
+    """,
+    {"a": 0.02},
+)
+trap_trial = pigs.GaussianTrial(0.4) * quartic
+pigs.testing.check_trial(trap_trial, pigs.System(2, pigs.Translation(1, 0.5)), pigs.default_rng(2))
+quartic.params["a"] = 0.05
+```
+
+`params` is a {py:class}`pigs.CppParams` (field name to float64 array), as for potentials; the
+built-in trials have the fields `alpha` (`GaussianTrial`, `ExponentialTrial`), `c`
+(`PairGaussianTrial`) and `a`, `axis` (`FieldAlignedRotorTrial`). Compilation, the cache and
+{py:class}`pigs.CompileError` are described under
+[Building](../developer/building.md#compiler-and-cache-for-c-terms).
+
 ### Checking a trial wavefunction
 
 {py:func}`pigs.testing.check_trial` `(trial, system, rng)` calls `trial.validate(system)`
 and then, on random configurations, checks that the local kinetic energy is finite, that
-pair terms are symmetric, that `log_ratio` is 0 for a null move and antisymmetric for a
+moving two particles one after the other gives the same `log_ratio` in either order (which
+fails for a pair term that is not symmetric), that `log_ratio` is 0 for a null move and antisymmetric for a
 move and its reverse, and that the kinetic energy from your derivatives matches a
 finite-difference Laplacian of $\ln\Psi_T$ (along geodesics on the sphere for rotors). It
 raises `AssertionError` naming the configuration and the two values. This catches most

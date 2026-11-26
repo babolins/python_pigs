@@ -1,21 +1,20 @@
-"""Built-in trial wavefunctions: one-body Jastrow terms with analytic derivatives.
+"""Built-in trial wavefunctions: one-body (and one pair) Jastrow terms with analytic
+derivatives, each a :class:`~pigs.trial.base.TrialWavefunction` of one C++ term precompiled
+into the extension (``pigs/include/pigs/builtins.h``).
 
-Each is a :class:`~pigs.trial.base.TrialWavefunction` with a float64 ``params`` array, so
-its values can change in place without recompiling, and they multiply with each other and with
-user terms (``GaussianTrial(0.5) * FieldAlignedRotorTrial(1.0)``). The formula functions
-are module-level ``@njit`` functions with the user signatures; they never allocate. The
-derivative functions ADD into ``grad_x`` / ``grad_u`` and return ``(lap_x, lap_u)``, the
-Laplacian in ``x`` and the Laplace-Beltrami value in ``u`` of ``ln phi``.
+Its ``params`` is a :class:`~pigs.CppParams` with the field names given in each class, so values
+can change in place without recompiling, and they multiply with each other and with user terms
+(``GaussianTrial(0.5) * FieldAlignedRotorTrial(1.0)``).
 """
 
 from __future__ import annotations
 
-import math
+from collections.abc import Callable
+from typing import Any
 
-import numpy as np
-from numba import njit
 from numpy.typing import ArrayLike
 
+from pigs._cxx import CppTerm
 from pigs._validation import (
     finite_scalar,
     need_rotation,
@@ -26,144 +25,25 @@ from pigs._validation import (
 from pigs.system import System
 from pigs.trial.base import TrialWavefunction
 
-# ----------------------------------------------------------------------------- formulas
+
+class _BuiltinTrial(TrialWavefunction):
+    """A trial wavefunction of one built-in C++ term."""
+
+    def _builtin(self, params: dict[str, Any], validator: Callable[[System], None]) -> None:
+        super().__init__()
+        self._init_cpp(
+            CppTerm(type(self).__name__, None), params, float("inf"), type(self).__name__, validator
+        )
 
 
-@njit(nogil=True)
-def gaussian_log(x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray) -> float:
-    """``params = [alpha]``: ``-alpha |x|^2``."""
-    s = 0.0
-    for a in range(x.shape[0]):
-        s += x[a] * x[a]
-    return -params[0] * s
-
-
-@njit(nogil=True)
-def gaussian_log_derivs(
-    x: np.ndarray,
-    u: np.ndarray,
-    p: int,
-    species_p: int,
-    params: np.ndarray,
-    grad_x: np.ndarray,
-    grad_u: np.ndarray,
-) -> tuple[float, float]:
-    """Adds ``-2 alpha x`` to ``grad_x``; returns ``(-2 alpha d, 0)``."""
-    alpha = params[0]
-    for a in range(x.shape[0]):
-        grad_x[a] += -2.0 * alpha * x[a]
-    return -2.0 * alpha * x.shape[0], 0.0
-
-
-@njit(nogil=True)
-def exponential_log(
-    x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray
-) -> float:
-    """``params = [alpha]``: ``-alpha |x|``."""
-    s = 0.0
-    for a in range(x.shape[0]):
-        s += x[a] * x[a]
-    return -params[0] * math.sqrt(s)
-
-
-@njit(nogil=True, error_model="numpy")
-def exponential_log_derivs(
-    x: np.ndarray,
-    u: np.ndarray,
-    p: int,
-    species_p: int,
-    params: np.ndarray,
-    grad_x: np.ndarray,
-    grad_u: np.ndarray,
-) -> tuple[float, float]:
-    """Adds ``-alpha x / r`` to ``grad_x``; returns ``(-alpha (d - 1) / r, 0)``. At
-    ``r = 0`` adds nothing and returns ``(-inf, 0)`` (``(0, 0)`` if ``alpha == 0``)."""
-    alpha = params[0]
-    s = 0.0
-    for a in range(x.shape[0]):
-        s += x[a] * x[a]
-    r = math.sqrt(s)
-    if r == 0.0:
-        return (-math.inf if alpha > 0.0 else 0.0), 0.0
-    for a in range(x.shape[0]):
-        grad_x[a] += -alpha * x[a] / r
-    return -alpha * (x.shape[0] - 1) / r, 0.0
-
-
-@njit(nogil=True)
-def aligned_log(x: np.ndarray, u: np.ndarray, p: int, species_p: int, params: np.ndarray) -> float:
-    """``params = [a, n0, n1, n2]``: ``a (n . u)``."""
-    return params[0] * (params[1] * u[0] + params[2] * u[1] + params[3] * u[2])
-
-
-@njit(nogil=True)
-def aligned_log_derivs(
-    x: np.ndarray,
-    u: np.ndarray,
-    p: int,
-    species_p: int,
-    params: np.ndarray,
-    grad_x: np.ndarray,
-    grad_u: np.ndarray,
-) -> tuple[float, float]:
-    """Adds ``a (n - (n . u) u)`` to ``grad_u``; returns ``(0, -2 a (n . u))``."""
-    a = params[0]
-    c = params[1] * u[0] + params[2] * u[1] + params[3] * u[2]
-    for k in range(3):
-        grad_u[k] += a * (params[1 + k] - c * u[k])
-    return 0.0, -2.0 * a * c
-
-
-@njit(nogil=True)
-def pair_gaussian_log(
-    dr: np.ndarray,
-    ui: np.ndarray,
-    uj: np.ndarray,
-    i: int,
-    j: int,
-    species_i: int,
-    species_j: int,
-    params: np.ndarray,
-) -> float:
-    """``params = [c]``: ``-c |dr|^2``."""
-    s = 0.0
-    for a in range(dr.shape[0]):
-        s += dr[a] * dr[a]
-    return -params[0] * s
-
-
-@njit(nogil=True)
-def pair_gaussian_log_derivs(
-    dr: np.ndarray,
-    ui: np.ndarray,
-    uj: np.ndarray,
-    i: int,
-    j: int,
-    species_i: int,
-    species_j: int,
-    params: np.ndarray,
-    grad_dr: np.ndarray,
-    grad_ui: np.ndarray,
-    grad_uj: np.ndarray,
-) -> tuple[float, float, float]:
-    """Adds ``-2 c dr`` to ``grad_dr``; returns ``(-2 c d, 0, 0)``."""
-    c = params[0]
-    for a in range(dr.shape[0]):
-        grad_dr[a] += -2.0 * c * dr[a]
-    return -2.0 * c * dr.shape[0], 0.0, 0.0
-
-
-# ------------------------------------------------------------------------------ classes
-
-
-def _alpha(alpha: float) -> np.ndarray:
+def _alpha(alpha: float) -> float:
     value = finite_scalar(alpha, "alpha")
     if value < 0:
         raise ValueError(f"alpha must be >= 0, got {value}")
-    return np.array([value], dtype=np.float64)
+    return value
 
 
-class GaussianTrial(TrialWavefunction):
+class GaussianTrial(_BuiltinTrial):
     r"""``ln phi(x) = -alpha |x|^2`` about the origin (any dimension), ``alpha >= 0``.
 
     The exact ground state of a harmonic trap with ``alpha = sqrt(k / (8 lam))``
@@ -175,13 +55,7 @@ class GaussianTrial(TrialWavefunction):
     """
 
     def __init__(self, alpha: float) -> None:
-        super().__init__(
-            gaussian_log,
-            gaussian_log_derivs,
-            params=_alpha(alpha),
-            name="GaussianTrial",
-            validator=self._check,
-        )
+        self._builtin({"alpha": _alpha(alpha)}, self._check)
 
     @staticmethod
     def _check(system: System) -> None:
@@ -189,7 +63,7 @@ class GaussianTrial(TrialWavefunction):
         reject_periodic(system, "GaussianTrial")
 
 
-class PairGaussianTrial(TrialWavefunction):
+class PairGaussianTrial(_BuiltinTrial):
     r"""``ln Psi = -c sum_{i<j} |x_i - x_j|^2``: a Gaussian pair Jastrow factor.
 
     Parameters
@@ -212,13 +86,7 @@ class PairGaussianTrial(TrialWavefunction):
     """
 
     def __init__(self, c: float) -> None:
-        super().__init__(
-            pair=pair_gaussian_log,
-            pair_derivs=pair_gaussian_log_derivs,
-            params=np.array([finite_scalar(c, "c")], dtype=np.float64),
-            name="PairGaussianTrial",
-            validator=self._check,
-        )
+        self._builtin({"c": finite_scalar(c, "c")}, self._check)
 
     @staticmethod
     def _check(system: System) -> None:
@@ -226,7 +94,7 @@ class PairGaussianTrial(TrialWavefunction):
         reject_periodic(system, "PairGaussianTrial")
 
 
-class ExponentialTrial(TrialWavefunction):
+class ExponentialTrial(_BuiltinTrial):
     r"""``ln phi(x) = -alpha |x|`` about the origin (``d >= 2``), ``alpha >= 0``.
 
     The hydrogen-like cusp: with ``alpha = Z / (2 lam)`` it is the exact ground state of
@@ -240,13 +108,7 @@ class ExponentialTrial(TrialWavefunction):
     """
 
     def __init__(self, alpha: float) -> None:
-        super().__init__(
-            exponential_log,
-            exponential_log_derivs,
-            params=_alpha(alpha),
-            name="ExponentialTrial",
-            validator=self._check,
-        )
+        self._builtin({"alpha": _alpha(alpha)}, self._check)
 
     @staticmethod
     def _check(system: System) -> None:
@@ -260,7 +122,7 @@ class ExponentialTrial(TrialWavefunction):
             )
 
 
-class FieldAlignedRotorTrial(TrialWavefunction):
+class FieldAlignedRotorTrial(_BuiltinTrial):
     r"""``ln phi(u) = a (n . u)``: rotors aligned with a field along ``axis``.
 
     ``a`` is any finite real number and ``axis`` (default z) is normalised. The kinetic
@@ -270,13 +132,7 @@ class FieldAlignedRotorTrial(TrialWavefunction):
 
     def __init__(self, a: float, axis: ArrayLike | None = None) -> None:
         n = unit_vector([0.0, 0.0, 1.0] if axis is None else axis, "axis")
-        super().__init__(
-            aligned_log,
-            aligned_log_derivs,
-            params=np.array([finite_scalar(a, "a"), *n], dtype=np.float64),
-            name="FieldAlignedRotorTrial",
-            validator=self._check,
-        )
+        self._builtin({"a": finite_scalar(a, "a"), "axis": n}, self._check)
 
     @staticmethod
     def _check(system: System) -> None:

@@ -1,11 +1,13 @@
 """Tests for the built-in potentials."""
 
+import itertools
 import math
 
 import numpy as np
 import pytest
 
-from pigs import LinearRotor, OpenBoundary, PeriodicBox, System, Translation
+from helpers.harness import energy_setup
+from pigs import LinearRotor, OpenBoundary, PeriodicBox, System, TimeGrid, Translation
 from pigs.potentials.library import (
     CouplingTensor,
     DipoleDipole,
@@ -14,18 +16,8 @@ from pigs.potentials.library import (
     QuarticTrap,
 )
 
-NO_U = np.zeros(0)
 Z = np.array([0.0, 0.0, 1.0])
-X = np.array([1.0, 0.0, 0.0])
-Y = np.array([0.0, 1.0, 0.0])
-
-
-def one_body(pot, x, u=NO_U, p=0, species=0):
-    return pot.one_body(np.asarray(x, dtype=float), u, p, species, pot.params)
-
-
-def pair(pot, dr, ui=NO_U, uj=NO_U, i=0, j=1):
-    return pot.pair(np.asarray(dr, dtype=float), ui, uj, i, j, 0, 0, pot.params)
+GRID = TimeGrid(1.0, 3)
 
 
 def system(n=2, ndim=2, rotation=True, boundary=None):
@@ -36,58 +28,94 @@ def system(n=2, ndim=2, rotation=True, boundary=None):
     )
 
 
-# --------------------------------------------------------------------------- values
+# ------------------------------------------------------- values, against closed forms
 
 
-def test_harmonic_trap_values():
-    assert one_body(HarmonicTrap(3.0), [1.0, 2.0, -2.0]) == pytest.approx(1.5 * 9.0)
-    # V = k sum(x^2) / 2 with k = m omega^2
-    centred = HarmonicTrap(2.0, center=[1.0, -1.0])
-    assert one_body(centred, [2.0, 1.0]) == pytest.approx(1.0 * (1.0 + 4.0))
-    assert one_body(centred, [1.0, -1.0]) == 0.0
+def energy(pot, x, u=None, boundary=None):
+    """Total slice energy of ``pot`` (its C++ plugin in the C++ ``Energy``) at ``x``, ``u``."""
+    n, d = x.shape
+    setup = energy_setup(system(n, d, u is not None, boundary), GRID, pot, "none")
+    e_out = np.empty(n)
+    u = np.zeros((n, 0)) if u is None else u
+    return setup.kernels.slice_energy(x, u, setup.species, None, e_out, None)
 
 
-def test_external_field_values():
-    u = np.array([0.6, 0.0, 0.8])
-    assert one_body(ExternalField(2.0), [], u) == pytest.approx(-1.6)  # V = -h u_z
-    assert one_body(ExternalField(2.0, axis=X), [], u) == pytest.approx(-1.2)
+def unit_rows(rng, n):
+    u = rng.standard_normal((n, 3))
+    return u / np.linalg.norm(u, axis=1, keepdims=True)
 
 
-def test_dipole_dipole_values_2d_positions_3d_dipoles():
-    """Dipoles in a plane: dr has 2 components, dipoles 3."""
-    pot = DipoleDipole(4 * np.pi)  # C/(4 pi) = 1
-    assert pair(pot, [2.0, 0.0], Z, Z) == pytest.approx(1 / 8)  # (1 - 0) / r^3
-    assert pair(pot, [2.0, 0.0], X, X) == pytest.approx((1 - 3) / 8)  # head to tail
-    assert pair(pot, [0.0, 2.0], X, X) == pytest.approx(1 / 8)  # side by side
-    # ui.uj = 0, (ui.rhat)(uj.rhat) = 1/2, r^3 = 2 sqrt 2
-    assert pair(pot, [1.0, 1.0], X, Y) == pytest.approx(-1.5 / (2 * math.sqrt(2)))
-    assert pair(DipoleDipole(2.0), [1.0], Z, Z) == pytest.approx(2.0 / (4 * np.pi))  # 1D
+def dipole_sum(c, x, ui):
+    """``C/(4 pi) sum_{i<j} (ui.uj - 3 (ui.rhat)(uj.rhat)) / r^3`` with ``u`` along rows."""
+    total = 0.0
+    for i, j in itertools.combinations(range(len(x)), 2):
+        r = np.zeros(3)
+        r[: x.shape[1]] = x[i] - x[j]
+        d = np.linalg.norm(r)
+        total += (ui[i] @ ui[j] - 3 * (ui[i] @ r) * (ui[j] @ r) / d**2) / d**3
+    return c / (4 * np.pi) * total
 
 
-def test_dipole_dipole_fixed_axis_ignores_u():
-    pot = DipoleDipole(4 * np.pi, fixed_axis=[0.0, 0.0, 2.0])
-    assert pair(pot, [2.0, 0.0]) == pytest.approx(1 / 8)  # u is empty: never read
-    assert pair(pot, [2.0, 0.0], X, Y) == pair(pot, [2.0, 0.0], Z, Z)
-    tilted = DipoleDipole(4 * np.pi, fixed_axis=[1.0, 0.0, 0.0])
-    assert pair(tilted, [2.0, 0.0]) == pytest.approx(-2 / 8)
-    assert pair(tilted, [0.0, 2.0]) == pytest.approx(1 / 8)
-    # with the dipoles pointing along the axis it equals the free form
-    free = DipoleDipole(4 * np.pi)
-    dr = np.array([0.3, -0.7])
-    assert pair(tilted, dr) == pytest.approx(pair(free, dr, X, X))
-    tilted.validate(system(rotation=False))  # no rotation DOF needed
+def test_harmonic_trap_energy(rng):
+    x = rng.standard_normal((3, 2))
+    assert energy(HarmonicTrap(3.0), x) == pytest.approx(1.5 * np.sum(x**2), rel=1e-12)
+    centre = np.array([1.0, -1.0])
+    assert energy(HarmonicTrap(2.0, center=centre), x) == pytest.approx(
+        np.sum((x - centre) ** 2), rel=1e-12
+    )
 
 
-def test_coupling_tensor_values(rng):
+def test_quartic_trap_energy(rng):
+    x = rng.standard_normal((2, 3))
+    assert energy(QuarticTrap(0.7), x) == pytest.approx(0.7 * np.sum(x**4), rel=1e-12)
+
+
+def test_external_field_energy(rng):
+    u, x = unit_rows(rng, 3), rng.standard_normal((3, 2))
+    assert energy(ExternalField(2.0), x, u) == pytest.approx(-2.0 * u[:, 2].sum(), rel=1e-12)
+    axis = np.array([3.0, 0.0, 4.0]) / 5.0
+    assert energy(ExternalField(2.0, axis=axis), x, u) == pytest.approx(
+        -2.0 * (u @ axis).sum(), rel=1e-12
+    )
+
+
+def test_dipole_dipole_energy_2d_positions_3d_dipoles(rng):
+    x, u = 2.0 * rng.standard_normal((3, 2)), unit_rows(rng, 3)
+    assert energy(DipoleDipole(5.0), x, u) == pytest.approx(dipole_sum(5.0, x, u), rel=1e-12)
+    line = np.array([[0.0], [2.0]])  # 1D: dr has one component
+    assert energy(DipoleDipole(4 * np.pi), line, np.array([Z, Z])) == pytest.approx(1 / 8)
+
+
+def test_dipole_dipole_fixed_axis_ignores_u(rng):
+    x, axis = 2.0 * rng.standard_normal((3, 2)), np.array([1.0, 0.0, 2.0]) / np.sqrt(5.0)
+    fixed = DipoleDipole(5.0, fixed_axis=axis)
+    expected = dipole_sum(5.0, x, np.tile(axis, (3, 1)))
+    assert energy(fixed, x, unit_rows(rng, 3)) == pytest.approx(expected, rel=1e-12)
+    assert energy(fixed, x) == pytest.approx(expected, rel=1e-12)  # no rotation DOF at all
+
+
+def test_coupling_tensor_energy_is_independent_of_positions_and_boundary(rng):
     s = rng.standard_normal((3, 3, 3, 3))
     s = (s + s.transpose(1, 0, 3, 2)) / 2  # S_ij = S_ji^T
+    x, u = rng.uniform(0.0, 5.0, (3, 2)), unit_rows(rng, 3)
+    expected = sum(u[i] @ s[i, i] @ u[i] for i in range(3))
+    expected += sum(u[i] @ s[i, j] @ u[j] for i, j in itertools.combinations(range(3), 2))
     pot = CouplingTensor(s)
-    ui, uj = Z, X
-    assert pair(pot, [], ui, uj, 0, 2) == pytest.approx(ui @ s[0, 2] @ uj)
-    assert pair(pot, [], uj, ui, 2, 0) == pytest.approx(ui @ s[0, 2] @ uj)
-    assert one_body(pot, [], X, p=1) == pytest.approx(X @ s[1, 1] @ X)
-    assert pair(pot, [], ui, uj, 0, 2) == pair(pot, [5.0], ui, uj, 0, 2)  # dr is ignored
     assert pot.terms[0].images == "included"
+    assert energy(pot, x, u) == pytest.approx(expected, rel=1e-12)
+    assert energy(pot, x, u, PeriodicBox(5.0)) == pytest.approx(expected, rel=1e-12)
+
+
+def test_rotor_only_system_without_spatial_dimensions(rng):
+    """ndim = 0 (``x`` of shape ``(n, 0)``): the built-in plugins are instantiated for zero
+    dimensions, so a pair term and ``ExternalField`` give their closed forms."""
+    s = rng.standard_normal((3, 3, 3, 3))
+    s = (s + s.transpose(1, 0, 3, 2)) / 2
+    u, x = unit_rows(rng, 3), np.zeros((3, 0))
+    pair = sum(u[i] @ s[i, i] @ u[i] for i in range(3))
+    pair += sum(u[i] @ s[i, j] @ u[j] for i, j in itertools.combinations(range(3), 2))
+    assert energy(CouplingTensor(s), x, u) == pytest.approx(pair, rel=1e-12)
+    assert energy(ExternalField(2.0), x, u) == pytest.approx(-2.0 * u[:, 2].sum(), rel=1e-12)
 
 
 def test_coupling_tensor_validates_the_tensor(rng):

@@ -1,8 +1,10 @@
 # Potentials
 
 A potential tells `pigs` the energy of a configuration. You can use the built-in
-potentials, add them together, or write your own as small Python functions that Numba
-compiles into the Monte Carlo kernels.
+potentials, add them together, or write your own: as small Python functions that Numba
+compiles (the quickest way to try an idea), or in C++ that `pigs` compiles when it is first
+needed (the fast way, [below](#writing-terms-in-c)). One potential may mix all three kinds
+of term.
 
 ## The energy model
 
@@ -32,6 +34,13 @@ its array has length 0.
 | {py:class}`~pigs.ExternalField` `(strength, axis=None)` | $-\text{strength}\;\hat{\mathbf n}\cdot\mathbf{u}$ ($\hat{\mathbf n}$ = normalised `axis`, default $z$) | rotation |
 | {py:class}`~pigs.DipoleDipole` `(strength, fixed_axis=None)` | $\frac{C}{4\pi}\,\frac{\mathbf{u}_i\cdot\mathbf{u}_j - 3(\mathbf{u}_i\cdot\hat{\mathbf r})(\mathbf{u}_j\cdot\hat{\mathbf r})}{r^3}$ | translation (at most 3D); rotation unless `fixed_axis` is given |
 | {py:class}`~pigs.CouplingTensor` `(tensor)` | $\sum_{i<j}\mathbf{u}_i^T S_{ij}\mathbf{u}_j + \sum_i \mathbf{u}_i^T S_{ii}\mathbf{u}_i$ | rotation, $N$ equal to the tensor size |
+
+The built-ins are C++ terms compiled into the package, so they need no compiler. Their
+`params` is a {py:class}`pigs.CppParams`, a mapping from field name to array: `k` and
+`center` for {py:class}`~pigs.HarmonicTrap` (`center` has shape `(3,)`, zeros unless given),
+`k` for {py:class}`~pigs.QuarticTrap`, `strength` and `axis` for
+{py:class}`~pigs.ExternalField`, `strength` (and `axis` with `fixed_axis`) for
+{py:class}`~pigs.DipoleDipole`, and `tensor` for {py:class}`~pigs.CouplingTensor`.
 
 Details worth knowing:
 
@@ -98,9 +107,9 @@ print(len(total.params))  # 2: one entry per term
 ```
 
 Because the parameters are runtime arguments, a parameter scan does not recompile anything.
-Change the values in place (`total.params[0][0] = 2.0`), or assign `total.params` a new tuple
-of the same structure: the values are copied into the existing arrays, so a built `Simulation`
-sees either. A sum references its terms' own arrays, so changing `total.params` also changes
+Change the values in place (`total.params[0]["k"] = 2.0`), or assign `total.params` a new
+tuple of the same structure: the values are copied into the existing arrays, so a built
+`Simulation` sees either. A sum references its terms' own arrays, so changing `total.params` also changes
 the terms it was built from (and the other way round). Assigning a different structure
 raises `ValueError`: build a new `Potential`.
 
@@ -199,12 +208,63 @@ Rules and tips:
 ### Checking a potential
 
 {py:func}`pigs.testing.check_potential` `(potential, system, rng)` runs once, before a
-simulation, and raises `AssertionError` with the offending configuration. It first calls
-`potential.validate(system)`; then on random configurations it checks that the one-body term
-is finite, that the pair term is finite and symmetric under $i\leftrightarrow j$, and, for
-a {py:class}`~pigs.CustomPotential`, that the slice energy matches the per-particle
-energies. The simulation does not re-check these on every call, so an asymmetric pair function
-would otherwise bias the results silently.
+simulation, and raises `AssertionError` with the offending configuration. It works for every
+kind of term. It first calls `potential.validate(system)`; then on random configurations it
+checks that the energies are finite, that the slice energy matches the per-particle energies,
+and that the pair contributions are symmetric under $i\leftrightarrow j$. The simulation does
+not re-check these on every call, so an asymmetric pair function would otherwise bias the
+results silently.
+
+## Writing terms in C++
+
+A term written in C++ runs at the speed of the built-ins. `Potential.from_cpp(source, params,
+cutoff=..., images=...)` takes the source of a struct whose fields are its parameters, and
+registers it with `PIGS_POTENTIAL(Name, field, ...)`. A pair term is a function of
+`pigs::Pair<V>`, which holds the (minimum-image) displacement `dr`, `r2 = |dr|^2`, the
+orientations `ui`, `uj`, the indices `i`, `j` and the species `si`, `sj`. Written as a
+template in `V`, it is evaluated on SIMD batches of partners (use `pigs::exp`, `pigs::sqrt`,
+`pigs::log`, `pigs::erfc`, `pigs::abs`, `pigs::min`, `pigs::max`, `pigs::select` for the
+math); written for `double`, it is a plain loop. A one-body term is `double one_body(const
+pigs::Bead&) const` (`b.x`, `b.u`, `b.p`, `b.species`, `b.d`). A field is a `double` or a
+`pigs::Array` (a float64 array of any shape, for example `table(si, sj)`).
+
+```python
+soft_core = pigs.Potential.from_cpp(
+    """
+    struct SoftCore {
+        double strength, width;
+        template <class V>
+        V pair(const pigs::Pair<V>& q) const {
+            return strength * pigs::exp(-q.r2 / (width * width));
+        }
+    };
+    PIGS_POTENTIAL(SoftCore, strength, width)
+    """,
+    {"strength": 2.0, "width": 0.7},
+    cutoff=3.0,
+)
+pigs.testing.check_potential(soft_core, box, pigs.default_rng(1))
+soft_core.params["strength"] = 3.0  # read live: nothing is recompiled
+print(soft_core.params)
+```
+
+- **Parameters.** `params` is a {py:class}`pigs.CppParams`: a mapping from each field name to
+  a float64 array (0-dimensional for a scalar). `params["strength"] = 3.0` copies in place
+  and `soft_core.params = {...}` copies every value; keys and shapes cannot change
+  (`ValueError`). The keys must be the struct's fields (`ValueError` when the term is built
+  for a simulation).
+- **Compilation** happens the first time a simulation or `check_potential` needs the term,
+  for the dimension and boundary of its system, with the system C++ compiler. A
+  syntax error raises {py:class}`pigs.CompileError` with the compiler's message. All the user
+  C++ terms of one potential go into one module and one fused pair loop. The result is cached
+  on disk; see [Building](../developer/building.md#compiler-and-cache-for-c-terms).
+- **Cutoff, images, validators** are as for `@njit` terms: pairs beyond `cutoff` contribute
+  exactly 0 and are not evaluated.
+- **Many-body potentials.** {py:meth}`pigs.CustomPotential.from_cpp` `(source, params,
+  pairwise=True)` takes a struct registered with `PIGS_CUSTOM_POTENTIAL` that defines
+  `double particle_energy(const pigs::Slice&, int64_t p, const double* xp, const double* up,
+  double* pair_out) const` and `double slice_energy(const pigs::Slice&, double* e_out) const`,
+  with the semantics of the Numba kernels of {py:class}`pigs.CustomPotential`.
 
 ## Long-range interactions in a periodic box
 

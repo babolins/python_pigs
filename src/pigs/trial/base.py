@@ -30,6 +30,11 @@ The library builds the compiled ``log_ratio`` and ``kinetic_local`` kernels from
 form the local energy, and owns the mixed-estimator convention.
 :class:`CustomTrial` supplies those two kernels directly, for trial wavefunctions that
 are not one- plus two-body.
+
+Terms can also be written in C++ (:meth:`TrialWavefunction.from_cpp`), and the built-in trial
+wavefunctions are C++ terms; they have named parameters
+(:class:`~pigs._params.CppParams`) and no Python-callable functions, and multiply with
+``@njit`` terms.
 """
 
 from __future__ import annotations
@@ -41,8 +46,9 @@ from typing import Any, NamedTuple, cast
 from numba import njit
 from numba.core.dispatcher import Dispatcher
 
+from pigs._cxx import PIGS_TRIAL_TERM, CppTerm, parse_source
 from pigs._errmodel import numpy_error_model
-from pigs._params import get_params, set_params
+from pigs._params import CppParams, get_params, set_params
 from pigs.potentials.base import (
     _check_dispatcher,
     _select,
@@ -56,7 +62,8 @@ from pigs.system import System
 
 class TrialTerm(NamedTuple):
     """One term of a :class:`TrialWavefunction`: the user's functions and the pair cutoff.
-    The parameters live in :attr:`TrialWavefunction.params`."""
+    The parameters live in :attr:`TrialWavefunction.params`. A C++ term has ``cpp`` set and
+    no functions."""
 
     one_body: Callable | None
     one_body_derivs: Callable | None
@@ -65,6 +72,7 @@ class TrialTerm(NamedTuple):
     cutoff: float
     name: str | None
     validator: Callable[[System], None] | None
+    cpp: CppTerm | None = None
 
 
 def _one_body_term(f: Callable, df: Callable, index: int | None) -> tuple[Callable, Callable]:
@@ -234,6 +242,14 @@ def _combine(terms: tuple[TrialTerm, ...]) -> tuple[Dispatcher, Dispatcher, Disp
     )
 
 
+def _compose(terms: tuple[TrialTerm, ...], params: tuple[Any, ...]) -> TrialWavefunction:
+    """The product of ``terms`` whose ``params`` are these arrays (shared, not copied)."""
+    result = TrialWavefunction()
+    result._set_terms(terms, None)
+    result._params = params if len(terms) > 1 else (params[0] if terms else None)
+    return result
+
+
 class TrialWavefunction:
     """Jastrow trial wavefunction with one- and two-body terms (see the module docstring).
 
@@ -274,9 +290,10 @@ class TrialWavefunction:
     name
         Label, or ``None``.
     has_one_body, has_pair
-        Whether any term has a one-body or pair function.
+        Whether any ``@njit`` term has a one-body or pair function.
     one_body, one_body_derivs, pair, pair_derivs
-        Combined compiled kernels with the user signatures, taking the combined
+        Combined compiled kernels of the ``@njit`` terms (C++ terms have none) with the user
+        signatures, taking the combined
         :attr:`params`: values and Laplacians are summed over terms, gradients are all
         added into the buffers. The pair kernels apply each term's cutoff. Without such a
         term they return zero (and add nothing).
@@ -330,12 +347,60 @@ class TrialWavefunction:
         """The product wavefunction (``ln Psi`` of both)."""
         if not isinstance(other, TrialWavefunction):
             return NotImplemented
-        terms = self.terms + other.terms
-        params = self._term_params() + other._term_params()
+        return _compose(self.terms + other.terms, self._term_params() + other._term_params())
+
+    @classmethod
+    def from_cpp(
+        cls,
+        source: str,
+        params: dict[str, Any] | None = None,
+        *,
+        cutoff: float = float("inf"),
+        name: str | None = None,
+        validator: Callable[[System], None] | None = None,
+    ) -> TrialWavefunction:
+        """A trial wavefunction term written in C++, compiled the first time a simulation
+        (or :func:`pigs.testing.check_trial`) needs it and cached on disk.
+
+        ``source`` defines one struct registered with ``PIGS_TRIAL(Name, fields...)`` (see
+        the user guide, "Writing terms in C++"); ``params`` maps each field name to a float64
+        scalar or array and becomes a :class:`~pigs._params.CppParams`. ``cutoff`` and the
+        other arguments are as for :class:`TrialWavefunction`.
+
+        Raises
+        ------
+        ValueError
+            If ``source`` does not register exactly one ``PIGS_TRIAL`` struct, or (when
+            compiled) the fields do not match the keys of ``params``.
+        """
         result = TrialWavefunction()
-        result._set_terms(terms, None)
-        result._params = params if len(terms) > 1 else (params[0] if terms else None)
+        result._init_cpp(parse_source(source, PIGS_TRIAL_TERM), params, cutoff, name, validator)
         return result
+
+    def _init_cpp(
+        self,
+        term: CppTerm,
+        params: dict[str, Any] | None,
+        cutoff: float,
+        name: str | None,
+        validator: Callable[[System], None] | None,
+    ) -> None:
+        """Make this (empty) trial the single C++ ``term``."""
+        if math.isnan(cutoff) or cutoff <= 0:
+            raise ValueError(f"cutoff must be > 0, got {cutoff}")
+        self._set_terms((TrialTerm(None, None, None, None, cutoff, name, validator, term),), name)
+        self._params = CppParams(params)
+
+    def _njit_part(self) -> TrialWavefunction | None:
+        """The product of the ``@njit`` terms only (``self`` if all are; ``None`` if none),
+        sharing their params."""
+        keep = [k for k, t in enumerate(self.terms) if t.cpp is None]
+        if not keep:
+            return None
+        if len(keep) == len(self.terms):
+            return self
+        params = self._term_params()
+        return _compose(tuple(self.terms[k] for k in keep), tuple(params[k] for k in keep))
 
     _params: Any
     params = property(get_params, set_params)
@@ -346,13 +411,20 @@ class TrialWavefunction:
 
         Each term's own validator runs first (so its specific message wins). Then, with a
         translational DOF, every pair term needs ``cutoff <= L_min / 2``, so under
-        :class:`~pigs.boundary.PeriodicBox` an unbounded one is rejected.
+        :class:`~pigs.boundary.PeriodicBox` an unbounded one is rejected. (User C++ terms are
+        compiled here, if that has not happened yet, to find out whether they have a pair
+        term.)
         """
+        from pigs._plugins import term_infos
+
+        infos = term_infos(self, "trial", system)
         for k, t in enumerate(self.terms):
             label = f"trial term {k}" + (f" ({t.name!r})" if t.name else "")
             if t.validator is not None:
                 t.validator(system)
-            if system.translation is not None and t.pair is not None:
+            info = infos[k]
+            has_pair = t.pair is not None or (info is not None and info["has_pair"])
+            if system.translation is not None and has_pair:
                 half = system.translation.boundary.min_periodic_length / 2
                 if t.cutoff > half:
                     raise ValueError(
