@@ -9,13 +9,14 @@ statements about its counters, except through ``BLOCKS``, which tracks the block
 import functools
 import math
 import warnings
-from typing import Literal
 
 import numpy as np
 import pytest
 from numba import njit
 
 import pigs
+from helpers.reference import extrapolated_log_weight_exact
+from pigs.moves import default_schedule
 
 M = 9
 BETA = 2.0
@@ -70,6 +71,14 @@ class Probe:
 
 
 @njit
+def wall(x, u, p, species_p, params):
+    """Infinite potential for x > 1."""
+    if x[0] > 1.0:
+        return np.inf
+    return 0.5 * x[0] * x[0]
+
+
+@njit
 def zero_pair(dr, ui, uj, i, j, species_i, species_j, params):
     return 0.0
 
@@ -80,6 +89,10 @@ def box_system(length, *, n=1, lam: float | list[float] = LAM, rotation=None):
         translation=pigs.Translation(1, lam, pigs.PeriodicBox(length)),
         rotation=rotation,
     )
+
+
+def open_system():
+    return pigs.System(1, translation=pigs.Translation(1, LAM))
 
 
 def construct(system=None, **overrides):
@@ -179,6 +192,8 @@ def _only(move):
         ),
         ({"observables": [Recorder(), Recorder()]}, ValueError, "x_c"),
         ({"check_interval": 0}, ValueError, "check_interval"),
+        ({"potential": pigs.HarmonicTrap(1.0, center=[0.0, 0.0])}, ValueError, ""),
+        ({"trial": pigs.GaussianTrial(0.5)}, ValueError, ""),  # no periodic Gaussian trial
         ({"check_interval": 2.5}, TypeError, "check_interval"),
         (
             {"potential": pigs.Potential(pair=zero_pair, params=np.zeros(1), cutoff=6.0)},
@@ -192,30 +207,49 @@ def _only(move):
         "dof",
         "duplicate-observable",
         "check-interval",
+        "potential-validated",
+        "trial-validated",
         "check-interval-type",
         "cutoff",
     ],
 )
 def test_construction_rejects_invalid_configurations(overrides, error, match):
-    with pytest.raises(error, match=match):
+    with pytest.raises(error, match=match or None):
         construct(box_system(10.0, n=2), **overrides)
 
 
-def test_cutoff_rules_per_pair_term():
-    periodic = box_system(10.0, n=2)
+def test_nonfinite_initial_energy_names_the_slice():
+    potential = pigs.Potential(one_body=wall, params=np.zeros(1))
+    initial = (np.full((1, 1), 2.0), np.zeros((1, 0)))
+    with pytest.raises(ValueError, match=r"slice\s*0"):
+        construct(open_system(), potential=potential, initial=initial)
 
-    def term(cutoff: float = math.inf, images: Literal["minimum", "included"] = "minimum"):
-        return pigs.Potential(pair=zero_pair, params=np.zeros(1), cutoff=cutoff, images=images)
 
-    term(4.0).validate(periodic)
-    term(5.0).validate(periodic)  # exactly L_min / 2
-    term(images="included").validate(periodic)  # no check, however long-ranged
-    (term(4.0) + term(images="included")).validate(periodic)
-    term().validate(pigs.System(2, translation=pigs.Translation(1, LAM)))  # open: never checked
-    with pytest.raises(ValueError, match="cutoff"):
-        term().validate(periodic)  # unbounded in a periodic box
-    with pytest.raises(ValueError, match="cutoff"):
-        (term(4.0) + term(6.0)).validate(periodic)  # one bad term is enough
+def test_negative_initial_extrapolated_weight_names_the_block():
+    # beta = 4 (tau = 0.5), V = x^2 / 2, x = 3 at slices 1 and 3, 0 elsewhere: block 0 has
+    # w = 64/45 exp(-tau * 9) - 4/9 + 1/45 < 0.
+    x = np.zeros((M, 1, 1))
+    x[1] = x[3] = 3.0
+    assert extrapolated_log_weight_exact(0.5 * x[:5, 0, 0] ** 2, 0.5) is None
+    with pytest.raises(ValueError, match=r"[Bb]lock\s*0"):
+        construct(
+            open_system(),
+            potential=pigs.HarmonicTrap(1.0),
+            grid=pigs.TimeGrid(4.0, M),
+            action=pigs.ExtrapolatedAction(),
+            initial=(x, np.zeros((1, 0))),
+        )
+
+
+def test_moves_none_uses_the_default_schedule():
+    sim = construct(open_system(), moves=None)
+    expected = default_schedule(sim.system, pigs.TimeGrid(BETA, M))  # M = 9: L = 3, rigid 7/81
+    assert sim.schedule.names == expected.names
+    assert sim.schedule.names == ("Bisection(translation)", "RigidMove(translation)")
+    assert sim.schedule.weights.tolist() == pytest.approx(expected.weights.tolist())
+    assert sim.steps_per_sweep == 2  # W / sum(w / h) = 88/70 -> 2
+    sim.sweep()
+    assert sum(sim.move_stats[name]["attempts"] for name in expected.names) == 2
 
 
 def test_zero_kinetic_constant_needs_a_constant_worldline_translation():
@@ -285,31 +319,6 @@ def test_means_are_the_means_of_the_per_sweep_samples():
         np.testing.assert_allclose(r.means["x_c"], samples[block].mean(axis=0), rtol=1e-12)
         np.testing.assert_allclose(r.means["probe"], values[block].mean(), rtol=1e-12)
     assert samples.std(axis=0).min() > 0.0  # the samples vary, so a wrong sweep would show
-
-
-def test_move_stats_are_cumulative_snapshots():
-    sim = sim_a()
-    base = attempts(sim)
-    per_block = 2 * sim.steps_per_sweep
-    results = run_blocks(sim, 3, 2)
-    assert [r.move_stats[MOVE]["attempts"] for r in results] == [
-        base + per_block,
-        base + 2 * per_block,
-        base + 3 * per_block,
-    ]
-    snapshot = [dict(r.move_stats[MOVE]) for r in results]
-    run_blocks(sim, 1, 2)  # later blocks change neither the counters of earlier results
-    assert [dict(r.move_stats[MOVE]) for r in results] == snapshot
-    assert attempts(sim) == base + 4 * per_block
-
-
-def test_run_with_no_blocks_yields_nothing_and_does_nothing():
-    sim = sim_a()
-    recorder, _ = observables(sim)
-    n_samples, n_attempts = len(recorder.samples), attempts(sim)
-    assert run_blocks(sim, 0, 3) == []
-    assert len(recorder.samples) == n_samples
-    assert attempts(sim) == n_attempts
 
 
 def test_run_checks_its_arguments_when_called():

@@ -2,7 +2,6 @@
 
 Everything runs on the C++ core (``pigs._core``); the harness covers:
 
-- compilation bookkeeping for the closure-factory pattern (the prototyping path);
 - ``Path`` construction for a ``System`` and ``TimeGrid``;
 - C++ DOF objects, and vectorised loops that run one kernel many times (so statistical
   tests do not pay a Python call per draw);
@@ -17,12 +16,10 @@ Everything runs on the C++ core (``pigs._core``); the harness covers:
 from __future__ import annotations
 
 import importlib
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import numpy as np
-from numba.core.dispatcher import Dispatcher
 
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.action.base import Action
@@ -38,29 +35,6 @@ from pigs.simulation import Simulation
 from pigs.state import rng_state
 from pigs.system import System
 from pigs.trial.base import CustomTrial, TrialWavefunction
-
-
-def signature_count(dispatcher: Dispatcher) -> int:
-    """Number of type signatures ``dispatcher`` has compiled so far."""
-    return len(dispatcher.signatures)
-
-
-@contextmanager
-def no_new_compilation(*dispatchers: Dispatcher) -> Iterator[None]:
-    """Assert that the block compiles no new specialisation of any of ``dispatchers``.
-
-    Use it to check that runtime parameters (``params``) are arguments rather than closure
-    constants: changing their values must not trigger a recompilation.
-    """
-    before = [signature_count(d) for d in dispatchers]
-    yield
-    after = [signature_count(d) for d in dispatchers]
-    grown = [
-        f"{d.py_func.__qualname__}: {b} -> {a} signatures"
-        for d, b, a in zip(dispatchers, before, after, strict=True)
-        if a != b
-    ]
-    assert not grown, "unexpected recompilation: " + "; ".join(grown)
 
 
 def translation_of(system: System) -> Translation:

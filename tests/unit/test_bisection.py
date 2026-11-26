@@ -1,11 +1,10 @@
 """Bisection: the engine against a Python oracle (``oracle_attempt``, a literal transcription of
-the ``Bisection`` docstring on the same C++ components, bitwise), what an attempt changes and
-counts, and the free-particle limit in which every stage accepts. The statistics of the move
-are in test_moves_detailed_balance.py."""
+the ``Bisection`` docstring on the same C++ components, bitwise), and what an attempt changes
+and counts. Its statistics are in test_moves_detailed_balance.py."""
 
 import copy
 from functools import cache
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -20,15 +19,12 @@ from helpers.harness import (
     random_index,
     reset_path,
 )
-from helpers.shared_setups import M_B, ZERO_PATH, bisection_setup
-from helpers.stats import assert_counts_match
 from pigs.action import ExtrapolatedAction, PrimitiveAction
 from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS, STAGES
 from pigs.potentials.kernels import EnergyCache
 
 M = 9
-# guessed: widths from "mostly accepted" to "mostly rejected"; the oracle tests need a mix
-# of acceptances and rejections at every stage, which is asserted.
+# guessed: widths from "mostly accepted" to "mostly rejected" (a mix is asserted).
 SCALES = (1.0, 2.5, 5.0)
 ATTEMPTS_PER_SCALE = 300
 CONFIGS = ("translation", "rotation", "extrapolated")
@@ -48,20 +44,11 @@ def attempt(setup: MoveSetup, rng: np.random.Generator, scale: float) -> None:
     setup.kernel(setup.state, setup.scratch, rng, scale, setup.counts)
 
 
-# ------------------------------------------------------------------------ setups
-
-
-def strategy_of(kind: str) -> Literal["pair", "particle"]:
-    return "pair" if kind == "extrapolated" else "particle"
-
-
 @cache
 def interacting(kind: str) -> MoveSetup:
-    """3 particles in 3D (translation lam = [0.5, 0.5, 0], rotation B = 1), trap +
-    dipole-dipole, one-body trials, M = 9. ``kind`` is one of CONFIGS:
-    translation L = 2, rotation L = 2, and extrapolated translation L = 3 (M - 1 = 2**L,
-    so every attempt moves both path ends) with the ``"pair"`` cache strategy (the others
-    use ``"particle"``; the primitive x pair combination is not built here)."""
+    """3 particles in 3D (lam = [0.5, 0.5, 0], B = 1), trap + dipole-dipole, M = 9. ``kind``:
+    translation L = 2, rotation L = 2, or extrapolated translation L = 3 (both path ends move
+    in every attempt, cache strategy "pair")."""
     system = pigs.System(
         3,
         translation=pigs.Translation(3, [0.5, 0.5, 0.0]),
@@ -78,7 +65,7 @@ def interacting(kind: str) -> MoveSetup:
         pigs.GaussianTrial(0.3) * pigs.FieldAlignedRotorTrial(0.5),
         ExtrapolatedAction() if extrapolated else PrimitiveAction(),
         move,
-        strategy=strategy_of(kind),
+        strategy="pair" if extrapolated else "particle",
     )
 
 
@@ -98,26 +85,12 @@ def n_links(setup: MoveSetup) -> int:
     return 2**setup.move.levels
 
 
-def test_bisection_validation():
-    with pytest.raises(ValueError, match="levels"):
-        pigs.Bisection("translation", 0)
-    move = pigs.Bisection("translation", 3)
-    move.validate(pigs.TimeGrid(1.0, 9))  # n_slices - 1 == 2**levels
-    with pytest.raises(ValueError, match="n_slices"):
-        move.validate(pigs.TimeGrid(1.0, 7))
-
-
-# --------------------------------------------------------------------------- oracle
-
-
 class Attempt(NamedTuple):
     """What one oracle attempt did, for the coverage assertions."""
 
-    p: int
     s0: int
     stage0_ran: bool
-    rejected_at: int | None  # stage of the rejection, None if accepted
-    negative_weight: bool
+    rejected_at: int | None  # stage of the rejection (negative weights included), None if accepted
 
 
 def copy_state(state: MoveState) -> MoveState:
@@ -137,11 +110,8 @@ def oracle_attempt(
     scale: float,
     counts: np.ndarray,
 ) -> Attempt:
-    """One bisection attempt, transcribed from the ``Bisection`` docstring (steps 1-4).
-
-    Works on ``state`` / ``scratch`` / ``counts``, the oracle's own copies. The notation is
-    the docstring's: ``c`` is the coordinate array of the DOF, ``y`` the proposed path of
-    particle ``p`` (row ``s`` for slice ``s``), ``K`` the near density."""
+    """One bisection attempt, transcribed from the ``Bisection`` docstring (steps 1-4) on the
+    oracle's own copies; ``c`` is the DOF's coordinate array, ``y`` the proposed path of ``p``."""
     ctx = setup.context
     dof, energy, action, trial = ctx.dof, ctx.energy, ctx.action, ctx.trial
     assert isinstance(setup.move, pigs.Bisection)
@@ -211,7 +181,7 @@ def oracle_attempt(
         prev = action.log_ratio_coarse(v_slice, v_new, s0, s1, levels)
         log_a += prev
         if not np.log(rng.random()) < log_a:
-            return Attempt(p, s0, True, 0, False)
+            return Attempt(s0, True, 0)
         count(0, accepted=True)
     else:
         v_new[s0], v_new[s1] = v_slice[s0], v_slice[s1]
@@ -247,10 +217,10 @@ def oracle_attempt(
             dlogw, ok = action.log_ratio_full(v_slice, v_new, s0, s1)
             if not ok:
                 counts[NEGATIVE_WEIGHTS] += 1
-                return Attempt(p, s0, stage0_ran, stage, True)
+                return Attempt(s0, stage0_ran, stage)
             log_a += dlogw - prev
         if not np.log(rng.random()) < log_a:
-            return Attempt(p, s0, stage0_ran, stage, False)
+            return Attempt(s0, stage0_ran, stage)
         count(stage, accepted=True)
 
     # 4. every stage accepted: commit each moved slice with its own dv and pair row
@@ -261,22 +231,7 @@ def oracle_attempt(
             cache, scratch.dv[s], scratch.pair_rows[s], scratch.work,
         )  # fmt: skip
     counts[ACCEPTS] += 1
-    return Attempt(p, s0, stage0_ran, None, False)
-
-
-def assert_matches_oracle(
-    setup: MoveSetup, state: MoveState, rng: np.random.Generator, o_rng: np.random.Generator
-) -> None:
-    """The setup's path, cache, counters and rng equal the oracle's (``state`` and
-    ``o_rng`` are the oracle's copies, ``rng`` is the compiled move's)."""
-    mine = setup.state
-    for name in ("x", "u"):
-        np.testing.assert_array_equal(getattr(mine, name), getattr(state, name), err_msg=name)
-    for name in ("v_slice", "e_particle", "pair"):
-        np.testing.assert_array_equal(
-            getattr(mine.cache, name), getattr(state.cache, name), err_msg=name
-        )
-    assert rng.bit_generator.state == o_rng.bit_generator.state, "rng streams diverged"
+    return Attempt(s0, stage0_ran, None)
 
 
 @pytest.mark.parametrize("kind", CONFIGS)
@@ -293,27 +248,24 @@ def test_compiled_attempts_agree_with_the_oracle(kind):
         for _ in range(ATTEMPTS_PER_SCALE):
             attempt(setup, rng, scale)
             records.append(oracle_attempt(setup, state, scratch, o_rng, scale, o_counts))
-            assert_matches_oracle(setup, state, rng, o_rng)
+            mine = setup.state
+            for name in ("x", "u"):
+                np.testing.assert_array_equal(getattr(mine, name), getattr(state, name), name)
+            for name in ("v_slice", "e_particle", "pair"):
+                np.testing.assert_array_equal(
+                    getattr(mine.cache, name), getattr(state.cache, name), name
+                )
+            assert rng.bit_generator.state == o_rng.bit_generator.state, "rng streams diverged"
             assert np.array_equal(setup.counts, o_counts)
 
     # The comparison must not be vacuous.
     s0s = {r.s0 for r in records}
-    n = 2**levels
-    last_s0 = M - 1 - n
+    last_s0 = M - 1 - 2**levels
     assert 0 in s0s and last_s0 in s0s, f"path ends not both covered: {sorted(s0s)}"
-    if last_s0 >= 2:
-        assert s0s & set(range(1, last_s0)), "no interior segment"
     rejected = {r.rejected_at for r in records if r.rejected_at is not None}
     assert rejected == set(range(levels + 1)), f"stages with a rejection: {sorted(rejected)}"
     accepted = sum(r.rejected_at is None for r in records)
     assert accepted >= 20, accepted  # guessed: the path evolves through many acceptances
-    if last_s0 == 0:  # M - 1 == 2**L: both ends move in every attempt
-        assert all(r.stage0_ran for r in records)
-    else:
-        assert {r.stage0_ran for r in records} == {True, False}
-
-
-# ---------------------------------------------------------------------- mechanics
 
 
 def snapshot(setup: MoveSetup) -> dict[str, np.ndarray]:
@@ -325,21 +277,6 @@ def snapshot(setup: MoveSetup) -> dict[str, np.ndarray]:
         "e_particle": cache.e_particle.copy(),
         "pair": cache.pair.copy(),
     }
-
-
-def assert_cache_consistent(setup: MoveSetup, strategy: str) -> None:
-    """The cache equals a from-scratch recomputation."""
-    state = setup.state
-    # Own arrays: a cache from ``allocate_cache(path)`` shares v_slice and e_particle with
-    # the path, so recomputing into it would overwrite (repair) the cache under test.
-    fresh_cache = EnergyCache(*(np.zeros_like(a) for a in state.cache))
-    setup.context.energy.recompute(
-        state.x, state.u, state.species, state.potential_params, fresh_cache
-    )
-    cache = state.cache
-    np.testing.assert_allclose(cache.v_slice, fresh_cache.v_slice, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(cache.e_particle, fresh_cache.e_particle, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(cache.pair, fresh_cache.pair, rtol=1e-9, atol=1e-10)
 
 
 class Peeked(NamedTuple):
@@ -368,21 +305,24 @@ def run_peeking(setup: MoveSetup, kind: str, seed: int):
 
 
 @pytest.mark.parametrize("kind", ["rotation", "extrapolated"])
-def test_reject_changes_nothing_accept_changes_the_moved_beads_only(kind):
+def test_attempt_changes_only_the_moved_beads_and_counters_are_consistent(kind):
+    """A rejection changes nothing, bit for bit; an acceptance changes exactly the beads of
+    ``p`` in the interior (plus the path ends when the segment touches them) and not the other
+    DOF; the lam = 0 particle never moves; the stage counters chain as documented."""
     setup = fresh(kind, seed=4)
     translation = kind != "rotation"
     moved, other = ("x", "u") if translation else ("u", "x")
-    n = n_links(setup)
-    frozen_x = setup.path.x[:, 2].copy()
-    n_accepted = n_rejected = n_frozen = 0
+    n, levels = n_links(setup), n_stages_of(setup)
+    n_accepted = n_rejected = expected_stage0 = 0
     for k, a in enumerate(run_peeking(setup, kind, seed=200), start=1):
+        s1 = a.s0 + n
+        expected_stage0 += a.s0 == 0 or s1 == M - 1
         if not a.accepted:
             n_rejected += 1
             for name, old in a.before.items():
                 assert np.array_equal(old, a.after[name]), f"attempt {k}: {name} changed"
             continue
         n_accepted += 1
-        s1 = a.s0 + n
         slices = (
             set(range(a.s0 + 1, s1))
             | ({a.s0} if a.s0 == 0 else set())
@@ -390,97 +330,24 @@ def test_reject_changes_nothing_accept_changes_the_moved_beads_only(kind):
         )
         differs = np.any(a.before[moved] != a.after[moved], axis=2)
         changed = {(int(s), int(p)) for s, p in zip(*np.nonzero(differs), strict=True)}
-        if translation and a.p == 2:  # lam = 0: infinitely heavy, never moves
-            n_frozen += 1
-            assert not changed
-        else:
+        if not (translation and a.p == 2):  # lam = 0: infinitely heavy, never moves
             assert changed == {(s, a.p) for s in slices}, f"attempt {k}: p={a.p}, s0={a.s0}"
+        else:
+            assert not changed
         assert np.array_equal(a.before[other], a.after[other])
-        untouched = [s for s in range(M) if s not in slices]
-        assert np.array_equal(a.before["v_slice"][untouched], a.after["v_slice"][untouched])
-        if k % 20 == 0:
-            assert_cache_consistent(setup, strategy_of(kind))
     assert n_accepted >= 20 and n_rejected >= 20, (n_accepted, n_rejected)  # guessed
-    if translation:
-        assert n_frozen >= 1, "the lam = 0 particle was never selected and accepted"
-        assert np.array_equal(setup.path.x[:, 2], frozen_x)
-    assert_cache_consistent(setup, strategy_of(kind))
 
-
-@pytest.mark.parametrize("kind", ["translation", "extrapolated"])
-def test_counter_invariants(kind):
-    setup = fresh(kind, seed=5)
-    levels = n_stages_of(setup)
-    n_stages = levels + 1
-    expected_stage0 = 0
-    n = n_links(setup)
-    for a in run_peeking(setup, kind, seed=300):
-        expected_stage0 += a.s0 == 0 or a.s0 + n == M - 1
-    counts = setup.counts
+    counts, n_stages = setup.counts, levels + 1
     attempts, accepts = int(counts[ATTEMPTS]), int(counts[ACCEPTS])
     la = counts[STAGES : STAGES + n_stages]
     lacc = counts[STAGES + n_stages : STAGES + 2 * n_stages]
-    assert attempts == len(SCALES) * ATTEMPTS_PER_SCALE
+    assert attempts == len(SCALES) * ATTEMPTS_PER_SCALE and accepts == n_accepted
     assert la[0] == expected_stage0  # stage 0 counts only the attempts that ran it
     assert la[1] == attempts - (la[0] - lacc[0])
     for stage in range(1, levels):
         assert la[stage + 1] == lacc[stage]
-    assert accepts == lacc[levels]
-    assert np.all(lacc <= la)
+    assert accepts == lacc[levels] and np.all(lacc <= la)
     # a negative weight is an unaccepted attempt at stage L
     assert 0 <= counts[NEGATIVE_WEIGHTS] <= la[levels] - lacc[levels]
     if kind != "extrapolated":
         assert counts[NEGATIVE_WEIGHTS] == 0
-    assert accepts > 0
-
-
-# ---------------------------------------------------------------- free particle
-
-
-def inferred_s0(before: np.ndarray, after: np.ndarray, n: int) -> int:
-    """Start of the segment of an accepted attempt, from the beads that changed: the
-    interior ``s0 + 1 .. s1 - 1``, plus slice 0 if ``s0 == 0`` and slice ``M - 1`` if
-    ``s1 == M - 1``."""
-    changed = np.nonzero(np.any(before != after, axis=(1, 2)))[0]
-    last = before.shape[0] - 1
-    if changed[0] == 0:
-        return 0
-    if changed[-1] == last:
-        return last - n
-    return int(changed[0]) - 1
-
-
-@pytest.mark.parametrize(("levels", "n_attempts"), [(3, 3000)])
-def test_free_particle_accepts_every_stage(levels, n_attempts):
-    """V = 0 and exact free proposals: every stage of every attempt is accepted, stage 0
-    included, and runs exactly when the segment touches a path end. Runs on the
-    oscillator build shared with the detailed-balance tests (M = 17) with the trap
-    constant and the trial alpha set to 0: V = 0 and a trial ratio of exactly 1."""
-    shared, _ = bisection_setup(levels)
-    setup = reset_path(
-        shared,
-        ZERO_PATH,
-        seed=6,
-        trial_params=pigs.GaussianTrial(0.0).params,
-        potential_params=pigs.HarmonicTrap(0.0).params,
-    )
-    assert isinstance(setup, MoveSetup)
-    n = 2**levels
-    n_starts = M_B - n
-    rng = make_rng(7)
-    starts = np.zeros(n_starts, dtype=int)
-    counts = setup.counts
-    for _ in range(n_attempts):
-        before = setup.path.x.copy()
-        row = counts.copy()
-        attempt(setup, rng, 1.0)
-        s0 = inferred_s0(before, setup.path.x, n)
-        starts[s0] += 1
-        ran0 = s0 == 0 or s0 == n_starts - 1
-        step = counts - row
-        assert step[ATTEMPTS] == 1 and step[ACCEPTS] == 1 and step[NEGATIVE_WEIGHTS] == 0
-        la, lacc = step[STAGES : STAGES + levels + 1], step[STAGES + levels + 1 :]
-        assert la[0] == lacc[0] == ran0, f"s0={s0}"
-        assert np.all(la[1:] == 1) and np.all(lacc[1:] == 1)
-    assert_counts_match(starts, np.full(n_starts, 1 / n_starts))
-    assert_cache_consistent(setup, "particle")

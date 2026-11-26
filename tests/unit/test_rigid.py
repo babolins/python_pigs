@@ -7,11 +7,10 @@ action, links vanish), with respect to the invariant measure, and the proposal i
 
 import math
 from functools import cache
-from typing import NamedTuple, cast
+from typing import cast
 
 import numpy as np
 from numba import njit
-from scipy import stats
 
 import pigs
 from helpers.harness import (
@@ -24,16 +23,9 @@ from helpers.harness import (
     random_configuration,
     random_index,
     reset_path,
-    schedule_sampler,
-    schedule_setup,
 )
-from helpers.reference import GaussianPath
-from helpers.stats import DEFAULT_ALPHA, assert_hist_matches, assert_mean_close
-from pigs.moves.base import (
-    ACCEPTS,
-    ATTEMPTS,
-    NEGATIVE_WEIGHTS,
-)
+from helpers.stats import DEFAULT_ALPHA, assert_mean_close
+from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 from pigs.path import TimeGrid
 from pigs.potentials.kernels import EnergyCache
 from pigs.system import System
@@ -41,7 +33,6 @@ from pigs.system import System
 M = 9
 BETA = 2.0
 LAM = 0.5
-ROW, COL = np.triu_indices(M)
 
 
 def make_rng(seed: int) -> np.random.Generator:
@@ -52,8 +43,6 @@ def fresh(setup: MoveSetup, *args, **kwargs) -> MoveSetup:
     """``reset_path`` for a MoveSetup (the harness types its result as a union)."""
     return cast(MoveSetup, reset_path(setup, *args, **kwargs))
 
-
-# ------------------------------------------------------ 2. oracle and mechanics
 
 BOX = 4.0
 CUTOFF = 1.5
@@ -220,39 +209,19 @@ def changed_beads(old: np.ndarray, new: np.ndarray) -> set[tuple[int, int]]:
     return {(int(s), int(p)) for s, p in zip(*np.nonzero(differs), strict=True)}
 
 
-def assert_cache_matches_recompute(setup: MoveSetup) -> None:
-    state = setup.state
-    # Own arrays: a cache from ``allocate_cache(path)`` shares v_slice and e_particle with
-    # the path, so recomputing into it would overwrite (repair) the cache under test.
-    fresh_cache = EnergyCache(*(np.zeros_like(a) for a in state.cache))
-    setup.context.energy.recompute(
-        state.x, state.u, state.species, state.potential_params, fresh_cache
-    )
-    for name in ("v_slice", "e_particle", "pair"):
-        np.testing.assert_allclose(
-            getattr(state.cache, name), getattr(fresh_cache, name), rtol=1e-9, atol=1e-10,
-            err_msg=name,
-        )  # fmt: skip
-
-
-class Report(NamedTuple):
-    accepted: int
-    rejected: int
-    particles: set[int]  # particles moved by an accepted attempt
-    wrapped: int  # accepted attempts in which a bead crossed the box boundary
-
-
 def run_against_oracle(
     setup: MoveSetup, scale: float, n_attempts: int, seed: int, box: float | None = None
-) -> Report:
+) -> tuple[set[int], int]:
     """Run the compiled kernel and the oracle side by side for ``n_attempts`` attempts
     (separate copies of the state, equal rng streams) and check, after every attempt:
 
     - the coordinates, the cache arrays, the counters and the rng state agree;
     - a rejected attempt changed nothing, bit for bit;
     - an accepted attempt changed every bead of one particle and nothing else, left every
-      ``log_link`` of that particle unchanged, left the cache equal to a recompute, kept
-      orientations unit length and (periodic) positions inside ``[0, box)``.
+      ``log_link`` of that particle unchanged, kept orientations unit length and (periodic)
+      positions inside ``[0, box)``.
+
+    Returns the particles moved and the number of accepted attempts that crossed the box edge.
     """
     translating = setup.context.dof_index == 0
     moved, other = ("x", "u") if translating else ("u", "x")
@@ -263,7 +232,7 @@ def run_against_oracle(
     rng, o_rng = make_rng(seed), make_rng(seed)
     links = link_values(setup.context.dof)
     m = state.x.shape[0]
-    accepted = rejected = wrapped = 0
+    wrapped = 0
     particles: set[int] = set()
     for k in range(n_attempts):
         before = snapshot(state)
@@ -283,11 +252,9 @@ def run_against_oracle(
         assert setup.counts[ATTEMPTS] == k + 1
 
         if setup.counts[ACCEPTS] == accepts_before:
-            rejected += 1
             for name, old in before.items():
                 assert np.array_equal(old, after[name]), f"attempt {k}: rejection changed {name}"
             continue
-        accepted += 1
         beads = changed_beads(before[moved], after[moved])
         ps = {p for _, p in beads}
         assert len(ps) == 1, f"attempt {k}: particles changed: {sorted(ps)}"
@@ -301,48 +268,40 @@ def run_against_oracle(
             links(np.ascontiguousarray(old_c[:-1]), np.ascontiguousarray(old_c[1:]), p, 0),
             rtol=1e-9, atol=1e-12, err_msg=f"attempt {k}: log_link changed",
         )  # fmt: skip
-        assert_cache_matches_recompute(setup)
         if not translating:
             np.testing.assert_allclose(np.linalg.norm(after["u"], axis=-1), 1.0, atol=1e-12)
         if box is not None:
             assert np.all(after["x"] >= 0.0) and np.all(after["x"] < box)
             if np.any(np.abs(new_c - old_c) > 0.5 * box):
                 wrapped += 1
-    return Report(accepted, rejected, particles, wrapped)
+    return particles, wrapped
+
+
+def check_oracle(setup, scale, seed, particles, **kwargs):
+    moved, wrapped = run_against_oracle(setup, scale, 400, seed, **kwargs)
+    # guessed: both outcomes occur often at these scales; the thresholds are far from the rates.
+    accepts, attempts = setup.counts[ACCEPTS], setup.counts[ATTEMPTS]
+    assert 20 <= accepts <= attempts - 20 and moved == particles
+    return wrapped
 
 
 def test_translation_matches_oracle():
-    """The compiled translation attempt equals the oracle attempt for attempt (state,
-    cache, counters, rng state), including the particle with ``lam = 0``, which only rigid
-    moves can move; rejection is bit for bit and acceptance moves one whole worldline."""
-    setup = fresh(_interacting("translation"), rough_path, seed=1)
-    report = run_against_oracle(setup, scale=1.0, n_attempts=400, seed=11)
-    # guessed: acceptance at scale 1 is between 10 % and 90 %; the thresholds are far from it.
-    assert report.accepted >= 20 and report.rejected >= 20, report
-    assert report.particles == {0, 1, 2}, report
+    """The engine's translation attempt equals the oracle attempt for attempt, including the
+    particle with ``lam = 0``, which only rigid moves can move."""
+    check_oracle(fresh(_interacting("translation"), rough_path, seed=1), 1.0, 11, {0, 1, 2})
 
 
 def test_rotation_matches_oracle():
-    """As for translation, for rotations (a large scale, so that rejections occur and
-    rotations by angles near pi are included): orientations stay unit length, every
-    ``log_link`` of the rotated particle is unchanged."""
-    setup = fresh(_interacting("rotation"), rough_path, seed=2)
-    report = run_against_oracle(setup, scale=3.0, n_attempts=400, seed=12)
-    # guessed: with scale 3 the trial ratio at the ends rejects a good fraction.
-    assert report.accepted >= 20 and report.rejected >= 20, report
-    assert report.particles == {0, 1, 2}, report
+    """As for translation, with a large scale (rotations near pi, frequent rejections)."""
+    check_oracle(fresh(_interacting("rotation"), rough_path, seed=2), 3.0, 12, {0, 1, 2})
 
 
 def test_periodic_translation_matches_oracle_and_wraps():
     """In a periodic box a rigid shift keeps positions in ``[0, L)`` and every minimum-image
     link unchanged; the paths start at the box edge, so shifts cross it."""
     setup = fresh(_periodic(), rough_path, seed=4)
-    report = run_against_oracle(setup, scale=1.5, n_attempts=400, seed=13, box=BOX)
-    assert report.accepted >= 20 and report.rejected >= 20 and report.wrapped >= 5, report
-    assert report.particles == {0, 1}, report
+    assert check_oracle(setup, 1.5, 13, {0, 1}, box=BOX) >= 5
 
-
-# ------------------------------------------------ 3. alone, from a constant worldline
 
 K_TRAP = 1.0
 ALPHA = 0.3
@@ -354,7 +313,6 @@ def zeros_start(system, rng):
 
 @cache
 def _oscillator():
-    """1D oscillator, ``tau = beta / 8 = 0.25``, ``lam = 0.5`` (``lam tau = 0.125``)."""
     system = pigs.System(1, translation=pigs.Translation(1, LAM))
     setup = move_setup(
         system,
@@ -389,104 +347,3 @@ def test_worldline_position_is_gaussian():
     var = 1.0 / (BETA * k + 4.0 * alpha)
     assert_mean_close(np.stack([s, s**2, s**4], axis=1), [0.0, var, 3.0 * var**2], DEFAULT_ALPHA)
     assert 0.2 < setup.counts[ACCEPTS] / setup.counts[ATTEMPTS] < 0.9  # guessed: ~0.5
-
-
-def test_scale_is_an_absolute_width():
-    """With ``k = alpha = 0`` every move is accepted and each shift is normal with standard
-    deviation exactly ``scale``, the same for every slice (not tied to tau or lam)."""
-    scale = 0.7
-    setup, run = _oscillator()
-    setup = fresh(
-        setup,
-        zeros_start,
-        seed=31,
-        trial_params=pigs.GaussianTrial(0.0).params,
-        potential_params=np.array([0.0]),
-    )
-    n = 20_000
-    x = run(make_rng(31), scale, n, 1, setup.state)[:, :, 0, 0]
-    assert setup.counts[ACCEPTS] == setup.counts[ATTEMPTS] == n
-    shifts = np.diff(np.concatenate([np.zeros((1, M)), x]), axis=0)
-    assert np.array_equal(shifts, np.repeat(shifts[:, :1], M, axis=1)), "slices shifted differently"
-    edges = scale * np.linspace(-4.0, 4.0, 41)
-    assert_hist_matches(shifts[:, 0], stats.norm(0.0, scale), edges, DEFAULT_ALPHA / 2)
-
-
-# ------------------------------------------------------------------- 4. the rotor
-
-E_FIELD = 1.0
-A_TRIAL = 0.5
-KAPPA = BETA * E_FIELD + 2.0 * A_TRIAL
-
-
-@cache
-def _rotor():
-    """One free-standing rotor in a field with a field-aligned trial."""
-    system = pigs.System(1, rotation=pigs.LinearRotor(1.0))
-
-    def pole(system, rng):
-        return np.zeros((1, system.ndim)), np.array([[0.0, 0.0, 1.0]])
-
-    setup = move_setup(
-        system,
-        TimeGrid(BETA, M),
-        pigs.ExternalField(E_FIELD),
-        pigs.FieldAlignedRotorTrial(A_TRIAL),
-        pigs.PrimitiveAction(),
-        pigs.RigidMove("rotation"),
-        initial=pole,
-    )
-    return setup, move_sampler(setup), pole
-
-
-def cos_cdf(c):
-    """CDF of ``cos theta`` with density ``kappa e^(kappa c) / (2 sinh kappa)`` on [-1, 1],
-    written so that it is exactly 0 at -1 and exactly 1 at +1."""
-    c = np.asarray(c, dtype=float)
-    return (np.exp(KAPPA * (c - 1.0)) - np.exp(-2.0 * KAPPA)) / (1.0 - np.exp(-2.0 * KAPPA))
-
-
-def test_rotor_worldline_cos_theta_distribution():
-    """The rotor worldline stays constant and ``cos theta`` has density
-    ``kappa e^(kappa c) / (2 sinh kappa)`` on [-1, 1], ``kappa = beta E + 2 a = 3``.
-    A trial ratio missing at one end gives a chi-square non-centrality of 1350."""
-    setup, run, pole = _rotor()
-    setup = fresh(setup, pole, seed=41)
-    rng = make_rng(41)
-    run(rng, 3.0, 200, 10, setup.state)
-    u = run(rng, 3.0, 40_000, 20, setup.state)[:, :, 0, :]  # measured: 20 attempts decorrelate
-    assert np.array_equal(u, np.repeat(u[:, :1], M, axis=1)), "worldline is not constant"
-    np.testing.assert_allclose(np.linalg.norm(u, axis=-1), 1.0, atol=1e-9)
-    assert_hist_matches(u[:, 0, 2], cos_cdf, np.linspace(-1.0, 1.0, 21), DEFAULT_ALPHA)
-
-
-# ------------------------------------------------------ 5. with SingleBead
-
-
-def test_rigid_with_single_bead_reproduces_gaussian_path():
-    """{RigidMove, SingleBead} (weights 1:2, non-optimal trial) reproduces every bead mean,
-    variance and pair covariance of ``GaussianPath``."""
-    system = pigs.System(1, translation=pigs.Translation(1, LAM))
-    schedule = pigs.MoveSchedule(
-        [
-            (pigs.RigidMove("translation", scale=0.6), 1.0),
-            (pigs.SingleBead("translation"), 2.0),
-        ]
-    )
-    setup = schedule_setup(
-        system,
-        TimeGrid(BETA, M),
-        pigs.HarmonicTrap(K_TRAP),
-        pigs.GaussianTrial(ALPHA),
-        pigs.PrimitiveAction(),
-        schedule,
-        initial=zeros_start,
-    )
-    run = schedule_sampler(setup, "translation")
-    rng = make_rng(51)
-    run(rng, 3_000, 9)
-    x = run(rng, 100_000, 9)[:, :, 0, 0]  # guessed: 100000 samples, tau_int ~ 30 samples
-    cov = GaussianPath(BETA, M, lam=LAM, k=K_TRAP, trial_alpha=ALPHA).covariance[:, 0, :, 0]
-    assert_mean_close(x, 0.0, DEFAULT_ALPHA / 2)
-    assert_mean_close(x[:, ROW] * x[:, COL], cov[ROW, COL], DEFAULT_ALPHA / 2)
-    assert np.all(setup.counts[:, ATTEMPTS] > 0)

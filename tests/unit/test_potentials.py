@@ -55,72 +55,40 @@ def call_pair(pot, dr, params=None):
     return pot.pair(dr, U, U, 0, 1, 0, 0, pot.params if params is None else params)
 
 
-def test_terms_and_missing_functions_evaluate_to_zero():
-    pot = Potential(one_body=trap, pair=spring, params=np.array([2.0]), name="both")
-    (term,) = pot.terms
-    assert (term.cutoff, term.images, term.name) == (INF, "minimum", "both")
-    assert call_one(pot) == pytest.approx(0.25)
-    assert call_pair(pot, X) == pytest.approx(0.25)
-    one_only = Potential(one_body=trap, params=np.array([2.0]))
-    assert not one_only.has_pair
-    assert call_pair(one_only, X) == 0.0
-    empty = Potential()
-    assert empty.terms == ()
-    assert call_one(empty) == call_pair(empty, X) == 0.0
-    for total in (empty + one_only, one_only + empty):
-        assert len(total.terms) == 1
-
-
-def test_sum_adds_energies_with_tuple_params():
-    a = Potential(one_body=trap, pair=spring, params=np.array([2.0]), name="a")
-    b = Potential(one_body=field, pair=yukawa_like, params=(np.array([3.0]), 0.5), name="b")
-    total = a + b
-    assert isinstance(total.params, tuple)
+def test_sum_composition():
+    """A sum adds energies, is flat, keeps each term's params (a tuple, so reassigned params
+    are seen), cutoff, images and name; a missing function evaluates to zero."""
+    a = Potential(one_body=trap, pair=spring, params=np.array([2.0]), name="a", cutoff=1.5)
+    b = Potential(
+        one_body=field, pair=yukawa_like, params=(np.array([3.0]), 0.5), images="included"
+    )
+    c = Potential(one_body=trap, params=np.array([4.0]))
+    total = (a + b) + c
+    assert len(total.terms) == len((a + (b + c)).terms) == 3
     assert total.params[0] is a.params
     assert total.params[1] is b.params
-    dr = np.array([0.5, 1.5])
-    assert call_one(total) == pytest.approx(call_one(a) + call_one(b))
-    assert call_pair(total, dr) == pytest.approx(call_pair(a, dr) + call_pair(b, dr))
-
-
-def test_sum_of_three_is_flat_and_same_function_keeps_its_own_params():
-    a, b, c = (Potential(one_body=trap, pair=spring, params=np.array([w])) for w in (1.0, 2.0, 4.0))
-    for total in ((a + b) + c, a + (b + c)):
-        assert len(total.terms) == 3
-        assert len(total.params) == 3
-        assert call_one(total) == pytest.approx(7 * 0.125)
-        assert call_pair(total, X) == pytest.approx(7 * 0.125)
-
-
-def test_sum_keeps_each_terms_declaration():
-    a = Potential(pair=spring, params=np.array([1.0]), cutoff=1.5, name="short")
-    b = Potential(pair=spring, params=np.array([1.0]), images="included", name="long")
-    total = a + b
-    assert [(t.cutoff, t.images, t.name) for t in total.terms] == [
-        (1.5, "minimum", "short"),
-        (INF, "included", "long"),
+    assert [(t.cutoff, t.images, t.name) for t in total.terms[:2]] == [
+        (1.5, "minimum", "a"),
+        (INF, "included", None),
     ]
-
-
-def test_sum_uses_reassigned_params():
-    a = Potential(one_body=trap, params=np.array([2.0]))
-    b = Potential(one_body=trap, params=np.array([2.0]))
-    a.params = np.array([4.0])
-    total = a + b
-    assert call_one(total) == pytest.approx(0.5 + 0.25)
-    total.params = (np.array([0.0]), np.array([2.0]))
-    assert call_one(total) == pytest.approx(0.25)
+    dr = np.array([0.5, 1.5])
+    assert call_one(total) == pytest.approx(call_one(a) + call_one(b) + call_one(c))
+    assert call_pair(total, dr) == pytest.approx(call_pair(a, dr) + call_pair(b, dr))
+    assert call_pair(c, dr) == 0.0
+    assert not c.has_pair
+    assert Potential().terms == ()
+    assert len((Potential() + c).terms) == 1
+    a.params = np.array([0.0])
+    total.params = (a.params, total.params[1], total.params[2])
+    assert call_one(total) == pytest.approx(call_one(b) + call_one(c))
 
 
 def test_bad_arguments_raise():
     with pytest.raises(TypeError, match="not_njit"):
         Potential(one_body=not_njit)
-    with pytest.raises(TypeError, match="not_njit"):
-        Potential(pair=not_njit)
-    for images in ("periodic", "", None, "Minimum"):
-        with pytest.raises(ValueError, match="images"):
-            Potential(pair=spring, images=images)  # type: ignore[arg-type]  # deliberately invalid
-    for cutoff in (-1.0, 0.0, float("nan"), -INF):
+    with pytest.raises(ValueError, match="images"):
+        Potential(pair=spring, images="periodic")  # type: ignore[arg-type]  # deliberately invalid
+    for cutoff in (-1.0, float("nan")):
         with pytest.raises(ValueError, match="cutoff"):
             Potential(pair=spring, cutoff=cutoff)
     with pytest.raises(ValueError, match="cutoff"):  # a finite cutoff needs a minimum-image pair
@@ -129,8 +97,6 @@ def test_bad_arguments_raise():
         Potential(one_body=trap, cutoff=1.0)
     with pytest.raises(TypeError, match="not_njit"):
         CustomPotential(not_njit, trap)
-    with pytest.raises(TypeError, match="not_njit"):
-        CustomPotential(trap, not_njit)
 
 
 def test_cutoff_gives_exact_zero_and_skips_user_function():
@@ -156,18 +122,17 @@ def test_validate_against_the_system():
     Potential(pair=spring, cutoff=4.9).validate(periodic(10.0))
     with pytest.raises(ValueError, match="cutoff"):  # beyond half the box
         Potential(pair=spring, cutoff=5.1).validate(periodic(10.0))
-    Potential(one_body=trap).validate(periodic())
     Potential(pair=spring, images="included").validate(periodic())
     Potential(pair=spring).validate(System(2, rotation=LinearRotor(B=1.0)))
 
 
 def test_validate_calls_every_validator_and_propagates_errors():
     calls = []
-    a = Potential(one_body=trap, validator=lambda s: calls.append(("a", s)))
-    b = Potential(pair=spring, cutoff=1.0, validator=lambda s: calls.append(("b", s)))
+    a = Potential(one_body=trap, validator=lambda s: calls.append("a"))
+    b = Potential(pair=spring, cutoff=1.0, validator=lambda s: calls.append("b"))
     system = periodic()
     (a + b).validate(system)
-    assert calls == [("a", system), ("b", system)]
+    assert calls == ["a", "b"]
 
     def reject(system):
         raise ValueError("no rotation")

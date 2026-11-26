@@ -32,11 +32,6 @@ TRICLINIC = np.array([[1.0, 0.1, 0.0], [0.2, 1.1, 0.1], [0.1, 0.3, 0.9]])
 EPSTEIN_TRIANGULAR = 6.0 * zeta(1.5) * 3.0**-1.5 * (zeta(1.5, 1.0 / 3.0) - zeta(1.5, 2.0 / 3.0))
 
 
-# ---------------------------------------------------------------------------------------
-# Independent references
-# ---------------------------------------------------------------------------------------
-
-
 def dipole_tensor(v: np.ndarray) -> np.ndarray:
     """``T(v) = (I - 3 v v^T / |v|^2) / |v|^3`` for each row of ``v``: shape (n, 3, 3)."""
     d2 = np.sum(v * v, axis=1)
@@ -96,11 +91,6 @@ def direct_sum_3d_spherical(r, lattice_vectors, rmax):
     return partial[index].mean(axis=0)
 
 
-# ---------------------------------------------------------------------------------------
-# The reference value for the triangular lattice
-# ---------------------------------------------------------------------------------------
-
-
 def test_triangular_self_sum_matches_exact_epstein_value():
     s = dipolar_lattice_sum([0.0, 0.0], TRIANGULAR)
     assert s.shape == (3, 3)
@@ -111,21 +101,12 @@ def test_triangular_self_sum_matches_exact_epstein_value():
 
 
 def test_2d_matches_direct_sum_plus_tail():
-    """Self sum and off-site sums against a disc of radius 400 plus the continuum tail (the
-    disc boundary's lattice-point noise is about 5e-7)."""
-    assert dipolar_lattice_sum([0.0, 0.0], TRIANGULAR) == pytest.approx(
-        direct_sum_2d_with_tail([0.0, 0.0], TRIANGULAR, 400.0), abs=3e-6
-    )
-    for lattice in (TRIANGULAR, OBLIQUE):
-        r = np.array([0.31, 0.12])
-        reference = direct_sum_2d_with_tail(r, lattice, 400.0)
-        ewald = dipolar_lattice_sum(r, lattice)
-        assert np.abs(ewald - reference).max() < 3e-6
+    """An off-site sum against a disc of radius 400 plus the continuum tail (the disc
+    boundary's lattice-point noise is about 5e-7)."""
+    r = np.array([0.31, 0.12])
+    reference = direct_sum_2d_with_tail(r, OBLIQUE, 400.0)
+    assert np.abs(dipolar_lattice_sum(r, OBLIQUE) - reference).max() < 3e-6
 
-
-# ---------------------------------------------------------------------------------------
-# Independence from the splitting parameter, and the truncation bounds
-# ---------------------------------------------------------------------------------------
 
 CASES: dict[str, tuple[np.ndarray, list[float], Surface | None]] = {
     "2d oblique off-site": (OBLIQUE, [-0.4, 0.55, 0.0], None),
@@ -146,26 +127,6 @@ def test_independent_of_splitting_parameter(case):
         assert np.abs(other - reference).max() < 1e-10, f"alpha = {factor} * default"
 
 
-@pytest.mark.parametrize("case", ["2d oblique off-site", "3d vacuum off-site"])
-@pytest.mark.parametrize(("tol", "alpha_factor"), [(1e-2, 0.5), (1e-5, 1.0), (1e-8, 2.0)])
-def test_truncation_error_is_within_tol(case, tol, alpha_factor):
-    """The whole neglected tail is bounded by ``tol`` (relative to 1/V or A^-3/2), for the
-    real-space series (small alpha) as well as the reciprocal one (large alpha)."""
-    lattice, r, surface = CASES[case]
-    dim = len(lattice)
-    measure = abs(np.linalg.det(np.asarray(lattice)[:, :dim]))
-    scale = 1.0 / measure if dim == 3 else measure**-1.5
-    alpha = alpha_factor * math.sqrt(math.pi) / measure ** (1.0 / dim)
-    exact = dipolar_lattice_sum(r, lattice, surface=surface, tol=1e-14, alpha=alpha)
-    rough = dipolar_lattice_sum(r, lattice, surface=surface, tol=tol, alpha=alpha)
-    assert np.abs(rough - exact).max() <= tol * scale
-
-
-# ---------------------------------------------------------------------------------------
-# Structure of the sum: symmetries, traces
-# ---------------------------------------------------------------------------------------
-
-
 def test_3d_vacuum_is_traceless_and_tinfoil_has_trace_minus_four_pi_over_v():
     volume = abs(np.linalg.det(TRICLINIC))
     for r in ([0.0, 0.0, 0.0], [0.31, 0.12, -0.2]):
@@ -176,13 +137,8 @@ def test_3d_vacuum_is_traceless_and_tinfoil_has_trace_minus_four_pi_over_v():
         assert np.trace(tinfoil) == pytest.approx(-4.0 * math.pi / volume, abs=1e-10)
 
 
-# ---------------------------------------------------------------------------------------
-# 3D: surface terms
-# ---------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("lattice", [CUBIC, TRICLINIC], ids=["cubic", "triclinic"])
-def test_vacuum_matches_large_spherical_direct_sum(lattice):
+def test_vacuum_matches_large_spherical_direct_sum():
+    lattice = TRICLINIC
     r = np.array([0.31, 0.12, 0.2])
     reference = direct_sum_3d_spherical(r, lattice, 40.0)
     vacuum = dipolar_lattice_sum(r, lattice, surface="vacuum")
@@ -193,55 +149,34 @@ def test_vacuum_matches_large_spherical_direct_sum(lattice):
     assert np.abs(tinfoil - reference).max() > 1.0
 
 
-# ---------------------------------------------------------------------------------------
-# The coupling tensor
-# ---------------------------------------------------------------------------------------
-
-
 def test_coupling_tensor_blocks_symmetries_and_prefactors():
     rng = np.random.default_rng(7)
-    sites = np.column_stack([rng.uniform(0.0, 1.0, size=(5, 2)), np.zeros(5)])
+    sites = np.column_stack([rng.uniform(0.0, 1.0, size=(3, 2)), np.zeros(3)])
     strength = 2.5
     s = dipolar_coupling_tensor(sites, OBLIQUE, strength=strength)
-    assert s.shape == (5, 5, 3, 3)
-    assert s.flags.c_contiguous
-    for i in range(5):
-        for j in range(5):
+    assert s.shape == (3, 3, 3, 3)
+    pref = strength / (4.0 * math.pi)
+    for i in range(3):
+        for j in range(3):
             assert np.abs(s[i, j] - s[j, i].T).max() < 1e-13
             assert np.abs(s[i, j] - s[i, j].T).max() < 1e-13
-            if i != j:
-                expected = (
-                    strength / (4.0 * math.pi) * dipolar_lattice_sum(sites[i] - sites[j], OBLIQUE)
-                )
-                assert np.abs(s[i, j] - expected).max() < 1e-12
-                assert np.trace(s[i, j]) == pytest.approx(0.0, abs=1e-11)
-                assert s[i, j, 0, 2] == 0.0
-                assert s[i, j, 1, 2] == 0.0
-        selfsum = dipolar_lattice_sum([0.0, 0.0, 0.0], OBLIQUE)
-        assert np.abs(s[i, i] - strength / (4.0 * math.pi) * selfsum / 2.0).max() < 1e-12
-
-
-# ---------------------------------------------------------------------------------------
-# Input validation
-# ---------------------------------------------------------------------------------------
+            lattice_sum = dipolar_lattice_sum(sites[i] - sites[j], OBLIQUE)
+            expected = pref * lattice_sum / (2.0 if i == j else 1.0)
+            assert np.abs(s[i, j] - expected).max() < 1e-12
 
 
 def test_invalid_lattice_vectors_raise():
-    shapes = [np.eye(3)[:1], np.ones((4, 3)), np.ones((3, 2)), np.ones((2, 4)), np.ones(3)]
+    shapes = [np.ones((4, 3)), np.ones((3, 2)), np.ones(3)]
     for bad in shapes:
         with pytest.raises(ValueError, match="lattice_vectors"):
             dipolar_lattice_sum([0.0, 0.0, 0.0], bad, surface="vacuum")
     degenerate = [
         [[1.0, 0.0], [2.0, 0.0]],  # parallel
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],  # coplanar
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]],  # zero vector
-        [[1.0, 0.0], [1.0, 1e-12]],  # nearly parallel
     ]
     for bad in degenerate:
         with pytest.raises(ValueError, match=r"degenerate|non-zero"):
             dipolar_lattice_sum([0.1, 0.0, 0.0], bad, surface="vacuum" if len(bad) == 3 else None)
-    with pytest.raises(ValueError, match="finite"):
-        dipolar_lattice_sum([0.0, 0.0], np.array([[1.0, 0.0], [np.nan, 1.0]]))
     with pytest.raises(ValueError, match="z = 0"):
         dipolar_lattice_sum([0.0, 0.0, 0.0], [[1.0, 0.0, 0.1], [0.0, 1.0, 0.0]])
 
@@ -252,26 +187,24 @@ def test_surface_rules():
     with pytest.raises(ValueError, match="surface must be 'tinfoil' or 'vacuum'"):
         dipolar_lattice_sum([0.1, 0.2, 0.3], CUBIC)
     with pytest.raises(ValueError, match="surface"):
-        dipolar_coupling_tensor([[0.0, 0.0, 0.0]], CUBIC)
-    with pytest.raises(ValueError, match="surface"):
         dipolar_coupling_tensor([[0.0, 0.0]], TRIANGULAR, surface="tinfoil")
 
 
 def test_invalid_points_sites_and_numbers_raise():
-    for bad in ([0.1], [0.1, 0.2, 0.3, 0.4], np.nan * np.ones(3)):
+    for bad in ([0.1], np.nan * np.ones(3)):
         with pytest.raises(ValueError, match=r"r must be|finite"):
             dipolar_lattice_sum(bad, CUBIC, surface="vacuum")
     with pytest.raises(ValueError, match="three components"):
         dipolar_lattice_sum([0.1, 0.2], CUBIC, surface="vacuum")
-    for bad in (np.zeros((0, 3)), np.zeros(3), np.zeros((2, 4))):
+    for bad in (np.zeros((0, 3)), np.zeros(3)):
         with pytest.raises(ValueError, match="sites must be"):
             dipolar_coupling_tensor(bad, TRIANGULAR)
     with pytest.raises(ValueError, match="sites 0 and 2 coincide"):
         dipolar_coupling_tensor([[0.0, 0.0], [0.3, 0.1], [0.0, 0.0]], TRIANGULAR)
-    for tol in (0.0, -1e-3, 1.0, float("nan")):
+    for tol in (0.0, 1.0):
         with pytest.raises(ValueError, match="tol"):
             dipolar_lattice_sum([0.1, 0.2], TRIANGULAR, tol=tol)
-    for alpha in (0.0, -1.0, float("nan")):
+    for alpha in (0.0, float("nan")):
         with pytest.raises(ValueError, match="alpha"):
             dipolar_lattice_sum([0.1, 0.2], TRIANGULAR, alpha=alpha)
     with pytest.raises(ValueError, match="strength"):

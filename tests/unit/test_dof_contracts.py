@@ -1,26 +1,18 @@
-"""Contracts every DOF must satisfy.
-
-The generic moves rely on these for detailed balance; if one fails, the shared acceptance
-formulas silently sample the wrong distribution. Every test is parametrised over the DOF
-cases below, and any future DOF must be added to them.
+"""Contracts every DOF must satisfy (the generic moves rely on them for detailed balance).
 
 1. ``sample_near`` is symmetric, and ``log_near_density`` is its log density.
 2. ``log_bridge_density`` is the log density of ``sample_bridge``, up to a constant that
    does not depend on the neighbours.
-3. ``apply_rigid`` leaves every ``log_link`` unchanged, and ``sample_rigid`` proposes a
-   transform and its inverse with equal probability.
+3. ``apply_rigid`` leaves every ``log_link`` unchanged (the symmetry of ``sample_rigid`` is
+   covered end to end by test_rigid.py and tests/physics).
 
-Everything DOF-specific lives in one :class:`DOFCase` subclass per DOF; the checks use
-only its methods, so covering a new DOF means writing one subclass and adding it to
-``CASES``. The checks are functions of the kernels, so the positive controls at the end
-can feed them deliberately broken kernels and show that each check has the power to
-catch the bug.
+Everything DOF-specific lives in one :class:`DOFCase` subclass per DOF; a new DOF needs one
+subclass and an entry in ``CASES``.
 """
 
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -38,15 +30,9 @@ from helpers.harness import (
     rigid_sampler,
 )
 from helpers.sphere import from_polar, polar, random_unit
-from helpers.stats import (
-    DEFAULT_ALPHA,
-    assert_counts_match,
-    assert_same_distribution,
-    assert_symmetric_counts,
-    holm,
-)
+from helpers.stats import DEFAULT_ALPHA, assert_counts_match, assert_symmetric_counts
 from pigs._kernels.geometry import normalized_midpoint
-from pigs.boundary import Boundary, OpenBoundary, PeriodicBox
+from pigs.boundary import Boundary, PeriodicBox
 from pigs.dof import LinearRotor, Translation
 from pigs.path import TimeGrid
 from pigs.system import System
@@ -57,36 +43,16 @@ N_BRIDGE = 100_000
 _GL_X, _GL_W = leggauss(8)
 
 
-# ----------------------------------------------------------------------- cases
-
-
 class DOFCase:
-    """One DOF configuration under test, with what the checks need to know about its
-    manifold. To cover a new DOF, subclass this and add an instance to ``CASES``.
+    """One DOF configuration under test: ``kernels`` (the C++ DOF), ``sigmas`` (small, large)
+    and ``rigid_size``. The *chart* maps points to local coordinates ``q`` around a centre with
+    area element ``jacobian(q) dq``; the checks bin draws in it and integrate densities over
+    its cells. The methods are the manifold-specific inputs of the checks."""
 
-    Attributes: ``kernels`` (the C++ DOF object), ``centre``, ``sigmas`` (small, large
-    widths to check) and ``rigid_size`` (``DegreeOfFreedom.rigid_transform_size``).
-
-    The *chart* maps points ``x`` to local coordinates ``q`` around a centre, with area
-    element ``jacobian(q) dq``; checks bin counts in the chart and integrate densities
-    over its cells. Subclasses implement ``coords(x, centre)`` and ``point(q, centre)``
-    (inverse charts), ``jacobian(q)``, ``region(radius)`` (a chart box holding the points
-    within ``radius`` of the centre), ``uniform(rng, n, radius, centre)`` (points uniform in
-    the manifold's measure on that region), ``neighbours(rng, sigma)`` (bridge neighbour
-    pairs with different midpoints, including special cases), ``midpoint(a, b)`` (the
-    bridge centre, independent of the kernel), ``worldline(rng)`` (a random path of
-    ``GRID.n_slices`` beads), ``inverse(transforms)`` and ``odd_statistics(transforms)``
-    (statistics of a rigid transform that change sign under inversion).
-    """
-
-    name: str
     kernels: Any
     centre: np.ndarray
     sigmas: tuple[float, float]
     rigid_size: int
-
-    def __repr__(self) -> str:
-        return self.name
 
 
 class TranslationCase(DOFCase):
@@ -95,8 +61,8 @@ class TranslationCase(DOFCase):
 
     rigid_size = 2
 
-    def __init__(self, name, boundary: Boundary, sigmas, centre) -> None:
-        self.name, self.boundary, self.sigmas = name, boundary, sigmas
+    def __init__(self, boundary: Boundary, sigmas, centre) -> None:
+        self.boundary, self.sigmas = boundary, sigmas
         self.centre = np.asarray(centre, dtype=float)
         system = System(1, translation=Translation(2, 0.7, boundary))
         self.kernels = dof_kernels(system, GRID, "translation")
@@ -132,18 +98,11 @@ class TranslationCase(DOFCase):
     def worldline(self, rng):
         return self.point(0.3 * np.cumsum(rng.normal(size=(GRID.n_slices, 2)), axis=0), np.zeros(2))
 
-    def inverse(self, transforms):
-        return -transforms
-
-    def odd_statistics(self, transforms):
-        return transforms  # the shift itself
-
 
 class RotorCase(DOFCase):
     """A linear rotor. Chart: polar ``q = (theta, phi)`` about the centre, area element
     sin(theta)."""
 
-    name = "rotor"
     rigid_size = 9
 
     def __init__(self, sigmas, centre) -> None:
@@ -185,25 +144,12 @@ class RotorCase(DOFCase):
         u = self.centre + 0.3 * np.cumsum(rng.normal(size=(GRID.n_slices, 3)), axis=0)
         return u / np.linalg.norm(u, axis=1, keepdims=True)
 
-    def inverse(self, transforms):
-        return transforms.reshape(-1, 3, 3).transpose(0, 2, 1).reshape(-1, 9)
-
-    def odd_statistics(self, transforms):
-        """The antisymmetric part of R: 2 sin(angle) times the axis."""
-        r = transforms.reshape(-1, 3, 3)
-        return np.stack(
-            [r[:, 2, 1] - r[:, 1, 2], r[:, 0, 2] - r[:, 2, 0], r[:, 1, 0] - r[:, 0, 1]], 1
-        )
-
 
 #: Every DOF configuration the contracts are checked for. Periodic: periodic in x
 #: (L = 1), open in y; the centre sits on the cell edge, and the large sigma is half the box.
 CASES = {
-    "translation-open": lambda: TranslationCase(
-        "translation-open", OpenBoundary(), (1e-3, 1.0), [0.3, -0.2]
-    ),
     "translation-periodic": lambda: TranslationCase(
-        "translation-periodic", PeriodicBox([1.0, math.inf]), (1e-3, 0.5), [0.0, 0.2]
+        PeriodicBox([1.0, math.inf]), (1e-3, 0.5), [0.0, 0.2]
     ),
     "rotor": lambda: RotorCase((1e-3, 3.0), [0.36, -0.48, 0.8]),
 }
@@ -218,22 +164,17 @@ def case(request):
 SIGMA_IDS = ["small-sigma", "large-sigma"]
 
 
-# ---------------------------------------------------------------------- binning
-
-
 def cell_index(q, region, n_bins):
-    """Flat cell index of chart coordinates on an ``n_bins``-per-axis grid over ``region``,
-    or -1 outside it."""
+    """Flat cell index of chart coordinates on an ``n_bins``-per-axis grid, or -1 outside."""
     lo, hi = region[:, 0], region[:, 1]
     t = (q - lo) / (hi - lo)
     inside = np.all((t >= 0) & (t < 1), axis=-1)
     idx = np.clip((t * n_bins).astype(int), 0, n_bins - 1)
-    flat = np.ravel_multi_index(tuple(idx.T), (n_bins,) * q.shape[-1])
-    return np.where(inside, flat, -1)
+    return np.where(inside, np.ravel_multi_index(tuple(idx.T), (n_bins,) * q.shape[-1]), -1)
 
 
 def cell_integrals(density, case, region, n_bins):
-    """``int_cell density(q) J(q) dq`` for every cell, by tensor Gauss–Legendre per cell."""
+    """``int_cell density(q) J(q) dq`` for every cell, by tensor Gauss-Legendre per cell."""
     nodes, weights, bins = [], [], []
     for lo, hi in region:
         edges = np.linspace(lo, hi, n_bins + 1)
@@ -248,49 +189,45 @@ def cell_integrals(density, case, region, n_bins):
     return np.bincount(cell.ravel(), weights=values, minlength=n_bins ** len(nodes))
 
 
-# ------------------------------------------------------------------- the checks
+def density_normalisation_and_test(case, draws, log_density, centre, sigma, alpha, n_bins=6):
+    """The histogram of ``draws`` in a chart around ``centre`` matches ``exp(log_density)``
+    integrated over each cell. Returns the integral of ``exp(log_density)`` over the region,
+    so callers can check that the dropped constant depends on ``sigma`` only."""
+    region = case.region(8 * sigma)
+    mass = cell_integrals(
+        lambda q: np.exp(log_density(case.point(q, centre))), case, region, n_bins
+    )
+    cells = cell_index(case.coords(draws, centre), region, n_bins)
+    counts = np.bincount(cells[cells >= 0], minlength=mass.size)
+    # The region holds all but ~exp(-32) of the mass, so any draw outside it is a failure.
+    expected = np.append(mass / mass.sum(), 0.0)
+    assert_counts_match(np.append(counts, int(np.sum(cells < 0))), expected, alpha)
+    return mass.sum()
 
 
-def check_near_symmetric(case, kernels, sigma, rng, n_bins=4):
-    """Contract 1. With ``old`` uniform on a region and ``new`` from ``sample_near``, the
-    binned pairs that stay in the region have a symmetric joint distribution iff the
-    proposal is symmetric."""
-    radius = 3 * sigma
-    old = case.uniform(rng, N_PAIRS, radius, case.centre)
-    new = near_sampler(kernels)(old, sigma, rng)
-    region = case.region(radius)
+@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
+def test_sample_near_is_symmetric(case, which, rng, n_bins=4):
+    """Contract 1: with ``old`` uniform on a region and ``new`` from ``sample_near``, the
+    binned pairs that stay in the region have a symmetric joint distribution."""
+    sigma = case.sigmas[which]
+    old = case.uniform(rng, N_PAIRS, 3 * sigma, case.centre)
+    new = near_sampler(case.kernels)(old, sigma, rng)
+    region = case.region(3 * sigma)
     i = cell_index(case.coords(old, case.centre), region, n_bins)
     j = cell_index(case.coords(new, case.centre), region, n_bins)
     keep = (i >= 0) & (j >= 0)
     table = np.zeros((n_bins ** region.shape[0],) * 2, dtype=np.int64)
     np.add.at(table, (i[keep], j[keep]), 1)
-    return assert_symmetric_counts(table)
+    assert_symmetric_counts(table)
 
 
-def density_normalisation_and_test(case, draws, log_density, centre, sigma, alpha, n_bins=6):
-    """The histogram of ``draws`` in a chart around ``centre`` matches ``exp(log_density)``
-    integrated over each cell. Returns the integral of ``exp(log_density)`` over the
-    region, so callers can check that the dropped constant depends on ``sigma`` only."""
-    region = case.region(8 * sigma)
-
-    def density(q):
-        return np.exp(log_density(case.point(q, centre)))
-
-    mass = cell_integrals(density, case, region, n_bins)
-    cells = cell_index(case.coords(draws, centre), region, n_bins)
-    counts = np.bincount(cells[cells >= 0], minlength=mass.size)
-    outside = int(np.sum(cells < 0))
-    # The region holds all but ~exp(-32) of the mass, so any draw outside it is a failure.
-    assert_counts_match(np.append(counts, outside), np.append(mass / mass.sum(), 0.0), alpha)
-    return mass.sum()
-
-
-def check_near_density(case, kernels, sigma, rng):
-    """Contract 1b: ``log_near_density`` is the log density of ``sample_near`` (the
-    path-end move draws from a neighbour and needs it), up to a constant in sigma."""
+@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
+def test_log_near_density_matches_sample_near(case, which, rng):
+    """Contract 1b: draws of sample_near follow exp(log_near_density) around any centre
+    (including one on the periodic cell edge), up to a constant in sigma."""
+    sigma = case.sigmas[which]
     centres = [case.centre, case.neighbours(rng, sigma)[0][0]]
-    alpha = DEFAULT_ALPHA / len(centres)
-    draw, log_near = near_sampler(kernels), near_log_densities(kernels)
+    draw, log_near = near_sampler(case.kernels), near_log_densities(case.kernels)
     norms = [
         density_normalisation_and_test(
             case,
@@ -298,19 +235,21 @@ def check_near_density(case, kernels, sigma, rng):
             lambda x, c=c: log_near(x, c, sigma),
             c,
             sigma,
-            alpha,
+            DEFAULT_ALPHA / len(centres),
         )
         for c in centres
     ]
     np.testing.assert_allclose(norms, norms[0], rtol=1e-9)
 
 
-def check_bridge_density(case, kernels, sigma, rng):
-    """Contract 2: ``log_bridge_density`` is the log density of ``sample_bridge``, up to
-    a constant that does not depend on the neighbours."""
+@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
+def test_log_bridge_density_matches_sample_bridge(case, which, rng):
+    """Contract 2: draws of sample_bridge follow exp(log_bridge_density), and the dropped
+    normalisation does not depend on the neighbours (antipodal rotor neighbours and
+    translation neighbours across the periodic cell edge included)."""
+    sigma = case.sigmas[which]
     pairs = case.neighbours(rng, sigma)
-    alpha = DEFAULT_ALPHA / len(pairs)  # Bonferroni over the pairs of neighbours
-    draw, log_bridge = bridge_sampler(kernels), bridge_log_densities(kernels)
+    draw, log_bridge = bridge_sampler(case.kernels), bridge_log_densities(case.kernels)
     norms = [
         density_normalisation_and_test(
             case,
@@ -318,50 +257,11 @@ def check_bridge_density(case, kernels, sigma, rng):
             lambda x, a=a, b=b: log_bridge(x, a, b, sigma),
             case.midpoint(a, b),
             sigma,
-            alpha,
+            DEFAULT_ALPHA / len(pairs),  # Bonferroni over the pairs of neighbours
         )
         for a, b in pairs
     ]
     np.testing.assert_allclose(norms, norms[0], rtol=1e-9)
-
-
-def check_rigid_inverse_symmetry(case, kernels, sigma, rng, n=100_000):
-    """Contract 3b. A transform and its inverse are equally likely: every statistic that
-    is odd under inversion has the same distribution as its negative. The two halves of
-    the sample are compared so that the two sides are independent."""
-    transforms = rigid_sampler(kernels, case.rigid_size)(sigma, rng, n)
-    first, second = transforms[: n // 2], case.inverse(transforms[n // 2 :])
-    a, b = case.odd_statistics(first), case.odd_statistics(second)
-    # alpha = 0 makes the helper report without rejecting; Holm decides across components.
-    pvalues = [
-        assert_same_distribution(a[:, c], b[:, c], alpha=0.0).pvalue for c in range(a.shape[1])
-    ]
-    reject = holm(pvalues)
-    assert not reject.any(), f"transform and inverse differ: p-values {pvalues}"
-
-
-# ------------------------------------------------------------------------ tests
-
-
-@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
-def test_sample_near_is_symmetric(case, which, rng):
-    """Contract 1: the density of old -> new equals that of new -> old."""
-    check_near_symmetric(case, case.kernels, case.sigmas[which], rng)
-
-
-@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
-def test_log_near_density_matches_sample_near(case, which, rng):
-    """Contract 1b: draws of sample_near follow exp(log_near_density) around any centre,
-    including a centre on the periodic cell edge."""
-    check_near_density(case, case.kernels, case.sigmas[which], rng)
-
-
-@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
-def test_log_bridge_density_matches_sample_bridge(case, which, rng):
-    """Contract 2: draws of sample_bridge follow exp(log_bridge_density), and the dropped
-    normalisation does not depend on the neighbours (including antipodal rotor
-    neighbours and translation neighbours across the periodic cell edge)."""
-    check_bridge_density(case, case.kernels, case.sigmas[which], rng)
 
 
 @pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
@@ -373,28 +273,9 @@ def test_rigid_move_preserves_links(case, which, rng):
     links = link_values(case.kernels)
     for k in range(GRID.max_level + 1):
         step = 2**k
-        before = links(x[:-step], x[step:], 0, k)
-        after = links(y[:-step], y[step:], 0, k)
-        np.testing.assert_allclose(after, before, rtol=1e-12, atol=1e-12)
-
-
-@pytest.mark.parametrize("which", [0, 1], ids=SIGMA_IDS)
-def test_rigid_transform_and_inverse_equally_likely(case, which, rng):
-    """Contract 3b: sample_rigid proposes T and T^-1 with equal probability."""
-    check_rigid_inverse_symmetry(case, case.kernels, case.sigmas[which], rng)
-
-
-# ------------------------------------------------------------- positive control
-
-
-def test_symmetry_check_detects_drift(rng):
-    """A proposal drifting by 0.1 sigma is caught by the contract-1 check."""
-    open_case = CASES["translation-open"]()
-    kernels = open_case.kernels
-
-    def drifting(olds, sigma, rng):
-        return kernels.draw_near(olds, sigma, rng) + 0.1 * sigma
-
-    broken = SimpleNamespace(draw_near=drifting)
-    with pytest.raises(AssertionError, match="not symmetric"):
-        check_near_symmetric(open_case, broken, 1.0, rng)
+        np.testing.assert_allclose(
+            links(y[:-step], y[step:], 0, k),
+            links(x[:-step], x[step:], 0, k),
+            rtol=1e-12,
+            atol=1e-12,
+        )

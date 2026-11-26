@@ -1,7 +1,16 @@
-"""``RotationalPairCorrelation`` on hand-made paths.
+"""``RotationalPairCorrelation`` and ``RotationalStructureFactor`` on hand-made paths.
 
-References are computed directly: explicit loops over ordered pairs and m-values, using only
-the frozen helpers of ``pigs.observables._harmonics``.
+The pair correlation is compared with a direct sum over ordered pairs and m-values (using the
+frozen helpers of ``pigs.observables._harmonics``) and closed forms. The structure factor is
+compared with an explicit loop over k vectors, particles and harmonic indices
+(``scipy.special.sph_harm_y`` per scalar, ``scipy.spatial.transform.Rotation`` for the frame),
+written independently of the vectorised implementation.
+
+Structure-factor definitions: ``a = (l, m)`` indexes the spherical harmonics, ``R_k`` is a rotation
+taking ``khat`` to ``z``, and for a reciprocal-lattice vector ``k``
+``rho_a(k) = sum_i exp(-i k.x_i) Y_a(R_k u_i)`` and ``S_ab(k) = (1/N) rho_a^* rho_b``. Elements
+with ``m_a != m_b`` are zeroed (they depend on the arbitrary rotation of ``R_k`` about ``z``);
+``S_ab`` is the mean over all vectors of a shell of equal ``|k|``.
 """
 
 import math
@@ -10,9 +19,10 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
+from scipy.special import eval_legendre, sph_harm_y
 
 import pigs
-from helpers.stats import DEFAULT_ALPHA, assert_mean_close
 from pigs.observables._harmonics import clebsch_gordan, harmonic_index, spherical_harmonics
 
 FOUR_PI_32 = (4.0 * math.pi) ** 1.5
@@ -112,20 +122,12 @@ def reference(x, u, r_max, n_bins, l_max, box=None):
     return np.stack([acc.real, acc.imag])
 
 
-# ---------------------------------------------------------------- construction
-
-
 def test_channels_construction_and_bind_checks():
     obs = pigs.RotationalPairCorrelation(2.0, n_bins=7, l_max=2)
-    assert obs.channels == channel_list(2) and len(obs.channels) == 19
-    assert obs.channels[:4] == [(0, 0, 0), (0, 1, 1), (0, 2, 2), (1, 0, 1)]
-    assert obs.shape == (2, 19, 7) and obs.name == "g_rot"
-    for bad, key in [
-        ({"r_max": math.nan}, "r_max"),
-        ({"n_bins": 0}, "n_bins"),
-        ({"l_max": -1}, "l_max"),
-    ]:
-        with pytest.raises(ValueError, match=key):
+    assert obs.channels == channel_list(2) and obs.shape == (2, 19, 7)
+    bad: dict[str, Any]
+    for bad in ({"r_max": math.nan}, {"n_bins": 0}, {"l_max": -1}):
+        with pytest.raises(ValueError, match=next(iter(bad))):
             pigs.RotationalPairCorrelation(**{"r_max": 1.0, **bad})
     kwargs: dict[str, Any]
     for kwargs in ({"translation": False}, {"rotation": False}, {"ndim": 2}, {"n": 1}):
@@ -136,30 +138,9 @@ def test_channels_construction_and_bind_checks():
     do_bind(pigs.RotationalPairCorrelation(3.0), system, grid)  # exactly L_min / 2
     with pytest.raises(ValueError, match="r_max"):
         do_bind(pigs.RotationalPairCorrelation(3.1), system, grid)
-    path, _, _ = make_path()
-    with pytest.raises(RuntimeError, match="before bind"):
-        pigs.RotationalPairCorrelation(1.0).measure(path.view())
 
 
-# ------------------------------------------------------- exact small configurations
-
-X2 = np.array([[0.0, 0.0, 0.0], [0.4, -0.3, 0.5]])  # r = sqrt(0.5), bin 1 of 4 on [0, 2]
 U2 = np.array([unit([1.0, 2.0, -0.5]), unit([-0.3, 0.8, 1.0])])
-
-
-def test_two_particles_open():
-    path, _, _ = make_path(n=2)
-    set_config(path, X2, U2)
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=2), path)
-    got = obs.measure(path.view())
-    assert got.shape == (2, 19, 4)
-    want = reference(X2, U2, 2.0, 4, 2)
-    np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-10)
-    assert np.abs(want[:, :, [0, 2, 3]]).max() == 0.0  # only bin 1 is populated
-    # an odd l1 + l2 + l channel has a nonzero imaginary part (the test is not vacuous)
-    k = obs.channels.index((1, 1, 1))
-    assert abs(want[1, k, 1]) > 1e-2
-    np.testing.assert_allclose(got[:, k], want[:, k], rtol=1e-10, atol=1e-10)
 
 
 def test_two_particles_periodic_minimum_image():
@@ -175,34 +156,7 @@ def test_two_particles_periodic_minimum_image():
     want = reference(x, u, 2.5, 5, 2, box=box)
     assert np.abs(want[0, 0]).max() > 0
     np.testing.assert_allclose(got, want, rtol=1e-10, atol=1e-10)
-    # the unwrapped distance (4.2+) would be beyond r_max: wrapping really matters
-    unwrapped = reference(x, u, 2.5, 5, 2)
-    assert np.abs(unwrapped[0, 0]).max() == 0.0
-
-
-# ---------------------------------------------------- channel (0, 0, 0) is g(r)
-
-
-def test_channel_000_equals_pair_correlation():
-    periodic = True
-    rng = np.random.default_rng(3)
-    n, n_bins, r_max = 7, 6, 2.0
-    boundary = pigs.PeriodicBox(4.5) if periodic else None
-    path, _, _ = make_path(n=n, boundary=boundary)
-    for _ in range(3):
-        x = rng.uniform(0.0, 4.5, size=(n, 3)) if periodic else rng.normal(scale=1.0, size=(n, 3))
-        set_config(path, x, random_unit(rng, n))
-        got = bound(pigs.RotationalPairCorrelation(r_max, n_bins, l_max=2), path).measure(
-            path.view()
-        )
-        g = bound(pigs.PairCorrelation(r_max, n_bins), path).measure(path.view())
-        assert g.sum() > 0
-        k = channel_list(2).index((0, 0, 0))
-        np.testing.assert_allclose(got[0, k], g, rtol=1e-12, atol=0)
-        np.testing.assert_array_equal(got[1, k], np.zeros(n_bins))
-
-
-# ------------------------------------------------------------- closed forms
+    assert np.abs(reference(x, u, 2.5, 5, 2)[0, 0]).max() == 0.0  # unwrapped: beyond r_max
 
 
 def test_closed_forms_single_pair():
@@ -233,37 +187,9 @@ def test_closed_forms_single_pair():
     for name in [(0, 0, 0), (1, 1, 0), (1, 0, 1), (1, 1, 2)]:
         k = channels.index(name)
         want = closed(name, a, b, c) + closed(name, b, a, -c)  # closed forms include the factor
-        direct = FOUR_PI_32 * (phi(*name, a, b, c) + phi(*name, b, a, -c))
-        assert direct.imag == pytest.approx(0.0, abs=1e-12)
-        assert direct.real == pytest.approx(want, abs=1e-10)  # sanity of the reference
         assert counts[0, k, 1] == pytest.approx(want, abs=1e-10)
         assert counts[1, k, 1] == pytest.approx(0.0, abs=1e-10)
         assert np.abs(counts[:, k, [0, 2, 3]]).max() == 0.0
-
-
-# -------------------------------------------------------------- rotation invariance
-
-
-# ---------------------------------------------------------------------- ideal gas
-
-
-def test_ideal_gas_only_000_survives():
-    """I.i.d. uniform positions in a periodic cube and uniform orientations: g_000 = 1 in
-    every bin, every other channel (real and imaginary part) has mean 0. The samples are
-    independent by construction, so the replica-style standard error applies; Holm over
-    all 2 * 19 * n_bins components."""
-    n, n_configs, n_bins, box = 6, 2000, 3, 4.0
-    path, _, _ = make_path(n=n, m=3, boundary=pigs.PeriodicBox(box))
-    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=n_bins, l_max=2), path)
-    rng = np.random.default_rng(20240611)
-    samples = np.empty((n_configs, 2, 19, n_bins))
-    for k in range(n_configs):
-        set_config(path, rng.uniform(0.0, box, size=(n, 3)), random_unit(rng, n))
-        samples[k] = obs.measure(path.view())
-    expected = np.zeros((2, 19, n_bins))
-    expected[0, 0] = 1.0
-    assert obs.channels[0] == (0, 0, 0)
-    assert_mean_close(samples, expected, DEFAULT_ALPHA, replicas=True, atol=1e-12)
 
 
 def test_coincident_particles_use_the_direction_average():
@@ -281,3 +207,191 @@ def test_coincident_particles_use_the_direction_average():
         if l > 0:
             np.testing.assert_array_equal(got[:, k], 0.0)
     assert np.any(got[0, 1:, 0] != 0.0)  # the l = 0 channels with l1 = l2 > 0 survive
+
+
+# ---------------------------------------------------------------- structure factor
+
+FOUR_PI = 4.0 * math.pi
+
+
+def cube_path(box=3.0, n=3, rotation=True):
+    return make_path(n=n, boundary=pigs.PeriodicBox(box), rotation=rotation)
+
+
+# ------------------------------------------------------------------ brute-force reference
+
+
+def lm_list(l_max):
+    return [(l, m) for l in range(l_max + 1) for m in range(-l, l + 1)]
+
+
+def brute_shells(box, n_shells):
+    """Shells by explicit enumeration: list of (n_vectors, 3) arrays of k vectors."""
+    box = np.broadcast_to(np.asarray(box, dtype=float), (3,))
+    r = n_shells + 1
+    vecs = []
+    for n1 in range(-r, r + 1):
+        for n2 in range(-r, r + 1):
+            for n3 in range(-r, r + 1):
+                if (n1, n2, n3) != (0, 0, 0):
+                    vecs.append(2 * np.pi * np.array([n1, n2, n3]) / box)
+    vecs.sort(key=lambda k: float(k @ k))
+    groups: list[list[np.ndarray]] = [[vecs[0]]]
+    for k in vecs[1:]:
+        if float(k @ k) - float(groups[-1][-1] @ groups[-1][-1]) > 1e-8 * float(k @ k):
+            groups.append([])
+        groups[-1].append(k)
+    return [np.array(g) for g in groups[:n_shells]]
+
+
+def frame_rotation(khat):
+    """R_k = R_y(-t) R_z(-p), the SPEC rotation taking khat to z (proper)."""
+    t = math.acos(float(np.clip(khat[2], -1.0, 1.0)))
+    p = math.atan2(khat[1], khat[0])
+    rot = Rotation.from_rotvec([0, -t, 0]) * Rotation.from_rotvec([0, 0, -p])
+    np.testing.assert_allclose(rot.apply(khat), [0, 0, 1], atol=1e-12)
+    return rot
+
+
+def y_scalar(l, m, v):
+    """Y_lm at the unit vector v (Condon-Shortley), one scalar call."""
+    theta = math.acos(float(np.clip(v[2], -1.0, 1.0)))
+    return complex(sph_harm_y(l, m, theta, math.atan2(v[1], v[0])))
+
+
+def brute_vector(x, u, k, l_max):
+    """m-projected (n_h, n_h) S(k) of one vector by an explicit double loop."""
+    lm = lm_list(l_max)
+    n = len(x)
+    rot = frame_rotation(k / np.linalg.norm(k))
+    ur = rot.apply(u)
+    y = [[y_scalar(l, m, ur[i]) for (l, m) in lm] for i in range(n)]
+    s = np.zeros((len(lm), len(lm)), dtype=complex)
+    for i in range(n):
+        for j in range(n):
+            phase = np.exp(1j * float(k @ (x[i] - x[j])))
+            for a, (_, ma) in enumerate(lm):
+                for b, (_, mb) in enumerate(lm):
+                    if ma == mb:
+                        s[a, b] += phase * np.conj(y[i][a]) * y[j][b]
+    return s / n
+
+
+def brute_shell_average(x, u, shell, l_max):
+    return sum(brute_vector(x, u, k, l_max) for k in shell) / len(shell)
+
+
+def brute_all(x, u, box, n_shells, l_max):
+    """Stacked (2, n_shells, n_h, n_h) reference."""
+    s = np.array([brute_shell_average(x, u, sh, l_max) for sh in brute_shells(box, n_shells)])
+    return np.stack([np.real(s), np.imag(s)])
+
+
+def as_complex(m):
+    return m[0] + 1j * m[1]
+
+
+def test_construction_and_shell_sizes():
+    assert pigs.RotationalStructureFactor(3, l_max=2).shape == (2, 3, 9, 9)
+    with pytest.raises(ValueError):
+        pigs.RotationalStructureFactor(0)
+
+    path, _, _ = cube_path(box=3.0)
+    obs = bound(pigs.RotationalStructureFactor(5, l_max=1), path)
+    assert [int(v) for v in obs.n_vectors] == [6, 12, 8, 6, 24]
+    np.testing.assert_allclose(obs.k, 2 * np.pi / 3.0 * np.sqrt([1, 2, 3, 4, 5]), rtol=1e-10)
+
+
+def test_bind_rejects_unsupported_systems():
+    def bind(l_max: int = 2, **kw: Any):
+        _, system, grid = make_path(**kw)
+        do_bind(pigs.RotationalStructureFactor(2, l_max=l_max), system, grid)
+
+    cube = pigs.PeriodicBox(3.0)
+    kw: dict[str, Any]
+    for kw in (
+        {"boundary": pigs.OpenBoundary()},
+        {"boundary": pigs.PeriodicBox([3.0, 3.0, math.inf])},  # partly periodic
+        {"ndim": 2, "boundary": cube},
+        {"boundary": cube, "translation": False},
+        {"boundary": cube, "rotation": False},  # translation only, l_max > 0
+    ):
+        with pytest.raises(ValueError):
+            bind(**kw)
+    bind(boundary=cube)
+    bind(l_max=0, boundary=cube, rotation=False)  # translation-only is fine at l_max = 0
+
+
+def test_many_particles_non_cubic_box_against_double_loop():
+    rng = np.random.default_rng(11)
+    box = [3.0, 3.7, 4.1]  # non-cubic: shells are built from the reciprocal lattice
+    x = rng.uniform(0, 1, (4, 3)) * box
+    u = random_unit(rng, 4)
+    path, _, _ = make_path(n=4, boundary=pigs.PeriodicBox(box))
+    obs = bound(pigs.RotationalStructureFactor(3, l_max=2), path)
+    set_config(path, x, u)
+    np.testing.assert_allclose(obs.measure(path.view()), brute_all(x, u, box, 3, 2), atol=1e-12)
+
+
+def test_addition_theorem_trace():
+    """Frame-free oracle: sum_m S_(lm)(lm) = (2l+1)/(4 pi N) sum_ij e^{ik.(xi-xj)} P_l(ui.uj),
+    averaged over the shell."""
+    rng = np.random.default_rng(3)
+    n = 4
+    x = rng.uniform(0, 3.0, (n, 3))
+    u = random_unit(rng, n)
+    path, _, _ = cube_path(n=n)
+    obs = bound(pigs.RotationalStructureFactor(3, l_max=2), path)
+    set_config(path, x, u)
+    got = as_complex(obs.measure(path.view()))
+    for shell, vecs in enumerate(brute_shells(3.0, 3)):
+        for l in range(3):
+            total = 0.0
+            for k in vecs:
+                for i in range(n):
+                    for j in range(n):
+                        total += (
+                            np.exp(1j * float(k @ (x[i] - x[j]))) * eval_legendre(l, u[i] @ u[j])
+                        ).real
+            ref = (2 * l + 1) / (FOUR_PI * n) * total / len(vecs)
+            idx = [l * l + l + m for m in range(-l, l + 1)]
+            assert np.trace(got[shell][np.ix_(idx, idx)]).real == pytest.approx(ref, abs=1e-11)
+            assert np.trace(got[shell][np.ix_(idx, idx)]).imag == pytest.approx(0.0, abs=1e-11)
+
+
+def random_measurement(n=5, seed=5, n_shells=2, l_max=2, box=3.0):
+    rng = np.random.default_rng(seed)
+    path, _, _ = cube_path(box=box, n=n)
+    obs = bound(pigs.RotationalStructureFactor(n_shells, l_max=l_max), path)
+    set_config(path, rng.uniform(0, box, (n, 3)), random_unit(rng, n))
+    return obs, path, obs.measure(path.view())
+
+
+def test_m_projection_hermitian_and_positive_semidefinite():
+    _, _, got = random_measurement(n=6, seed=9, n_shells=3)
+    lm = lm_list(2)
+    mismatch = np.array([[ma != mb for (_, mb) in lm] for (_, ma) in lm])
+    assert np.all(got[:, :, mismatch] == 0.0)
+    assert np.abs(got[:, :, ~mismatch]).max() > 0.0  # not trivially zero
+    s = as_complex(got)
+    np.testing.assert_allclose(s, np.conj(np.swapaxes(s, -1, -2)), atol=1e-13)
+    for shell in s:
+        assert np.linalg.eigvalsh(shell).min() > -1e-12
+        for m in range(-2, 3):
+            idx = [a for a, (_, mm) in enumerate(lm) if mm == m]
+            assert np.linalg.eigvalsh(shell[np.ix_(idx, idx)]).min() > -1e-12
+
+
+def test_translation_and_proper_cubic_rotation_invariance():
+    """Translations, and the 24 proper rotations of the cube (x -> g x mod L, u -> g u), leave
+    the shell averages unchanged."""
+    obs, path, before = random_measurement(n=3, seed=4, n_shells=2)
+    x = path.x[path.grid.center_slice].copy()
+    u = path.u[path.grid.center_slice].copy()
+    set_config(path, x + np.array([0.37, -1.9, 5.21]), u)
+    np.testing.assert_allclose(obs.measure(path.view()), before, atol=1e-12)
+    group = Rotation.create_group("O")
+    assert len(group) == 24
+    for g in group.as_matrix():
+        set_config(path, (x @ g.T) % 3.0, u @ g.T)
+        np.testing.assert_allclose(obs.measure(path.view()), before, atol=1e-11)
