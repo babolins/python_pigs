@@ -11,7 +11,7 @@ RUN grep -rl yarnpkg /etc/apt/sources.list.d/ 2>/dev/null | xargs -r rm -f \
  && apt-get update && apt-get install -y --no-install-recommends \
       build-essential ninja-build pkg-config \
       clangd clang-format clang-tidy gdb ccache \
-      libopenblas-dev liblapack-dev \
+      libopenblas-dev liblapack-dev cmake \
       iptables ipset bind9-dnsutils curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -40,3 +40,8 @@ USER vscode
 RUN curl -fsSL https://claude.ai/install.sh | bash
 ENV PATH="/home/vscode/.local/bin:${PATH}"
 USER root
+
+# Install xsimd
+RUN curl -fsSL https://github.com/xtensor-stack/xsimd/archive/refs/tags/14.1.0.tar.gz \
+      | tar xz -C /opt
+ENV PIGS_XSIMD_INCLUDE_DIR=/opt/xsimd-14.1.0/include
