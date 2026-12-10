@@ -31,13 +31,15 @@ RUN chmod 755 /usr/local/bin/sandbox-firewall.sh \
  && chmod 0440 /etc/sudoers.d/firewall \
  && ! grep -rqsE 'NOPASSWD:[[:space:]]*ALL' /etc/sudoers /etc/sudoers.d
 
-# Pre-create the Claude config dir so the named volume is owned by vscode
-RUN mkdir -p /home/vscode/.claude && chown vscode:vscode /home/vscode/.claude
+# Pre-create the Claude and Antigravity config dirs so the named volumes are owned by vscode
+RUN mkdir -p /home/vscode/.claude /home/vscode/.gemini \
+ && chown vscode:vscode /home/vscode/.claude /home/vscode/.gemini
 
-# Claude Code via the native installer (no Node needed). Installed at build
-# time, before the firewall exists; to update it, rebuild the container.
+# Claude Code and Antigravity CLI (agy) via their native installers (no Node needed).
+# Installed at build time, before the firewall exists; to update them, rebuild the container.
 USER vscode
-RUN curl -fsSL https://claude.ai/install.sh | bash
+RUN curl -fsSL https://claude.ai/install.sh | bash \
+ && curl -fsSL https://antigravity.google/cli/install.sh | bash
 ENV PATH="/home/vscode/.local/bin:${PATH}"
 USER root
 

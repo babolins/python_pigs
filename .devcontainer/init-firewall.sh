@@ -10,6 +10,21 @@ ALLOWED_DOMAINS=(
   console.anthropic.com
   platform.claude.com
   claude.ai
+  # Google Antigravity: sign-in, OAuth, and profile
+  accounts.google.com
+  oauth2.googleapis.com
+  www.googleapis.com
+  lh3.googleusercontent.com
+  antigravity.google
+  # Google Antigravity: agent and Cloud Code APIs
+  cloudcode-pa.googleapis.com
+  daily-cloudcode-pa.googleapis.com
+  aicode.googleapis.com
+  aiplatform.googleapis.com
+  # Google Antigravity: backend/CLI binary downloads and updates
+  antigravity-cli-auto-updater-974169037036.us-central1.run.app
+  edgedl.me.gvt1.com
+  storage.googleapis.com
   # Python packages
   pypi.org
   files.pythonhosted.org
@@ -25,6 +40,8 @@ ALLOWED_DOMAINS=(
   llvm-vs-code-extensions.gallerycdn.vsassets.io
   ms-vscode.gallerycdn.vsassets.io
   anthropic.gallerycdn.vsassets.io
+  google.gallery.vsassets.io
+  google.gallerycdn.vsassets.io
 )
 
 # Open up first so a re-run can resolve DNS, then clear the filter table.
@@ -80,5 +97,8 @@ if curl -s --max-time 5 -o /dev/null https://example.com; then
 fi
 if ! curl -s --max-time 5 -o /dev/null https://api.anthropic.com; then
   echo "WARN: api.anthropic.com is not reachable; Claude Code won't work" >&2
+fi
+if ! curl -s --max-time 5 -o /dev/null https://antigravity.google; then
+  echo "WARN: antigravity.google is not reachable; Antigravity won't work" >&2
 fi
 echo "Firewall active: outbound HTTPS limited to the allowlist."
