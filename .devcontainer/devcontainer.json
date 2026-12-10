@@ -1,5 +1,5 @@
 // Dev container for porting a Fortran 95 scientific code to Python,
-// with Claude Code running inside a locked-down sandbox.
+// with Claude Code and Google Antigravity running inside a locked-down sandbox.
 {
   "name": "fortran-to-python",
   "build": { "dockerfile": "Dockerfile" },
@@ -23,8 +23,9 @@
     "source=${localWorkspaceFolder}/.git/config,target=${containerWorkspaceFolder}/.git/config,type=bind,readonly",
     "source=${localWorkspaceFolder}/.git/hooks,target=${containerWorkspaceFolder}/.git/hooks,type=bind,readonly",
 
-    // Claude Code login + settings survive rebuilds without touching your real home folder.
-    "source=claude-config-${devcontainerId},target=/home/vscode/.claude,type=volume"
+    // Claude Code and Antigravity login + settings survive rebuilds without touching your real home folder.
+    "source=claude-config-${devcontainerId},target=/home/vscode/.claude,type=volume",
+    "source=gemini-config-${devcontainerId},target=/home/vscode/.gemini,type=volume"
   ],
 
   "containerEnv": {
@@ -54,7 +55,8 @@
         "ms-toolsai.jupyter",
         "llvm-vs-code-extensions.vscode-clangd",
         "ms-vscode.cmake-tools",
-        "anthropic.claude-code"
+        "anthropic.claude-code",
+        "Google.google-antigravity"
       ],
       "settings": {
         "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python",
