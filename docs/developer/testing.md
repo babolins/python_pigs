@@ -3,7 +3,16 @@
 ```bash
 uv run pytest                  # everything
 uv run pytest -m "not slow"    # the fast suite, which is what CI runs on every push
-uv run pytest tests/unit/test_action_extrapolated.py -k extrapolated
+uv run pytest tests/unit/test_action.py -k extrapolated
+```
+
+The standalone C++ kernel unit tests (CTest) live in `cpp/tests/` and run in CI alongside the
+lint/type checks:
+
+```bash
+uv run cmake -B build/cpp-tests -DPIGS_BUILD_CPP_TESTS=ON
+cmake --build build/cpp-tests --target pigs_cpp_tests -j
+ctest --test-dir build/cpp-tests --output-on-failure
 ```
 
 Every change must also pass the other three checks that CI runs; see
@@ -69,9 +78,12 @@ error.
 | Free-rotor correlations: $\langle P_l(u_s\cdot u_{s'})\rangle=e^{-Bl(l+1)\tau|s-s'|}$ | free rotors, any action |
 | Exact diagonalisation in a Legendre ($m=0$) or a spherical-harmonic basis, or on a one-dimensional grid | continuum ground states ($\beta\to\infty$, $\tau\to0$): the dipole in a field, coupled rotors, the quartic oscillator |
 
-The library is validated against these and not against another code. Detailed-balance tests
-check each move on a tiny system against an exact enumeration or a histogram, and contract
-tests run the same checks over every DOF.
+The library is primarily validated against these exact references. Detailed-balance tests
+check each move on a tiny system against an exact distribution, contract tests run the same
+checks over every DOF, and `tests/golden/` cross-checks actions, estimators, and end-to-end
+observables against stored reference data from the legacy Fortran `polarpigs` code (Layer 1
+deterministic snapshots in the fast suite, Layer 3 statistical observables marked `slow`; see
+`tests/golden/README.md`).
 
 ## Keeping the fast suite fast
 
