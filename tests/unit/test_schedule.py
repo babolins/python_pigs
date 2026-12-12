@@ -1,7 +1,7 @@
-"""MoveSchedule: construction, steps_per_sweep rule, validation, stats layout, the default
-schedule, and the sweep on the engine (selection, frozen DOFs, default-schedule distribution)."""
+"""``MoveSchedule``, ``MoveStats``, ``Move`` base class, and default-schedule sampling."""
 
 import functools
+import json
 import math
 from typing import Any, cast
 
@@ -12,7 +12,15 @@ import pigs
 from helpers.harness import schedule_sampler, schedule_setup
 from helpers.reference import GaussianPath
 from helpers.stats import DEFAULT_ALPHA, assert_counts_match, assert_mean_close
-from pigs.moves.base import ACCEPTS, ATTEMPTS, Move, MoveStats, counter_width
+from pigs.moves.base import (
+    ACCEPTS,
+    ATTEMPTS,
+    NEGATIVE_WEIGHTS,
+    STAGES,
+    Move,
+    MoveStats,
+    counter_width,
+)
 from pigs.moves.schedule import MoveSchedule, default_schedule
 from pigs.path import TimeGrid
 
@@ -312,3 +320,69 @@ def test_default_schedule_reproduces_the_gaussian_path():
     assert_counts_match(setup.counts[:, ATTEMPTS], weights / weights.sum())
     assert_mean_close(x, 0.0, DEFAULT_ALPHA / 2, atol=0.0)
     assert_mean_close(x[:, row] * x[:, col], cov[row, col], DEFAULT_ALPHA / 2)
+
+
+# --- MoveStats and Move base class --------------------------------------------------
+
+
+def test_move_stats_view_acceptance_and_json_roundtrip():
+    """MoveStats is a live view over a counter row, reports NaN acceptance at 0 attempts,
+    does not leak extra trailing columns, and survives JSON round-trips past 32-bit ints."""
+    empty = MoveStats("m", n_stages=4)
+    assert empty.attempts == empty.accepts == empty.negative_weights == 0
+    assert math.isnan(empty.acceptance)
+    extra = np.zeros(counter_width(1) + 5, dtype=np.int64)
+    extra[-1] = 123
+    assert MoveStats("m", 1, counts=extra).stage_accepts.tolist() == [0]
+
+    big = 2**40 + 3
+    arr = np.zeros((2, counter_width(2)), dtype=np.int64)
+    stats = MoveStats("bis", 2, counts=arr[1])
+    arr[1, ATTEMPTS], arr[1, ACCEPTS], arr[1, NEGATIVE_WEIGHTS] = big, big - 1, big - 2
+    arr[1, STAGES : STAGES + 2] = [big, big - 3]
+    arr[1, STAGES + 2 : STAGES + 4] = [big - 4, big - 5]
+    assert stats.attempts == big and stats.accepts == big - 1 and stats.negative_weights == big - 2
+    assert stats.acceptance == pytest.approx((big - 1) / big, rel=1e-15)
+    assert stats.stage_attempts.tolist() == [big, big - 3]
+    assert stats.stage_accepts.tolist() == [big - 4, big - 5]
+
+    d = stats.to_dict()
+    assert set(d) == {
+        "name",
+        "attempts",
+        "accepts",
+        "negative_weights",
+        "coarse_dominated",
+        "acceptance",
+        "stage_attempts",
+        "stage_accepts",
+    }
+    back = MoveStats.from_dict(json.loads(json.dumps(d)))
+    assert back.attempts == big and back.accepts == big - 1 and back.negative_weights == big - 2
+    assert back.stage_attempts.tolist() == [big, big - 3]
+    assert back.stage_accepts.tolist() == [big - 4, big - 5]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"n_stages": -1}, "n_stages"),
+        ({"counts": np.zeros(3, dtype=np.int32)}, "int64"),
+        ({"counts": np.zeros((2, 3), dtype=np.int64)}, r"1-D|dimension|shape"),
+        ({"n_stages": 2, "counts": np.zeros(counter_width(2) - 1, dtype=np.int64)}, None),
+        ({"counts": np.zeros(counter_width(0) - 1, dtype=np.int64)}, None),
+    ],
+)
+def test_move_stats_invalid_args_raise(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        MoveStats("m", **kwargs)
+
+
+def test_move_base_names_and_validation():
+    assert FakeMove(name=None, dof="rotation").name == "FakeMove(rotation)"
+    assert FakeMove("mine", dof="rotation", scale=2.5).name == "mine"
+    with pytest.raises(ValueError, match="dof"):
+        FakeMove("bad", dof="spin")
+    for scale in (0.0, -1.0, math.nan, math.inf):
+        with pytest.raises(ValueError, match="scale"):
+            FakeMove("bad", scale=scale)

@@ -6,14 +6,36 @@ import numpy as np
 import pytest
 
 import pigs
-from helpers.harness import move_sampler, move_setup, reset_path
+from helpers.harness import MoveSetup, move_sampler, move_setup, reset_path
 from helpers.reference import EXTRAPOLATED, GaussianPath, TransferMatrix, free_rotor_correlation
-from helpers.shared_setups import BETA, LAM, M_B, ZERO_PATH, K, bisection_setup
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
 from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 
 # One particle in a 1D harmonic trap, primitive action, M = 9 slices, tau = beta / 8 = 0.25.
+BETA = 2.0
+LAM = 0.5
+K = 1.0
 M = 9
+M_B = 17
+ZERO_PATH = (np.zeros((1, 1)), np.zeros((1, 0)))
+
+
+@cache
+def bisection_setup(levels: int):
+    """``(MoveSetup, sampler)`` of ``Bisection("translation", levels)`` on the 1D oscillator."""
+    system = pigs.System(1, translation=pigs.Translation(1, LAM))
+    setup = move_setup(
+        system,
+        pigs.TimeGrid(BETA, M_B),
+        pigs.HarmonicTrap(K),
+        pigs.GaussianTrial(0.5),
+        pigs.PrimitiveAction(),
+        pigs.Bisection("translation", levels=levels),
+        initial=ZERO_PATH,
+    )
+    assert isinstance(setup, MoveSetup)
+    return setup, move_sampler(setup)
+
 
 N_BURN = 2_000
 N_SAMPLES = 100_000  # one sample per sweep (N * M = 9 attempts)
