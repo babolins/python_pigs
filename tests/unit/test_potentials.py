@@ -139,3 +139,42 @@ def test_validate_calls_every_validator_and_propagates_errors():
 
     with pytest.raises(ValueError, match="no rotation"):
         Potential(one_body=trap, validator=reject).validate(system)
+
+
+@njit(nogil=True)
+def inverse_square(dr, ui, uj, i, j, si, sj, params):
+    return params[0] / np.sum(dr * dr)
+
+
+def test_user_pair_division_by_zero_gives_inf_not_exception():
+    """User Numba potentials use NumPy's floating-point error model so 1/r^2 at r = 0 evaluates
+    to +inf rather than raising ZeroDivisionError: overlapping initial positions raise ValueError
+    (non-finite initial energy), and recomputing after overlap yields +inf."""
+    import pigs
+
+    system = System(2, Translation(3, 0.5, OpenBoundary()))
+    potential = Potential(pair=inverse_square, params=np.array([2.0]))
+    with pytest.raises(ValueError, match="finite"):
+        pigs.Simulation(
+            system,
+            potential,
+            pigs.TrialWavefunction(),
+            pigs.TimeGrid(1.0, 3),
+            action=pigs.PrimitiveAction(),
+            initial=(np.zeros((2, 3)), np.zeros((2, 0))),
+            rng=1,
+        )
+    separated = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    sim = pigs.Simulation(
+        system,
+        potential,
+        pigs.TrialWavefunction(),
+        pigs.TimeGrid(1.0, 3),
+        action=pigs.PrimitiveAction(),
+        initial=(separated, np.zeros((2, 0))),
+        rng=1,
+    )
+    assert sim.path.v_slice[0] == pytest.approx(2.0)
+    sim.path.x[0, 1] = 0.0
+    sim.recompute_energies()
+    assert sim.path.v_slice[0] == INF
