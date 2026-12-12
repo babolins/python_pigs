@@ -1,15 +1,12 @@
-"""Coarse-dominated blocks of ``ExtrapolatedAction``.
+"""Coarse-dominated blocks of ``ExtrapolatedAction`` through the public ``Simulation`` API.
 
-A block is coarse-dominated when ``1/45 e^{-tau c} > 64/45 e^{-tau a}``, i.e.
-``y = tau (a - c) > ln 64``: the extrapolation is then invalid there. Accepted proposals that
-leave such a block are counted in ``counts[COARSE_DOMINATED]`` and ``Simulation`` warns when
-their fraction exceeds ``1e-3``. Simulations: 4 particles in 2D, M = 33, steep core
-(sigma/r)^12 with each action, and a smooth Gaussian repulsion.
+The scalar block criterion ``tau * (a - c) > ln 64`` is unit-tested in CTest
+(``cpp/tests/test_action.cpp``). Here we verify that ``Simulation`` counts coarse-dominated
+accepted proposals, warns when their fraction exceeds ``1e-3``, stays quiet for smooth
+potentials and ``PrimitiveAction``, and preserves the counter across ``get_state`` / ``set_state``.
 """
 
 import functools
-import importlib
-import math
 import warnings
 
 import numpy as np
@@ -20,53 +17,6 @@ import pigs
 from helpers.harness import SharedSimulation
 from pigs.action.base import Action
 from pigs.moves.base import COARSE_DOMINATED
-
-LN64 = math.log(64.0)
-
-
-def block_coarse_dominated(v: np.ndarray, i: int, tau: float) -> bool:
-    return importlib.import_module("pigs._core").testing.block_coarse_dominated(v, i, tau)
-
-
-def block(y: float, tau: float, ends: float = 0.0) -> np.ndarray:
-    """Slice energies of one block with ``tau (a - c) = y``: ``V0 = V4 = ends``, the rest
-    ``s`` with ``a - c = 3 (s - ends)``."""
-    s = ends + y / (3.0 * tau)
-    return np.array([ends, s, s, s, ends])
-
-
-@pytest.mark.parametrize("tau", [0.01, 0.5])
-@pytest.mark.parametrize("ends", [0.0, -1.0])
-def test_criterion_at_its_boundary(tau, ends):
-    assert block_coarse_dominated(block(LN64 - 1e-9, tau, ends), 0, tau) is False
-    assert block_coarse_dominated(block(LN64 + 1e-9, tau, ends), 0, tau) is True
-
-
-def test_criterion_uses_the_block_at_offset_i():
-    tau = 0.0625
-    v = np.concatenate([np.zeros(4), block(LN64 + 0.5, tau)[:4], np.zeros(5)])
-    v[8] = 0.0
-    assert [block_coarse_dominated(v, i, tau) for i in (0, 4, 8)] == [False, True, False]
-
-
-def test_criterion_matches_the_defining_comparison():
-    """Random blocks against ``1/45 e^{-tau c} > 64/45 e^{-tau a}`` (NumPy)."""
-    rng = np.random.default_rng(5)
-    tau = 0.2
-    agree = 0
-    for _ in range(500):
-        v = rng.uniform(-3.0, 12.0, 5)
-        a = (v[0] + v[4]) / 2 + v[1] + v[2] + v[3]
-        c = 2 * (v[0] + v[4])
-        if abs(tau * (a - c) - LN64) < 1e-6:
-            continue
-        expected = math.exp(-tau * c) / 45 > 64 / 45 * math.exp(-tau * a)
-        assert block_coarse_dominated(v, 0, tau) is expected
-        agree += 1
-    assert agree > 400
-
-
-# ------------------------------------------------------------------ simulations
 
 N = 4
 BETA = 12.0  # M = 33: tau = 0.375, coarse blocks of 1.5
@@ -122,7 +72,6 @@ def soft() -> SharedSimulation:
 
 
 def run_quietly(sim: pigs.Simulation) -> list[pigs.BlockResult]:
-    """Two production blocks; any ``RuntimeWarning`` is an error."""
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         return list(sim.run(2, SWEEPS))
@@ -136,11 +85,9 @@ def test_stiff_core_counts_coarse_dominated_and_warns():
     assert any("Bisection" in str(w.message) for w in record), f"no warning names a move: {moves}"
     stats = blocks[-1].move_stats
     assert all("coarse_dominated" in s for s in stats.values())
-    total = sum(s["coarse_dominated"] for s in stats.values())
-    assert total > 0
+    assert sum(s["coarse_dominated"] for s in stats.values()) > 0
     for s in stats.values():
         assert 0 <= s["coarse_dominated"] <= s["accepts"]
-    # the counter is the same number everywhere it is reported
     assert sim.move_stats == stats
 
 
@@ -160,7 +107,7 @@ def test_counter_survives_get_state_set_state():
     column = np.asarray(state["counts"])[:, COARSE_DOMINATED]
     assert column.sum() > 0
     stats = sim.move_stats
-    shared.fresh()  # back to the just-built state: counters zero
+    shared.fresh()
     assert all(s["coarse_dominated"] == 0 for s in sim.move_stats.values())
     sim.set_state(state)
     assert np.array_equal(np.asarray(sim.get_state()["counts"])[:, COARSE_DOMINATED], column)

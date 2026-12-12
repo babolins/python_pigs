@@ -1,10 +1,11 @@
 """``RotationalPairCorrelation`` and ``RotationalStructureFactor`` on hand-made paths.
 
-The pair correlation is compared with a direct sum over ordered pairs and m-values (using the
-frozen helpers of ``pigs.observables._harmonics``) and closed forms. The structure factor is
-compared with an explicit loop over k vectors, particles and harmonic indices
-(``scipy.special.sph_harm_y`` per scalar, ``scipy.spatial.transform.Rotation`` for the frame),
-written independently of the vectorised implementation.
+The pair correlation is compared with an independent direct sum over ordered pairs and
+m-values (using ``scipy.special.sph_harm_y`` and Racah's Clebsch-Gordan formula written
+directly in this test) and closed forms. The structure factor is compared with an explicit
+loop over k vectors, particles and harmonic indices (``scipy.special.sph_harm_y`` per scalar,
+``scipy.spatial.transform.Rotation`` for the frame), written independently of the vectorised
+implementation.
 
 Structure-factor definitions: ``a = (l, m)`` indexes the spherical harmonics, ``R_k`` is a rotation
 taking ``khat`` to ``z``, and for a reciprocal-lattice vector ``k``
@@ -23,9 +24,40 @@ from scipy.spatial.transform import Rotation
 from scipy.special import eval_legendre, sph_harm_y
 
 import pigs
-from pigs.observables._harmonics import clebsch_gordan, harmonic_index, spherical_harmonics
 
 FOUR_PI_32 = (4.0 * math.pi) ** 1.5
+
+
+def _ref_cg(l1: int, m1: int, l2: int, m2: int, l: int, m: int) -> float:
+    """Independent Clebsch-Gordan coefficient (Racah's formula, Condon-Shortley phase)."""
+    if m != m1 + m2 or not abs(l1 - l2) <= l <= l1 + l2:
+        return 0.0
+    if abs(m1) > l1 or abs(m2) > l2 or abs(m) > l:
+        return 0.0
+    f = math.factorial
+    pre = (
+        (2 * l + 1)
+        * f(l + l1 - l2)
+        * f(l - l1 + l2)
+        * f(l1 + l2 - l)
+        / f(l1 + l2 + l + 1)
+        * f(l + m)
+        * f(l - m)
+        * f(l1 - m1)
+        * f(l1 + m1)
+        * f(l2 - m2)
+        * f(l2 + m2)
+    )
+    total = 0.0
+    for k in range(l1 + l2 - l + 1):
+        args = (l1 + l2 - l - k, l1 - m1 - k, l2 + m2 - k, l - l2 + m1 + k, l - l1 - m2 + k)
+        if min(args) < 0:
+            continue
+        denom = f(k)
+        for a in args:
+            denom *= f(a)
+        total += ((-1) ** k) / denom
+    return math.sqrt(pre) * total
 
 
 def make_path(n=3, m=5, ndim=3, boundary=None, rotation=True, translation=True):
@@ -77,19 +109,15 @@ def channel_list(l_max):
 
 def phi(l1, l2, l, a, b, c):
     """Direct double sum over m1, m2 (m = m1 + m2 fixed by the Clebsch-Gordan coefficient)."""
-    ya, yb, yc = (spherical_harmonics(max(l1, l2, l), v) for v in (a, b, c))
     total = 0j
     for m1 in range(-l1, l1 + 1):
         for m2 in range(-l2, l2 + 1):
             m = m1 + m2
             if abs(m) > l:
                 continue
-            cg = clebsch_gordan(l1, m1, l2, m2, l, m)
+            cg = _ref_cg(l1, m1, l2, m2, l, m)
             total += (
-                cg
-                * np.conj(ya[harmonic_index(l1, m1)])
-                * np.conj(yb[harmonic_index(l2, m2)])
-                * yc[harmonic_index(l, m)]
+                cg * np.conj(y_scalar(l1, m1, a)) * np.conj(y_scalar(l2, m2, b)) * y_scalar(l, m, c)
             )
     return total
 

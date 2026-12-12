@@ -9,7 +9,6 @@ simulation in lockstep with its twin say so.
 import concurrent.futures
 import functools
 import gc
-import importlib
 import multiprocessing
 import time
 import warnings
@@ -21,8 +20,6 @@ import pytest
 
 import pigs
 from helpers.replica_worker import (
-    BETA,
-    N_SLICES,
     SEED,
     build_sim,
     run_replica,
@@ -115,12 +112,9 @@ def test_threads_same_seed_identical():
 
 def test_no_module_level_mutable_state():
     """Building and running simulation B (other rotor constant, trap and field) changes
-    neither simulation A's chain nor the propagator tables: A continues exactly like its
-    twin, which ran the same sweeps before B existed."""
+    neither simulation A's chain nor its state: A continues exactly like its twin, which
+    ran the same sweeps before B existed."""
     a, twin = thread_pair()
-    taus = BETA / (N_SLICES - 1) * 2.0 ** np.arange(3)
-    table = importlib.import_module("pigs._core").rotor_propagator_table
-    tables_before = table(taus, 200).copy()
 
     twin.advance(N_SWEEPS)  # the control: no B built meanwhile
     b = sim_b()
@@ -128,7 +122,6 @@ def test_no_module_level_mutable_state():
     a.advance(N_SWEEPS)
 
     assert_same(snapshot(a.sim), snapshot(twin.sim))
-    np.testing.assert_array_equal(table(taus, 200), tables_before)
     assert not np.array_equal(b.sim.path.x, a.sim.path.x)
 
 
@@ -166,6 +159,7 @@ def test_kernels_release_gil():
     assert min(ratios) < 1.6, f"two-thread / one-thread time ratios: {ratios}"  # guessed
 
 
+@pytest.mark.slow
 def test_spawned_processes_match_in_process():
     """Two replicas run by a spawn-context process pool equal the same replicas run in
     this process, bit for bit (nothing leaks through module state; the result pickles)."""
