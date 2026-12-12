@@ -210,9 +210,13 @@ def test_tau_rejects_invalid_input():
     bad_nan[4] = np.inf
     for series, kwargs in [
         (np.arange(20.0), {"window_c": 0.0}),
+        (np.arange(20.0), {"window_c": -1.0}),
         (np.array([1.0]), {}),
         (bad_nan, {}),
         (np.float64(1.0), {}),
     ]:
         with pytest.raises(ValueError):
             integrated_autocorrelation_time(series, **kwargs)
+    # Minimum length n = 2 succeeds and matches the brute-force formula.
+    tiny = np.array([1.0, 3.0])
+    np.testing.assert_allclose(integrated_autocorrelation_time(tiny), _tau_brute(tiny, 5.0))

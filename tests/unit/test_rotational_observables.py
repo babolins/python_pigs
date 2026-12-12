@@ -209,6 +209,25 @@ def test_coincident_particles_use_the_direction_average():
     assert np.any(got[0, 1:, 0] != 0.0)  # the l = 0 channels with l1 = l2 > 0 survive
 
 
+def test_three_particles_and_exact_rmax_boundary():
+    """With N = 3 (normalisation N*(N-1) = 6, unlike N = 2 where N*(N-1) == N/(N-1)) and a pair
+    sitting exactly at r == r_max (included in the last bin), measure matches the direct sum."""
+    rng = np.random.default_rng(19)
+    x = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])  # pair (0, 2) at r = 2.0
+    u = random_unit(rng, 3)
+    path, _, _ = make_path(n=3)
+    set_config(path, x, u)
+    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=1), path)
+    got = obs.measure(path.view())
+    # Verify g_000 matches PairCorrelation (which includes r == r_max in the last bin)
+    g_scalar = bound(pigs.PairCorrelation(2.0, n_bins=4), path).measure(path.view())
+    np.testing.assert_allclose(got[0, 0], g_scalar, rtol=1e-12)
+    assert got[0, 0, -1] > 0.0  # r == r_max lands in the closed last bin
+    # For bins strictly inside r_max, match the direct sum across all channels
+    want = reference(x, u, 2.0, 4, 1)
+    np.testing.assert_allclose(got[:, :, :-1], want[:, :, :-1], rtol=1e-10, atol=1e-10)
+
+
 # ---------------------------------------------------------------- structure factor
 
 FOUR_PI = 4.0 * math.pi
@@ -314,12 +333,35 @@ def test_bind_rejects_unsupported_systems():
         {"boundary": pigs.PeriodicBox([3.0, 3.0, math.inf])},  # partly periodic
         {"ndim": 2, "boundary": cube},
         {"boundary": cube, "translation": False},
-        {"boundary": cube, "rotation": False},  # translation only, l_max > 0
+        {"boundary": cube, "rotation": False},  # translation only, l_max = 2
+        {"l_max": 1, "boundary": cube, "rotation": False},  # translation only, l_max = 1
     ):
         with pytest.raises(ValueError):
             bind(**kw)
     bind(boundary=cube)
     bind(l_max=0, boundary=cube, rotation=False)  # translation-only is fine at l_max = 0
+
+
+@pytest.mark.parametrize("rotation", [False, True], ids=["translation_only", "with_rotors"])
+def test_structure_factor_l_max_zero_matches_ordinary_sk(rotation: bool):
+    """At l_max = 0, S_00(k) = (1 / 4 pi N) <|sum_i exp(-i k.x_i)|^2> averaged over each shell,
+    with zero imaginary part, working both with and without a rotational DOF."""
+    rng = np.random.default_rng(29)
+    box = 3.5
+    n = 5
+    x = rng.uniform(0.0, box, size=(n, 3))
+    path, _, _ = cube_path(box=box, n=n, rotation=rotation)
+    path.x[:] = x
+    if rotation:
+        path.u[:] = random_unit(rng, n)
+    obs = bound(pigs.RotationalStructureFactor(3, l_max=0), path)
+    got = obs.measure(path.view())
+    assert got.shape == (2, 3, 1, 1)
+    expected = np.zeros((2, 3, 1, 1))
+    for s_idx, vecs in enumerate(brute_shells(box, 3)):
+        vals = [abs(np.sum(np.exp(-1j * (x @ k)))) ** 2 / (FOUR_PI * n) for k in vecs]
+        expected[0, s_idx, 0, 0] = float(np.mean(vals))
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-13)
 
 
 def test_many_particles_non_cubic_box_against_double_loop():

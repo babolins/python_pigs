@@ -234,3 +234,15 @@ def test_cpp_rejects_four_dimensions():
     dof = Translation(4, 1.0)
     with pytest.raises(ValueError):
         _cpp.dof_kernels(dof, GRID, System(2, translation=dof))
+
+
+def test_tables_zero_lam_gives_exact_zero_link_coef():
+    """Translation.tables sets link_coef to 0.0 (not inf or 1.0) for lam = 0 particles."""
+    dof = Translation(2, LAM)
+    system = System(len(LAM), translation=dof)
+    sigma, link_sigma, link_coef = dof.tables(GRID, system)
+    taus = GRID.tau * 2.0 ** np.arange(GRID.max_level + 1)
+    np.testing.assert_allclose(sigma, np.sqrt(LAM[:, None] * taus[None, :]), rtol=1e-15)
+    np.testing.assert_allclose(link_sigma, np.sqrt(2.0 * LAM[:, None] * taus[None, :]), rtol=1e-15)
+    np.testing.assert_allclose(link_coef[:2], 0.25 / (LAM[:2, None] * taus[None, :]), rtol=1e-15)
+    np.testing.assert_array_equal(link_coef[FROZEN], 0.0)

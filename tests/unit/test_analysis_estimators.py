@@ -116,6 +116,11 @@ def test_jackknife_edge_cases(rng):
             jackknife(_mean, bad_s)
     est, err = jackknife(_mean, np.full(8, 0.5))  # constant: error exactly 0, no warnings
     assert est == 0.5 and err == 0.0
+    # Minimum valid n_blocks = 2 succeeds and matches the two-half block mean/error.
+    est2, err2 = jackknife(_mean, s, n_blocks=2)
+    halves = np.array([s[:5].mean(), s[5:].mean()])
+    assert est2 == pytest.approx(s.mean(), rel=TIGHT)
+    assert err2 == pytest.approx(np.sqrt(halves.var(ddof=1) / 2), rel=TIGHT)
 
 
 # ------------------------------------------------------------------- combine_replicas
@@ -155,6 +160,9 @@ def test_combine_replicas_statistics(rng):
 def test_combine_replicas_zero_errors():
     mean, err = combine_replicas([2.5, 2.5, 2.5], [0.0, 0.0, 0.0])
     assert mean == 2.5 and err == 0.0
+    # A single zero-error replica dominates all finite-error replicas with its exact value.
+    mean, err = combine_replicas([5.0, 100.0], [0.0, 2.0])
+    assert mean == pytest.approx(5.0, rel=TIGHT) and err == 0.0
     # Zero-error replicas dominate: plain mean of those only, whatever the others say.
     mean, err = combine_replicas([1.0, 3.0, 100.0], [0.0, 0.0, 2.0])
     assert mean == pytest.approx(2.0, rel=TIGHT)

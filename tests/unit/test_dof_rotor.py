@@ -236,3 +236,27 @@ def test_all_rotors_frozen(rng):
     a, b = random_unit(rng, 5), random_unit(rng, 5)
     np.testing.assert_array_equal(link_values(kernels)(a, b, 1, GRID.max_level), 0.0)
     assert kernels.bridge_sigma(0, 0) == 0.0
+
+
+def test_prepare_tables_widths_and_distinct_B_mapping():
+    """prepare_tables computes sqrt(B 2^k tau) and sqrt(2 B 2^k tau) across all levels and
+    maps each distinct B > 0 to its own table (and B = 0 to -1)."""
+    dof = LinearRotor(B, n_table_bins=16)
+    seen: list[tuple[float, np.ndarray, int]] = []
+
+    def fake_build(b: float, taus: np.ndarray, n_bins: int) -> np.ndarray:
+        seen.append((b, taus.copy(), n_bins))
+        return np.full((len(taus), n_bins), b)
+
+    rt = dof.prepare_tables(GRID, len(B), fake_build)
+    taus = GRID.tau * 2.0 ** np.arange(GRID.max_level + 1)
+    np.testing.assert_allclose(rt.sigma, np.sqrt(B[:, None] * taus[None, :]), rtol=1e-15)
+    np.testing.assert_allclose(rt.link_sigma, np.sqrt(2.0 * B[:, None] * taus[None, :]), rtol=1e-15)
+    np.testing.assert_array_equal(rt.table_of, [0, 1, -1, 0])
+    assert [b for b, _, _ in seen] == [1.0, 2.0]
+    for _, got_taus, got_bins in seen:
+        np.testing.assert_allclose(got_taus, taus, rtol=1e-15)
+        assert got_bins == 16
+    assert rt.tables.shape == (2, len(taus), 16)
+    np.testing.assert_array_equal(rt.tables[0], 1.0)
+    np.testing.assert_array_equal(rt.tables[1], 2.0)

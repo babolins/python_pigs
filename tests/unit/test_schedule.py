@@ -72,6 +72,7 @@ def test_invalid_schedules_raise(moves, error, match):
         MoveSchedule(cast("Any", moves))
     with pytest.raises(ValueError, match="steps_per_sweep"):
         _schedule((1.0,), steps_per_sweep=0)
+    assert _schedule((1.0,), steps_per_sweep=1).resolve_steps_per_sweep(5, GRID) == 1
 
 
 # --- steps_per_sweep ----------------------------------------------------------------
@@ -119,6 +120,19 @@ def test_default_steps_per_sweep_ignores_zero_weight_moves():
         (FakeMove("c", hint=4.0), 2.0),
     ]
     assert MoveSchedule(moves).resolve_steps_per_sweep(5, GRID) == 4
+
+
+def test_steps_hints_and_exact_integer_rounding():
+    """Bisection(L=3) hint is N * M / (2**3 - 1) = N*M/7 (not 2*3-1); SingleBead hint is N * M;
+    an exact integer quotient like 4 / (1/6) == 24 does not round up to 25."""
+    grid = TimeGrid(1.0, 17)
+    assert pigs.Bisection("translation", levels=3).steps_hint(2, grid) == pytest.approx(
+        2 * 17 / 7, rel=1e-13
+    )
+    assert pigs.SingleBead("translation").steps_hint(3, grid) == pytest.approx(3 * 17, rel=1e-13)
+    # W = 3, w = 1 on hint = 1/3 -> total / coverage = 3 / 3 = 1; 4 / (1/6) = 24 exactly
+    sched = _rule_schedule(("translation", 6.0, 1.0), ("rotation", 6.0, 3.0))
+    assert sched.resolve_steps_per_sweep(1, grid) == 24
 
 
 # --- validate -----------------------------------------------------------------------
@@ -237,6 +251,7 @@ def _mixed_setup():
 
 def test_dof_without_moves_is_frozen():
     setup = _frozen_setup()
+    setup.counts[:] = 0
     u0, x0 = setup.path.u.copy(), setup.path.x.copy()
     setup.run_steps(
         setup.state, setup.scratch, _rng(2), setup.scales, 200 * setup.steps_per_sweep, setup.counts
@@ -251,6 +266,7 @@ def test_mixed_moves_follow_their_weights():
     probabilities 1/4 and 3/4 (chi-square valid). Equal selection (a weights bug) would
     give 20000 / 20000 against the expected 10000 / 30000, a chi-square of 4000 for 1 dof."""
     setup = _mixed_setup()
+    setup.counts[:] = 0
     x0, u0 = setup.path.x.copy(), setup.path.u.copy()
     n_steps = 40_000
     setup.run_steps(setup.state, setup.scratch, _rng(3), setup.scales, n_steps, setup.counts)
