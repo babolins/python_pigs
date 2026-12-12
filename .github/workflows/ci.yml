@@ -33,6 +33,11 @@ jobs:
         run: uv run ruff format --check --diff
       - name: Type check
         run: uv run pyright
+      - name: C++ unit tests (CTest)
+        run: |
+          uv run cmake -B build/cpp-tests -DPIGS_BUILD_CPP_TESTS=ON
+          cmake --build build/cpp-tests --target pigs_cpp_tests -j
+          ctest --test-dir build/cpp-tests --output-on-failure
 
   docs:
     name: Documentation

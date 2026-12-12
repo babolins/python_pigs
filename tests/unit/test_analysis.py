@@ -1,5 +1,8 @@
-"""``binning_analysis`` and ``integrated_autocorrelation_time`` against definitions and exact AR(1)
-results (independent replicas are the columns of one array)."""
+"""Statistical analysis: ``binning_analysis``, ``integrated_autocorrelation_time``,
+``jackknife``, and ``combine_replicas`` against definitions and exact AR(1) / Gaussian
+references (independent replicas along an extra array axis)."""
+
+from __future__ import annotations
 
 import numpy as np
 import pytest
@@ -12,7 +15,12 @@ from helpers.reference import (
     ar1_tau_int,
 )
 from helpers.stats import DEFAULT_ALPHA, holm, z_critical
-from pigs.analysis import binning_analysis, integrated_autocorrelation_time
+from pigs.analysis import (
+    binning_analysis,
+    combine_replicas,
+    integrated_autocorrelation_time,
+    jackknife,
+)
 
 pytestmark = pytest.mark.filterwarnings("error")
 
@@ -210,9 +218,158 @@ def test_tau_rejects_invalid_input():
     bad_nan[4] = np.inf
     for series, kwargs in [
         (np.arange(20.0), {"window_c": 0.0}),
+        (np.arange(20.0), {"window_c": -1.0}),
         (np.array([1.0]), {}),
         (bad_nan, {}),
         (np.float64(1.0), {}),
     ]:
         with pytest.raises(ValueError):
             integrated_autocorrelation_time(series, **kwargs)
+    # Minimum length n = 2 succeeds and matches the brute-force formula.
+    tiny = np.array([1.0, 3.0])
+    np.testing.assert_allclose(integrated_autocorrelation_time(tiny), _tau_brute(tiny, 5.0))
+
+
+# ------------------------------------------------------------------------ jackknife
+
+TIGHT = 1e-12
+
+
+def _mean(s: np.ndarray) -> np.ndarray:
+    return s.mean(axis=0)
+
+
+def _ratio(s: np.ndarray) -> np.ndarray:
+    return np.asarray(s[:, 0].mean() / s[:, 1].mean())
+
+
+def _ratio_samples(rng, n, shape=(), mx=1.0, my=3.0, sy=0.5):
+    """Independent (x, y) samples, shape (n, *shape, 2); ratio of means mx/my."""
+    x = rng.normal(mx, 1.0, size=(n, *shape))
+    y = rng.normal(my, sy, size=(n, *shape))
+    return np.stack([x, y], axis=-1)
+
+
+def _ratio_r(s: np.ndarray) -> np.ndarray:
+    return s[:, :, 0].mean(axis=0) / s[:, :, 1].mean(axis=0)
+
+
+def test_jackknife_mean_blocks_and_bias_correction(rng):
+    x = rng.normal(2.0, 3.0, size=50)
+    mean, sem = x.mean(), x.std(ddof=1) / np.sqrt(x.size)
+    for n_blocks in (None, x.size):
+        est, err = jackknife(_mean, x, n_blocks=n_blocks)
+        assert est == pytest.approx(mean, rel=TIGHT)
+        assert err == pytest.approx(sem, rel=TIGHT)
+    block_means = x[:48].reshape(6, -1).mean(axis=1)  # trailing remainder dropped
+    est, err = jackknife(_mean, x, n_blocks=6)
+    assert est == pytest.approx(x[:48].mean(), rel=TIGHT)
+    assert err == pytest.approx(np.sqrt(block_means.var(ddof=1) / 6), rel=TIGHT)
+    # Bias-corrected leave-one-out estimate of xbar**2 is exact: xbar**2 - s**2 / n.
+    est_sq, _ = jackknife(lambda s: s.mean(axis=0) ** 2, x[:40])
+    assert est_sq == pytest.approx(x[:40].mean() ** 2 - x[:40].var(ddof=1) / 40, rel=TIGHT)
+
+
+def test_jackknife_ratio_delta_method_and_calibration(rng):
+    s = _ratio_samples(rng, 2000)
+    x, y = s[:, 0], s[:, 1]
+    r = x.mean() / y.mean()
+    delta = np.sqrt(np.var(x - r * y, ddof=1) / 2000) / y.mean()
+    _, err = jackknife(_ratio, s)
+    assert err == pytest.approx(delta, rel=1e-4)
+
+    reps, n = 2000, 100
+    est, err_r = jackknife(_ratio_r, _ratio_samples(rng, n, (reps,)))
+    assert est.shape == err_r.shape == (reps,)
+    ratio = est.var(ddof=1) / np.mean(err_r**2)
+    tol = z_critical(DEFAULT_ALPHA / 2) * np.sqrt(2 / (reps - 1)) + 0.03
+    z = (est - 1.0 / 3.0) / err_r
+    p_mean = float(2 * stats.norm.sf(abs(z.mean() / (z.std(ddof=1) / np.sqrt(reps)))))
+    assert abs(ratio - 1) < tol, f"var(estimates)/mean(err^2) = {ratio:.3f}"
+    assert p_mean > DEFAULT_ALPHA / 2, f"mean z = {z.mean():.3f}"
+
+
+def test_jackknife_multidimensional_and_edge_cases(rng):
+    s = rng.normal(size=(30, 3, 2))
+    est, err = jackknife(_mean, s)
+    assert est.shape == err.shape == (3, 2)
+    for i in range(3):
+        for j in range(2):
+            e1, r1 = jackknife(_mean, s[:, i, j])
+            assert est[i, j] == pytest.approx(e1, rel=TIGHT)
+            assert err[i, j] == pytest.approx(r1, rel=TIGHT)
+    est0, err0 = jackknife(lambda a: np.asarray(a.mean()), s)
+    assert np.shape(est0) == () and np.shape(err0) == ()
+
+    v = rng.normal(size=10)
+    for bad in (1, 0, 11):
+        with pytest.raises(ValueError):
+            jackknife(_mean, v, n_blocks=bad)
+    with pytest.raises(ValueError):
+        jackknife(_mean, v[:1])
+    with pytest.raises(ValueError):
+        jackknife(_mean, np.float64(1.0))
+    for value in (np.nan, np.inf, -np.inf):
+        bad_v = v.copy()
+        bad_v[3] = value
+        with pytest.raises(ValueError):
+            jackknife(_mean, bad_v)
+    est_c, err_c = jackknife(_mean, np.full(8, 0.5))
+    assert est_c == 0.5 and err_c == 0.0
+    est2, err2 = jackknife(_mean, v, n_blocks=2)
+    halves = np.array([v[:5].mean(), v[5:].mean()])
+    assert est2 == pytest.approx(v.mean(), rel=TIGHT)
+    assert err2 == pytest.approx(np.sqrt(halves.var(ddof=1) / 2), rel=TIGHT)
+
+
+# ------------------------------------------------------------------- combine_replicas
+
+
+def test_combine_replicas_exact_and_calibrated(rng):
+    # Errors 1, 2, 4 -> weights 16:4:1 (sum 21/16): mean = 76/7, error = 4/sqrt(21).
+    mean, err = combine_replicas([10.0, 12.0, 20.0], [1.0, 2.0, 4.0])
+    assert mean == pytest.approx(76 / 7, rel=TIGHT)
+    assert err == pytest.approx(4 / np.sqrt(21), rel=TIGHT)
+
+    mu = 0.7
+    sigma = np.array([0.1, 0.5, 1.0, 2.0, 0.2, 3.0])
+    reps, k_trials = len(sigma), 4000
+    err_in = np.broadcast_to(sigma[:, None], (reps, k_trials))
+    means = rng.normal(mu, err_in)
+    mean, err = combine_replicas(means, err_in)
+    assert err == pytest.approx(1 / np.sqrt(np.sum(sigma**-2)), rel=TIGHT)
+    z = (mean - mu) / err
+    zc = z_critical(DEFAULT_ALPHA / 3)
+    tol_var = zc * np.sqrt(2 / (k_trials - 1))
+    assert abs(z[0]) < zc and abs(z.mean()) < zc / np.sqrt(k_trials)
+    assert abs(z.var(ddof=1) - 1) < tol_var
+    z_naive = (means.mean(axis=0) - mu) / err
+    assert abs(z_naive.var(ddof=1) - 1) > 10 * tol_var
+
+
+def test_combine_replicas_zero_errors_and_invalid_inputs():
+    mean, err = combine_replicas([2.5, 2.5, 2.5], [0.0, 0.0, 0.0])
+    assert mean == 2.5 and err == 0.0
+    mean, err = combine_replicas([5.0, 100.0], [0.0, 2.0])
+    assert mean == pytest.approx(5.0, rel=TIGHT) and err == 0.0
+    mean, err = combine_replicas([1.0, 3.0, 100.0], [0.0, 0.0, 2.0])
+    assert mean == pytest.approx(2.0, rel=TIGHT) and err == 0.0
+    means = np.array([[1.0, 10.0], [3.0, 14.0], [100.0, 12.0]])
+    errors = np.array([[0.0, 1.0], [0.0, 1.0], [2.0, 1.0]])
+    mean, err = combine_replicas(means, errors)
+    assert mean[0] == pytest.approx(2.0, rel=TIGHT) and err[0] == 0.0
+    assert mean[1] == pytest.approx(12.0, rel=TIGHT)
+    assert err[1] == pytest.approx(1 / np.sqrt(3), rel=TIGHT)
+
+    for m_in, e_in in [
+        (np.ones(3), np.ones(4)),
+        (np.ones((3, 2)), np.ones(3)),
+        (np.empty(0), np.empty(0)),
+        ([1.0, 2.0], [1.0, -0.5]),
+        ([1.0, np.nan], [1.0, 1.0]),
+        ([1.0, np.inf], [1.0, 1.0]),
+        ([1.0, 2.0], [1.0, np.nan]),
+        ([1.0, 2.0], [1.0, -np.inf]),
+    ]:
+        with pytest.raises(ValueError):
+            combine_replicas(m_in, e_in)

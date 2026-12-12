@@ -112,3 +112,9 @@ set_source_files_properties(cpp/module.cpp PROPERTIES COMPILE_DEFINITIONS
   "PIGS_NATIVE_BUILD=${pigs_native};PIGS_BUILD_TYPE=\"${CMAKE_BUILD_TYPE}\";PIGS_CXX_FLAGS=\"${pigs_flags_str}\";PIGS_XSIMD_INCLUDE=\"${xsimd_include}\"")
 
 install(TARGETS _core LIBRARY DESTINATION pigs)
+
+option(PIGS_BUILD_CPP_TESTS "Build standalone C++ unit tests (CTest)" OFF)
+if(PIGS_BUILD_CPP_TESTS)
+  enable_testing()
+  add_subdirectory(cpp/tests)
+endif()

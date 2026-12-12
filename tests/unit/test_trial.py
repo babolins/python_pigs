@@ -1,19 +1,20 @@
-"""The trial wavefunction containers: composition, cutoffs, argument checks, validation.
+"""Trial wavefunctions: containers, composition, cutoffs, validation, and built-in trials."""
 
-The combined kernels are called directly on hand-written terms whose values are chosen so
-that each term's contribution can be told apart.
-"""
-
+import math
 from typing import Any
 
 import numpy as np
 import pytest
 from numba import njit
 
+from helpers.harness import cpp_trial
+from helpers.sphere import random_unit
+from pigs import OpenBoundary, PairGaussianTrial
 from pigs.boundary import PeriodicBox
 from pigs.dof import LinearRotor, Translation
 from pigs.system import System
 from pigs.trial import CustomTrial, TrialWavefunction
+from pigs.trial.library import ExponentialTrial, FieldAlignedRotorTrial, GaussianTrial
 
 INF = float("inf")
 
@@ -177,3 +178,113 @@ def test_validators_are_called_in_order_and_errors_propagate():
     custom = CustomTrial(custom_log_ratio, custom_kinetic, validator=reject)
     with pytest.raises(ValueError, match="no rotation"):
         custom.validate(periodic())
+
+
+# ------------------------------------------------------------------ built-in trials
+
+NO_U = np.zeros(0)
+
+
+def _sys_of(n=2, ndim=2, rotation=False, boundary=None):
+    return System(
+        n,
+        translation=None if ndim == 0 else Translation(ndim, 1.0, boundary),
+        rotation=LinearRotor(1.0) if rotation else None,
+    )
+
+
+def _kinetic(kernels, x, u, lam, B):
+    return kernels.kinetic_local(x, u, lam, B, np.zeros(len(x), dtype=np.int64))
+
+
+def _log_ratio(kernels, x, u, p, xp, up):
+    return kernels.log_ratio(x, u, p, xp, up, np.zeros(len(x), dtype=np.int64))
+
+
+def test_builtin_trial_constructors_and_validators():
+    for cls in (GaussianTrial, ExponentialTrial):
+        for bad in (-0.1, math.nan):
+            with pytest.raises(ValueError, match="alpha"):
+                cls(bad)
+    aligned = FieldAlignedRotorTrial(-2.0, axis=[3.0, 0.0, 4.0])
+    assert aligned.params["a"] == -2.0
+    np.testing.assert_allclose(aligned.params["axis"], [0.6, 0.0, 0.8])
+    with pytest.raises(ValueError, match="axis"):
+        FieldAlignedRotorTrial(1.0, axis=[0.0, 0.0, 0.0])
+    rotor_only = _sys_of(2, ndim=0, rotation=True)
+    for trial in (GaussianTrial(1.0), ExponentialTrial(1.0), PairGaussianTrial(0.2)):
+        with pytest.raises(ValueError, match="translational"):
+            trial.validate(rotor_only)
+        trial.validate(_sys_of(2, ndim=2))
+        for boundary in (PeriodicBox(10.0), PeriodicBox([10.0, np.inf])):
+            with pytest.raises(ValueError, match="discontinuous at the box edge"):
+                trial.validate(_sys_of(2, ndim=2, boundary=boundary))
+    FieldAlignedRotorTrial(1.0).validate(_sys_of(2, rotation=True, boundary=PeriodicBox(5.0)))
+    with pytest.raises(ValueError, match="rotational"):
+        FieldAlignedRotorTrial(1.0).validate(_sys_of(2, ndim=2))
+    GaussianTrial(1.0).validate(_sys_of(2, ndim=1))
+    with pytest.raises(ValueError, match="kink"):
+        ExponentialTrial(1.0).validate(_sys_of(2, ndim=1))
+
+
+def test_builtin_trials_match_exact_local_energies_and_log_ratios(rng):
+    # FieldAlignedRotorTrial
+    a, B, n = 1.2, 0.5, 3
+    k_rot = cpp_trial(FieldAlignedRotorTrial(a), _sys_of(n, ndim=0, rotation=True))
+    x0, u = np.zeros((n, 0)), random_unit(rng, n)
+    expected_rot = B * a * sum(2 * ui[2] - a * (1 - ui[2] ** 2) for ui in u)
+    assert _kinetic(k_rot, x0, u, np.zeros(n), np.full(n, B)) == pytest.approx(
+        expected_rot, rel=1e-12
+    )
+    up = random_unit(rng)
+    assert _log_ratio(k_rot, x0, u, 0, np.zeros(0), up) == pytest.approx(a * (up[2] - u[0, 2]))
+
+    # GaussianTrial: exact 3D harmonic oscillator ground state
+    k_trap, lam = 1.7, 0.45
+    g_trial = GaussianTrial(math.sqrt(k_trap / (8 * lam)))
+    k_g = cpp_trial(g_trial, _sys_of(n, ndim=3))
+    x = 2.0 * rng.standard_normal((n, 3))
+    v = 0.5 * k_trap * np.sum(x**2)
+    assert v + _kinetic(k_g, x, np.zeros((n, 0)), np.full(n, lam), np.zeros(n)) == pytest.approx(
+        n * 3 * math.sqrt(lam * k_trap / 2), rel=1e-10
+    )
+    xp = rng.standard_normal(3)
+    assert _log_ratio(k_g, x, np.zeros((n, 0)), 2, xp, NO_U) == pytest.approx(
+        -g_trial.params["alpha"] * (xp @ xp - x[2] @ x[2])
+    )
+
+    # ExponentialTrial: exact hydrogen-like ground state + origin singularity / lam == 0 skip
+    z, lam_h = 2.0, 0.6
+    alpha_h = z / (2 * lam_h)
+    k_e = cpp_trial(ExponentialTrial(alpha_h), _sys_of(n, ndim=3))
+    xh = rng.standard_normal((n, 3))
+    vh = -z * np.sum(1 / np.linalg.norm(xh, axis=1))
+    assert vh + _kinetic(
+        k_e, xh, np.zeros((n, 0)), np.full(n, lam_h), np.zeros(n)
+    ) == pytest.approx(-n * lam_h * alpha_h**2, rel=1e-10)
+
+    k_e2 = cpp_trial(ExponentialTrial(0.8), _sys_of(3, ndim=3))
+    xo = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
+    assert _kinetic(k_e2, xo, np.zeros((3, 0)), np.full(3, 0.5), np.zeros(3)) == math.inf
+    lam_mix = np.array([0.5, 0.0, 0.25])
+    exp_o = sum(lam_mix[i] * (2 * 0.8 / r - 0.8**2) for i, r in ((0, 1.0), (2, 2.0)))
+    assert _kinetic(k_e2, xo, np.zeros((3, 0)), lam_mix, np.zeros(3)) == pytest.approx(
+        exp_o, rel=1e-12
+    )
+
+    # PairGaussianTrial: exact ground state of two coupled 1D oscillators
+    gamma, lam_c = 0.7, 0.5
+    eta = math.sqrt(1.0 + 2.0 * gamma**2)
+    sys_c = System(2, translation=Translation(1, lam_c, OpenBoundary()))
+    exact = cpp_trial(GaussianTrial(0.5) * PairGaussianTrial((eta - 1.0) / 4.0), sys_c)
+    no_pair = cpp_trial(GaussianTrial(0.5), sys_c)
+    lam_arr, b_arr, u0 = np.full(2, lam_c), np.zeros(2), np.zeros((2, 0))
+    spread = []
+    for _ in range(4):
+        xc = 1.5 * rng.standard_normal((2, 1))
+        vc = 0.5 * np.sum(xc**2) + 0.5 * gamma**2 * (xc[0, 0] - xc[1, 0]) ** 2
+        assert vc + _kinetic(exact, xc, u0, lam_arr, b_arr) == pytest.approx(
+            (1.0 + eta) / 2.0, abs=1e-12, rel=0
+        )
+        spread.append(vc + _kinetic(no_pair, xc, u0, lam_arr, b_arr))
+    assert np.ptp(spread) > 1e-3

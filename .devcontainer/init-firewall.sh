@@ -37,7 +37,7 @@ ALLOWED_DOMAINS=(
   charliermarsh.gallerycdn.vsassets.io
   fortran-lang.gallerycdn.vsassets.io
   ms-toolsai.gallerycdn.vsassets.io
-  llvm-vs-code-extensions.gallerycdn.vsassets.io
+  ms-vscode.gallery.vsassets.io
   ms-vscode.gallerycdn.vsassets.io
   anthropic.gallerycdn.vsassets.io
   google.gallery.vsassets.io

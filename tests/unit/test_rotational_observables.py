@@ -1,10 +1,11 @@
 """``RotationalPairCorrelation`` and ``RotationalStructureFactor`` on hand-made paths.
 
-The pair correlation is compared with a direct sum over ordered pairs and m-values (using the
-frozen helpers of ``pigs.observables._harmonics``) and closed forms. The structure factor is
-compared with an explicit loop over k vectors, particles and harmonic indices
-(``scipy.special.sph_harm_y`` per scalar, ``scipy.spatial.transform.Rotation`` for the frame),
-written independently of the vectorised implementation.
+The pair correlation is compared with an independent direct sum over ordered pairs and
+m-values (using ``scipy.special.sph_harm_y`` and Racah's Clebsch-Gordan formula written
+directly in this test) and closed forms. The structure factor is compared with an explicit
+loop over k vectors, particles and harmonic indices (``scipy.special.sph_harm_y`` per scalar,
+``scipy.spatial.transform.Rotation`` for the frame), written independently of the vectorised
+implementation.
 
 Structure-factor definitions: ``a = (l, m)`` indexes the spherical harmonics, ``R_k`` is a rotation
 taking ``khat`` to ``z``, and for a reciprocal-lattice vector ``k``
@@ -23,9 +24,40 @@ from scipy.spatial.transform import Rotation
 from scipy.special import eval_legendre, sph_harm_y
 
 import pigs
-from pigs.observables._harmonics import clebsch_gordan, harmonic_index, spherical_harmonics
 
 FOUR_PI_32 = (4.0 * math.pi) ** 1.5
+
+
+def _ref_cg(l1: int, m1: int, l2: int, m2: int, l: int, m: int) -> float:
+    """Independent Clebsch-Gordan coefficient (Racah's formula, Condon-Shortley phase)."""
+    if m != m1 + m2 or not abs(l1 - l2) <= l <= l1 + l2:
+        return 0.0
+    if abs(m1) > l1 or abs(m2) > l2 or abs(m) > l:
+        return 0.0
+    f = math.factorial
+    pre = (
+        (2 * l + 1)
+        * f(l + l1 - l2)
+        * f(l - l1 + l2)
+        * f(l1 + l2 - l)
+        / f(l1 + l2 + l + 1)
+        * f(l + m)
+        * f(l - m)
+        * f(l1 - m1)
+        * f(l1 + m1)
+        * f(l2 - m2)
+        * f(l2 + m2)
+    )
+    total = 0.0
+    for k in range(l1 + l2 - l + 1):
+        args = (l1 + l2 - l - k, l1 - m1 - k, l2 + m2 - k, l - l2 + m1 + k, l - l1 - m2 + k)
+        if min(args) < 0:
+            continue
+        denom = f(k)
+        for a in args:
+            denom *= f(a)
+        total += ((-1) ** k) / denom
+    return math.sqrt(pre) * total
 
 
 def make_path(n=3, m=5, ndim=3, boundary=None, rotation=True, translation=True):
@@ -77,19 +109,15 @@ def channel_list(l_max):
 
 def phi(l1, l2, l, a, b, c):
     """Direct double sum over m1, m2 (m = m1 + m2 fixed by the Clebsch-Gordan coefficient)."""
-    ya, yb, yc = (spherical_harmonics(max(l1, l2, l), v) for v in (a, b, c))
     total = 0j
     for m1 in range(-l1, l1 + 1):
         for m2 in range(-l2, l2 + 1):
             m = m1 + m2
             if abs(m) > l:
                 continue
-            cg = clebsch_gordan(l1, m1, l2, m2, l, m)
+            cg = _ref_cg(l1, m1, l2, m2, l, m)
             total += (
-                cg
-                * np.conj(ya[harmonic_index(l1, m1)])
-                * np.conj(yb[harmonic_index(l2, m2)])
-                * yc[harmonic_index(l, m)]
+                cg * np.conj(y_scalar(l1, m1, a)) * np.conj(y_scalar(l2, m2, b)) * y_scalar(l, m, c)
             )
     return total
 
@@ -209,6 +237,25 @@ def test_coincident_particles_use_the_direction_average():
     assert np.any(got[0, 1:, 0] != 0.0)  # the l = 0 channels with l1 = l2 > 0 survive
 
 
+def test_three_particles_and_exact_rmax_boundary():
+    """With N = 3 (normalisation N*(N-1) = 6, unlike N = 2 where N*(N-1) == N/(N-1)) and a pair
+    sitting exactly at r == r_max (included in the last bin), measure matches the direct sum."""
+    rng = np.random.default_rng(19)
+    x = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])  # pair (0, 2) at r = 2.0
+    u = random_unit(rng, 3)
+    path, _, _ = make_path(n=3)
+    set_config(path, x, u)
+    obs = bound(pigs.RotationalPairCorrelation(2.0, n_bins=4, l_max=1), path)
+    got = obs.measure(path.view())
+    # Verify g_000 matches PairCorrelation (which includes r == r_max in the last bin)
+    g_scalar = bound(pigs.PairCorrelation(2.0, n_bins=4), path).measure(path.view())
+    np.testing.assert_allclose(got[0, 0], g_scalar, rtol=1e-12)
+    assert got[0, 0, -1] > 0.0  # r == r_max lands in the closed last bin
+    # For bins strictly inside r_max, match the direct sum across all channels
+    want = reference(x, u, 2.0, 4, 1)
+    np.testing.assert_allclose(got[:, :, :-1], want[:, :, :-1], rtol=1e-10, atol=1e-10)
+
+
 # ---------------------------------------------------------------- structure factor
 
 FOUR_PI = 4.0 * math.pi
@@ -314,12 +361,35 @@ def test_bind_rejects_unsupported_systems():
         {"boundary": pigs.PeriodicBox([3.0, 3.0, math.inf])},  # partly periodic
         {"ndim": 2, "boundary": cube},
         {"boundary": cube, "translation": False},
-        {"boundary": cube, "rotation": False},  # translation only, l_max > 0
+        {"boundary": cube, "rotation": False},  # translation only, l_max = 2
+        {"l_max": 1, "boundary": cube, "rotation": False},  # translation only, l_max = 1
     ):
         with pytest.raises(ValueError):
             bind(**kw)
     bind(boundary=cube)
     bind(l_max=0, boundary=cube, rotation=False)  # translation-only is fine at l_max = 0
+
+
+@pytest.mark.parametrize("rotation", [False, True], ids=["translation_only", "with_rotors"])
+def test_structure_factor_l_max_zero_matches_ordinary_sk(rotation: bool):
+    """At l_max = 0, S_00(k) = (1 / 4 pi N) <|sum_i exp(-i k.x_i)|^2> averaged over each shell,
+    with zero imaginary part, working both with and without a rotational DOF."""
+    rng = np.random.default_rng(29)
+    box = 3.5
+    n = 5
+    x = rng.uniform(0.0, box, size=(n, 3))
+    path, _, _ = cube_path(box=box, n=n, rotation=rotation)
+    path.x[:] = x
+    if rotation:
+        path.u[:] = random_unit(rng, n)
+    obs = bound(pigs.RotationalStructureFactor(3, l_max=0), path)
+    got = obs.measure(path.view())
+    assert got.shape == (2, 3, 1, 1)
+    expected = np.zeros((2, 3, 1, 1))
+    for s_idx, vecs in enumerate(brute_shells(box, 3)):
+        vals = [abs(np.sum(np.exp(-1j * (x @ k)))) ** 2 / (FOUR_PI * n) for k in vecs]
+        expected[0, s_idx, 0, 0] = float(np.mean(vals))
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-13)
 
 
 def test_many_particles_non_cubic_box_against_double_loop():

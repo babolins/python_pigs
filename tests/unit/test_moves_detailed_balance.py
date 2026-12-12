@@ -6,14 +6,36 @@ import numpy as np
 import pytest
 
 import pigs
-from helpers.harness import move_sampler, move_setup, reset_path
+from helpers.harness import MoveSetup, move_sampler, move_setup, reset_path
 from helpers.reference import EXTRAPOLATED, GaussianPath, TransferMatrix, free_rotor_correlation
-from helpers.shared_setups import BETA, LAM, M_B, ZERO_PATH, K, bisection_setup
 from helpers.stats import DEFAULT_ALPHA, assert_mean_close
 from pigs.moves.base import ACCEPTS, ATTEMPTS, NEGATIVE_WEIGHTS
 
 # One particle in a 1D harmonic trap, primitive action, M = 9 slices, tau = beta / 8 = 0.25.
+BETA = 2.0
+LAM = 0.5
+K = 1.0
 M = 9
+M_B = 17
+ZERO_PATH = (np.zeros((1, 1)), np.zeros((1, 0)))
+
+
+@cache
+def bisection_setup(levels: int):
+    """``(MoveSetup, sampler)`` of ``Bisection("translation", levels)`` on the 1D oscillator."""
+    system = pigs.System(1, translation=pigs.Translation(1, LAM))
+    setup = move_setup(
+        system,
+        pigs.TimeGrid(BETA, M_B),
+        pigs.HarmonicTrap(K),
+        pigs.GaussianTrial(0.5),
+        pigs.PrimitiveAction(),
+        pigs.Bisection("translation", levels=levels),
+        initial=ZERO_PATH,
+    )
+    assert isinstance(setup, MoveSetup)
+    return setup, move_sampler(setup)
+
 
 N_BURN = 2_000
 N_SAMPLES = 100_000  # one sample per sweep (N * M = 9 attempts)
@@ -258,3 +280,39 @@ def test_bisection_extrapolated_quartic_matches_transfer_matrix():
     # Whole-path proposals hit negative weights more often than single beads (0.25%).
     assert setup.counts[NEGATIVE_WEIGHTS] < 0.05 * setup.counts[ATTEMPTS]  # measured 0.11%
     assert 0 < setup.counts[ACCEPTS] < setup.counts[ATTEMPTS]
+
+
+# ------------------------------------------------------------------------- RigidMove
+
+
+@pytest.mark.parametrize(
+    ("action", "seed"),
+    [(pigs.PrimitiveAction(), 501), (pigs.ExtrapolatedAction(), 502)],
+    ids=["primitive", "extrapolated"],
+)
+def test_rigid_move_constant_worldline_is_gaussian(action, seed: int):
+    """On a constant worldline (all slices identical), RigidMove preserves constancy bit for bit
+    and samples exp(-beta V(x)) Psi_T(x)^2: for V = k x^2 / 2 and Psi_T = exp(-alpha x^2),
+    a Gaussian with variance 1 / (beta k + 4 alpha) under both PrimitiveAction and
+    ExtrapolatedAction (whose shape factor is identically 1 on a constant slice energy)."""
+    k, alpha, scale = 2.0, 0.6, 0.8
+    system = pigs.System(1, translation=pigs.Translation(1, LAM))
+    setup = move_setup(
+        system,
+        pigs.TimeGrid(BETA, M),
+        pigs.HarmonicTrap(k),
+        pigs.GaussianTrial(alpha),
+        action,
+        pigs.RigidMove("translation"),
+        initial=ZERO_PATH,
+    )
+    run = move_sampler(setup)
+    rng = np.random.Generator(np.random.PCG64DXSM(seed))
+    run(rng, scale, N_BURN, 1, setup.state)
+    setup.counts[:] = 0
+    x = run(rng, scale, 150_000, 1, setup.state)[:, :, 0, 0]
+    assert np.array_equal(x, np.repeat(x[:, :1], M, axis=1)), "worldline is not constant"
+    s = x[:, 0]
+    var = 1.0 / (BETA * k + 4.0 * alpha)
+    assert_mean_close(np.stack([s, s**2, s**4], axis=1), [0.0, var, 3.0 * var**2], DEFAULT_ALPHA)
+    assert 0.2 < setup.counts[ACCEPTS] / setup.counts[ATTEMPTS] < 0.9

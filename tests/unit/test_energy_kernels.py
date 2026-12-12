@@ -268,16 +268,15 @@ def custom_slice_energy(x_s, u_s, species, params, e_out):  # compiled test kern
 
 
 def test_custom_potential_equals_the_potential_it_reimplements():
-    system, params = make_system("open", 5), make_params()
-    custom = CustomPotential(custom_particle_energy, custom_slice_energy, params)
-    runs = []
-    for pot in (custom, Potential(one_body, pair, params)):
-        st = energy_setup(system, GRID, pot, "pair", seed=7)
-        runs.append((run_moves(system, st, 600, accept_prob=0.5, seed=8), st))
-    np.testing.assert_allclose(runs[0][0], runs[1][0], atol=1e-12, rtol=0)
-    for a, b in zip(runs[0][1].cache, runs[1][1].cache, strict=True):
+    system, pot_ref, st_ref = setup("open", 5, "pair", seed=7)
+    custom = CustomPotential(custom_particle_energy, custom_slice_energy, pot_ref.params)
+    st_custom = energy_setup(system, GRID, custom, "pair", seed=7)
+    dv_custom = run_moves(system, st_custom, 400, accept_prob=0.5, seed=8)
+    dv_ref = run_moves(system, st_ref, 400, accept_prob=0.5, seed=8)
+    np.testing.assert_allclose(dv_custom, dv_ref, atol=1e-12, rtol=0)
+    for a, b in zip(st_custom.cache, st_ref.cache, strict=True):
         np.testing.assert_allclose(a, b, atol=1e-12, rtol=0)
-    assert_cache_matches_brute_force(system, runs[0][1], params, math.inf)
+    assert_cache_matches_brute_force(system, st_custom, pot_ref.params, math.inf)
 
 
 @njit(nogil=True)

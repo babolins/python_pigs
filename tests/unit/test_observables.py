@@ -43,6 +43,39 @@ def shells(d, r_max, n_bins):
     return ball(d, edges[1:]) - ball(d, edges[:-1])
 
 
+# ---------------------------------------------------------------- MixedEnergy
+
+
+def test_mixed_energy_values_and_unbind_error():
+    """MixedEnergy returns (V_c, E_mix - V_c, E_mix) / N and raises before bind."""
+    path, _, _ = make_path(n=2, m=5, ndim=3)
+    with pytest.raises(RuntimeError, match="before bind"):
+        pigs.MixedEnergy().measure(path.view())
+
+    lam, k, alpha = 0.5, 1.4, 0.35
+    rng = np.random.default_rng(77)
+    x = rng.normal(0.0, 1.0, size=(5, 2, 3))
+    u = np.zeros((5, 2, 0))
+    obs = pigs.MixedEnergy()
+    sim = pigs.Simulation(
+        pigs.System(2, translation=pigs.Translation(3, lam)),
+        pigs.HarmonicTrap(k),
+        pigs.GaussianTrial(alpha),
+        pigs.TimeGrid(1.0, 5),
+        action=pigs.PrimitiveAction(),
+        observables=[obs],
+        initial=(x, u),
+        rng=1,
+    )
+    got = obs.measure(sim.path.view())
+    v_s = 0.5 * k * np.sum(x**2, axis=(1, 2))
+    # Kinetic local energy for GaussianTrial(alpha) in 3D: lam * sum_i (6*alpha - 4*alpha^2*r_i^2)
+    t_end = [lam * (2 * 6 * alpha - 4 * alpha**2 * float(np.sum(x[s] ** 2))) for s in (0, -1)]
+    e_mix = 0.5 * ((v_s[0] + t_end[0]) + (v_s[-1] + t_end[1]))
+    v_c = v_s[2]
+    np.testing.assert_allclose(got, np.array([v_c, e_mix - v_c, e_mix]) / 2.0, rtol=1e-13)
+
+
 # ---------------------------------------------------------------- CenterPotential
 
 
@@ -119,8 +152,22 @@ def test_pair_correlation_bind_checks():
     with pytest.raises(ValueError):
         do_bind(pigs.PairCorrelation(1.0), rotor_only, grid)
     _, system, grid = make_path(m=5)
+    do_bind(pigs.PairCorrelation(1.0, window=2), system, grid)  # 2*2 + 1 == 5: fits
     with pytest.raises(ValueError):
         do_bind(pigs.PairCorrelation(1.0, window=3), system, grid)
+
+
+def test_pair_correlation_window_averages_central_slices():
+    """window = w averages over the 2w + 1 central slices with exact normalisation."""
+    shell = shells(3, 4.0, 4)
+    path, _, _ = make_path(n=3, m=5)
+    path.x[1] = LINE  # distances 0.5, 2.7, 3.2 -> bins 0, 2, 3
+    path.x[2] = LINE * 0.5  # distances 0.25, 1.35, 1.6 -> bins 0, 1, 1
+    path.x[3] = LINE  # distances 0.5, 2.7, 3.2 -> bins 0, 2, 3
+    g = bound(pigs.PairCorrelation(4.0, n_bins=4, window=1), path).measure(path.view())
+    counts = np.array([3.0, 2.0, 2.0, 2.0])  # 3 slices * 3 pairs = 9 pair counts total
+    np.testing.assert_allclose(g, counts / (3 * 3 * shell), rtol=1e-13)
+    assert np.sum(g * shell) == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize("r_max", [0.0, -1.0, math.inf, math.nan])
@@ -218,13 +265,20 @@ def test_histogram_mean_matches_polarization():
 
 
 def test_histogram_axis_is_normalised_and_used():
-    """u along +x: with axis (2, 0, 0) cos = 1 (last bin); with +z cos = 0 (bin 5 of 10)."""
+    """Default axis is +z: u along +y gives cos = 0 (bin 5 of 10), not a mixed y/z axis;
+    values slightly outside [-1, 1] from floating-point rounding are clipped into the end bins."""
     path, _, _ = make_path(n=2, m=3, rotation=True)
     path.u[1] = [1.0, 0.0, 0.0]
     h = bound(pigs.OrientationHistogram(10, axis=np.array([2.0, 0, 0])), path).measure(path.view())
     np.testing.assert_allclose(h, np.eye(10)[-1] * 5.0)  # all in one bin: h = 1 / bin width
+    path.u[1] = [0.0, 1.0, 0.0]
     h = bound(pigs.OrientationHistogram(10), path).measure(path.view())
     np.testing.assert_allclose(h, np.eye(10)[5] * 5.0)
+    path.u[1] = np.array([[0.0, 0.0, 1.0 + 1e-12], [0.0, 0.0, -1.0 - 1e-12]])
+    h = bound(pigs.OrientationHistogram(10), path).measure(path.view())
+    expected = np.zeros(10)
+    expected[[0, -1]] = 2.5
+    np.testing.assert_allclose(h, expected)
 
 
 def test_orientation_observables_need_rotation():
