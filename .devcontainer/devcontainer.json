@@ -53,8 +53,7 @@
         "charliermarsh.ruff",
         "fortran-lang.linter-gfortran",
         "ms-toolsai.jupyter",
-        "llvm-vs-code-extensions.vscode-clangd",
-        "ms-vscode.cmake-tools",
+        "ms-vscode.cpptools-extension-pack",
         "anthropic.claude-code",
         "Google.google-antigravity"
       ],
@@ -63,14 +62,13 @@
         "fortran.fortls.path": "/home/vscode/.local/bin/fortls",
         "fortran.linter.compiler": "gfortran",
         "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
-        // Use the system clangd; don't let the extension try to download one
-        // (that would be blocked by the firewall anyway).
-        "clangd.path": "/usr/bin/clangd",
-        "clangd.checkUpdates": false,
-        "clangd.arguments": ["--compile-commands-dir=${workspaceFolder}/build"],
+        "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+        "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json",
+        "C_Cpp.clang_format_path": "/usr/bin/clang-format",
+        "C_Cpp.codeAnalysis.clangTidy.path": "/usr/bin/clang-tidy",
         "cmake.configureSettings": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" },
         "cmake.generator": "Ninja",
-        "[cpp]": { "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd" }
+        "[cpp]": { "editor.defaultFormatter": "ms-vscode.cpptools" }
       }
     }
   }
