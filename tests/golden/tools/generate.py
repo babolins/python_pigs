@@ -1,8 +1,8 @@
 """Build legacy Fortran ``polarpigs``, verify non-invasiveness, and generate golden ``.npz`` data.
 
-Single-command regeneration:
+Single-command regeneration (see ``tests/golden/README.md`` for Fortran prerequisites):
 
-    uv run python tests/golden/tools/generate.py
+    uv run python tests/golden/tools/generate.py [--fortran-dir /path/to/polarpigs]
 
 Builds both uninstrumented and ``-DWITH_GOLDEN_DUMP=ON`` executables in a temporary directory,
 verifies bit-for-bit identical HDF5 datasets and acceptance-ratio files on every system,
@@ -12,6 +12,7 @@ runs the reference systems, converts outputs to Python-layout ``.npz`` files in
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import datetime
 import filecmp
@@ -382,6 +383,7 @@ def write_namelist(path: Path, name: str, params: dict[str, Any], probvars: dict
 
 
 def build_binary(
+    fortran_src: Path,
     build_dir: Path,
     problem_file: str,
     second_order: bool,
@@ -393,7 +395,7 @@ def build_binary(
     cmake_cmd = [
         "cmake",
         "-S",
-        str(FORTRAN_SRC),
+        str(fortran_src),
         "-B",
         str(build_dir),
         f"-DPROBLEM={problem_file}",
@@ -535,10 +537,10 @@ def sanity_check_oracle(results: dict[str, Path]) -> None:
     print("  [PASS] All oracle sanity checks passed!")
 
 
-def fortran_source_sha256() -> str:
-    """SHA-256 digest of all Fortran sources and CMakeLists.txt in ``legacy/polarpigs``."""
+def fortran_source_sha256(fortran_src: Path) -> str:
+    """SHA-256 digest of all Fortran sources and CMakeLists.txt in ``fortran_src``."""
     h = hashlib.sha256()
-    for path in [*sorted(FORTRAN_SRC.glob("*.f90")), FORTRAN_SRC / "CMakeLists.txt"]:
+    for path in [*sorted(fortran_src.glob("*.f90")), fortran_src / "CMakeLists.txt"]:
         h.update(path.name.encode())
         h.update(b"\0")
         h.update(path.read_bytes())
@@ -546,16 +548,45 @@ def fortran_source_sha256() -> str:
     return h.hexdigest()
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Regenerate golden-master .npz reference files from Fortran polarpigs."
+    )
+    parser.add_argument(
+        "--fortran-dir",
+        type=Path,
+        default=FORTRAN_SRC,
+        help="Path to the instrumented polarpigs Fortran source directory "
+        "(default: legacy/polarpigs).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=OUT_DIR,
+        help="Output directory for generated .npz files (default: tests/golden/data).",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    cli = _parse_args()
+    fortran_src: Path = cli.fortran_dir.resolve()
+    out_dir: Path = cli.out_dir.resolve()
+    if not (fortran_src / "CMakeLists.txt").is_file():
+        raise SystemExit(
+            f"Fortran source directory not found or missing CMakeLists.txt: {fortran_src}\n"
+            "Pass --fortran-dir /path/to/polarpigs (see tests/golden/README.md)."
+        )
+
     libhdf5_so, hdf5_args = detect_hdf5()
     gfortran_ver = subprocess.check_output(["gfortran", "--version"], text=True).splitlines()[0]
     git_hash = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
     ).strip()
-    source_sha = fortran_source_sha256()
+    source_sha = fortran_source_sha256(fortran_src)
     today = datetime.date.today().isoformat()
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     generated: dict[str, Path] = {}
 
     with tempfile.TemporaryDirectory(prefix="polarpigs_golden_") as tmp:
@@ -568,6 +599,7 @@ def main() -> None:
                 tag = f"{Path(spec.problem_file).stem}_{'2nd' if spec.second_order else '6th'}"
                 print(f"Building {tag} (default + GOLDEN_DUMP)...")
                 b_def, _ = build_binary(
+                    fortran_src,
                     tmp_path / f"build_{tag}_def",
                     spec.problem_file,
                     spec.second_order,
@@ -575,6 +607,7 @@ def main() -> None:
                     hdf5_args,
                 )
                 b_gld, flags = build_binary(
+                    fortran_src,
                     tmp_path / f"build_{tag}_gld",
                     spec.problem_file,
                     spec.second_order,
@@ -600,7 +633,7 @@ def main() -> None:
             )
 
             stem = f"{spec.name}_0000000000.000"
-            out_npz = OUT_DIR / f"{spec.name}.npz"
+            out_npz = out_dir / f"{spec.name}.npz"
             meta = {
                 "name": spec.name,
                 "description": spec.description,
@@ -626,7 +659,7 @@ def main() -> None:
     sanity_check_oracle(generated)
 
     total_kb = sum(p.stat().st_size for p in generated.values()) / 1024.0
-    print(f"\nGenerated {len(generated)} reference files in {OUT_DIR} (total {total_kb:.1f} KiB):")
+    print(f"\nGenerated {len(generated)} reference files in {out_dir} (total {total_kb:.1f} KiB):")
     for p in generated.values():
         print(f"  - {p.name}: {p.stat().st_size / 1024.0:.1f} KiB")
 
